@@ -74,15 +74,15 @@ impl VisitMut for Fuser<'_> {
         // Expression-bodied arrows have no statement list; if fusing the body needs a temp, convert
         // it to a block `{ <temps>; return <expr> }`.
         let saved = std::mem::take(&mut self.temps);
-        let mut body = std::mem::replace(&mut a.body, Box::new(BlockStmtOrExpr::Expr(Box::new(Expr::Invalid(Invalid { span: DUMMY_SP })))));
+        let mut body = std::mem::replace(&mut a.body, Box::new(ArrowFunctionBody::Expr(Box::new(Expr::Invalid(Invalid { span: DUMMY_SP })))));
         match &mut *body {
-            BlockStmtOrExpr::BlockStmt(b) => b.visit_mut_with(self),
-            BlockStmtOrExpr::Expr(e) => {
+            ArrowFunctionBody::FunctionBody(b) => b.visit_mut_with(self),
+            ArrowFunctionBody::Expr(e) => {
                 e.visit_mut_with(self);
                 if !self.temps.is_empty() {
                     let mut stmts: Vec<Stmt> = self.temps.drain(..).collect();
                     stmts.push(Stmt::Return(ReturnStmt { span: DUMMY_SP, arg: Some(e.take()) }));
-                    body = Box::new(BlockStmtOrExpr::BlockStmt(BlockStmt { span: DUMMY_SP, ctxt: SyntaxContext::empty(), stmts }));
+                    body = Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts }));
                 }
             }
         }

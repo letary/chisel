@@ -263,7 +263,7 @@ impl ReactiveUi<'_> {
             is_generator: false,
             type_params: None,
             return_type: None,
-            body: Box::new(BlockStmtOrExpr::Expr(Box::new(taken))),
+            body: Box::new(ArrowFunctionBody::Expr(Box::new(taken))),
         });
     }
 
