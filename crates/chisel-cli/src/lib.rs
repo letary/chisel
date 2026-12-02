@@ -6,10 +6,10 @@
 //! Scan mode (no bundling — per-module imports/exports facts):
 //!   stdin : { "files": { … }, "scan": true }
 //!   stdout: { "code": "", "scan": { "/main.ts": { "imports": ["/util.ts"], "hasExports": false } } }
-//! Bytecode mode (no bundling — a finished bundle's text compiled to a rust-ts bytecode file):
+//! Bytecode mode (no bundling — a finished bundle's text compiled to a tsundere bytecode file):
 //!   stdin : { "bytecode": { "code": "...", "file": "app.js" } }
 //!   stdout: { "code": "", "diagnostics": [], "bytecode": "<the file, base64>" }
-//!   Only a chisel built with the back end has it (crates/chisel-rts); another answers with an
+//!   Only a chisel built with the back end has it (crates/chisel-tsundere); another answers with an
 //!   error and exit code 2, which is how a caller finds out.
 //!
 //! Exit codes: 0 ok · 1 compile error (error field set) · 2 bad invocation / unreadable input.

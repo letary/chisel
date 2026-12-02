@@ -4,4 +4,4 @@
 
 # local-only test corpus (cloned projects); never tracked/published
 /example-projects/
-/crates/chisel-rts/target
+/crates/chisel-tsundere/target

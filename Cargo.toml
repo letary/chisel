@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/chisel-core", "crates/chisel-cli"]
 # chisel with the bytecode back end: a workspace of its own (its Cargo.toml says why).
-exclude = ["crates/chisel-rts"]
+exclude = ["crates/chisel-tsundere"]
 
 [workspace.package]
 version = "0.0.1"

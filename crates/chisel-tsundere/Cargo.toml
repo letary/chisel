@@ -1,14 +1,14 @@
 # chisel with the bytecode back end: the `chisel` binary of chisel-cli, plus a mode that compiles
-# a bundle's text to a rust-ts bytecode file (README.md here).
+# a bundle's text to a tsundere bytecode file (README.md here).
 #
-# A workspace of its own, outside chisel's: it needs a checkout of rust-ts next to this
+# A workspace of its own, outside chisel's: it needs a checkout of tsundere next to this
 # repository and that project's nightly toolchain, and chisel proper builds without either.
 # Build it from this folder: `cargo build --release` (the binary is target/release/chisel).
 
 [workspace]
 
 [package]
-name = "chisel-rts"
+name = "chisel-tsundere"
 version = "0.0.1"
 edition = "2021"
 license = "MIT"
@@ -20,14 +20,14 @@ path = "src/main.rs"
 [dependencies]
 chisel-cli = { path = "../chisel-cli" }
 serde_json = "1"
-rts-front = { path = "../../../../Research/rust-ts/crates/front" }
-rts-vm = { path = "../../../../Research/rust-ts/crates/vm" }
-rts-builtins = { path = "../../../../Research/rust-ts/crates/builtins" }
+tsundere-front = { path = "../../../../Research/tsundere/crates/front" }
+tsundere-vm = { path = "../../../../Research/tsundere/crates/vm" }
+tsundere-builtins = { path = "../../../../Research/tsundere/crates/builtins" }
 
-# rust-ts's own patch (a patch applies in the workspace that is built, so it is repeated here):
+# tsundere's own patch (a patch applies in the workspace that is built, so it is repeated here):
 # the regular expression matcher with a bound on a match's work.
 [patch.crates-io]
-regress = { path = "../../../../Research/rust-ts/vendor/regress" }
+regress = { path = "../../../../Research/tsundere/vendor/regress" }
 
 [profile.release]
 opt-level = 3
