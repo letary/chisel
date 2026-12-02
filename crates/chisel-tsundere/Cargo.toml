@@ -25,7 +25,7 @@ serde_json = "1"
 # load what this binary writes are built from the same one. To build against a checkout beside
 # this repository instead (a change in both projects at once):
 #   cargo build --release --config 'patch."https://github.com/letary/tsundere".tsun.path="../../../../Research/tsundere/crates/cli"'
-tsun = { git = "https://github.com/letary/tsundere", rev = "885eea08de82f359cbd7d3a1df05ae3a94929793" }
+tsun = { git = "https://github.com/letary/tsundere", rev = "650d42b6d1037c7f70253ae9eca6a2505802a133" }
 
 # The shipped binary's profile: chisel's own (a workspace does not take another's).
 [profile.release]
