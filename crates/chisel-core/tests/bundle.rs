@@ -1178,3 +1178,42 @@ fn m13_a_written_key_opens_the_gate() {
     let c = names("const o: { transition?: string } = {}\nconsole.log(o.transition, open(o))", true);
     assert!(c.contains("idOfNothing"), "a read opened the gate:\n{c}");
 }
+
+// ---- code from text is a compile error (a host on tsundere has no compiler at run time) --------
+
+#[test]
+fn code_from_text_is_an_error_with_every_position() {
+    let out = run(
+        &[
+            ("/main.ts", "import { make } from './lib'\nconst a = eval('1 + 1')\nconsole.log(a, make())"),
+            ("/lib.ts", "export function make(): unknown {\n  return [new Function('return 1'), (Function)('a', 'return a')]\n}"),
+        ],
+        false,
+    );
+    let err = out.error.expect("code from text must be rejected");
+    assert!(out.code.is_empty());
+    assert!(err.contains("/main.ts:2:11: eval() is not supported"), "{err}");
+    assert!(err.contains("/lib.ts:2:11: new Function() is not supported"), "{err}");
+    assert!(err.contains("/lib.ts:2:37: Function() is not supported"), "{err}");
+    assert_eq!(err.lines().count(), 3, "{err}");
+}
+
+#[test]
+fn code_from_text_only_counts_where_it_ships_and_is_the_global() {
+    // Unreached code (a dependency's unused function, an unused method) is not shipped.
+    let code = ok(&[
+        ("/main.ts", "import { used, Box } from './lib'\nconsole.log(used(), new Box().get())"),
+        (
+            "/lib.ts",
+            "export function used(): number { return 1 }\nexport function unused(): unknown { return eval('2') }\nexport class Box {\n  get(): number { return 3 }\n  compile(): unknown { return new Function('return 4') }\n}",
+        ),
+    ]);
+    assert!(!code.contains("eval") && !code.contains("Function("), "unreached code must be dropped:\n{code}");
+
+    // A local binding of the name, a method, and the name as a value are ordinary code.
+    ok(&[(
+        "/main.ts",
+        "class Function { constructor(public body: string) {} }\nconst f = new Function('x')\nconst o = { eval(s: string): string { return s } }\nconsole.log(f.body, o.eval('y'))",
+    )]);
+    ok(&[("/main.ts", "const g = (x: unknown): boolean => x instanceof Function\nconsole.log(g(1), typeof eval)")]);
+}

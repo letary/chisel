@@ -20,6 +20,7 @@ pub mod parse;
 pub mod reactive_ui;
 pub mod resolve;
 pub mod scan;
+pub mod text_code;
 pub mod tla;
 pub mod vocab;
 

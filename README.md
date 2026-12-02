@@ -199,6 +199,10 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
   that, the common "callable factory + ambient statics" shape loses its statics silently, and only in
   bundled builds. A statement that merely *passes* the binding somewhere (`register(X)`) is still an
   ordinary side effect, and still dropped.
+- **No code from text** (`text_code.rs`): a call of the global `eval`, `new Function(…)` or
+  `Function(…)` in what ships is an error of the build, with every place. A host on the tsundere
+  engine runs code compiled ahead and has no compiler at run time, so such a call would work on one
+  host and throw on another. Checked after tree-shaking: a call nothing reaches is no error.
 - **Minify** runs the real SWC minifier (compress + top-level mangle). The fully-linked bundle is one
   closed scope with no exports, so every top-level binding is private and renameable; free identifiers
   are exactly the host globals, which the resolver marks `unresolved` so they pass through by name.

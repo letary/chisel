@@ -1275,6 +1275,10 @@ pub fn link(
         }
     }
 
+    // What ships makes no code from text (`eval`, `Function`): an error of the build, with the place.
+    let unresolved: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
+    crate::text_code::check(cm, &body, &unresolved)?;
+
     let mut merged = Module { span: DUMMY_SP, body, shebang: None };
     let mut program = Program::Module(std::mem::take(&mut merged));
     program.mutate(hygiene());
