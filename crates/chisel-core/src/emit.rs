@@ -91,10 +91,13 @@ fn minify_module(cm: &Lrc<SourceMap>, module: Module) -> Module {
             // The same closed scope lets the compressor work on the top level: a constant it has inlined
             // at every use (`export const KIND_FLOAT = 0`) loses its declaration too. swc has one switch
             // for it (`top_level()` = `functions || module`), so it covers functions as well as variables.
-            compress: Some(CompressOptions { top_level: Some(TopLevelOptions { functions: true }), ..Default::default() }),
+            // A class keeps its name (here, and the mangler's `keep_class_names`): its `name` is what
+            // the program wrote, on every engine, which a stack and the scene editor read
+            // (`Class.name`, `describeAspect().className`).
+            compress: Some(CompressOptions { top_level: Some(TopLevelOptions { functions: true }), keep_classnames: true, ..Default::default() }),
             // `top_level: true` is safe and is the bulk of the win — nothing references these names
             // from outside the bundle.
-            mangle: Some(MangleOptions { top_level: Some(true), ..Default::default() }),
+            mangle: Some(MangleOptions { top_level: Some(true), keep_class_names: true, ..Default::default() }),
             ..Default::default()
         },
         &ExtraOptions { unresolved_mark, top_level_mark, mangle_name_cache: None },

@@ -1217,3 +1217,21 @@ fn code_from_text_only_counts_where_it_ships_and_is_the_global() {
     )]);
     ok(&[("/main.ts", "const g = (x: unknown): boolean => x instanceof Function\nconsole.log(g(1), typeof eval)")]);
 }
+
+// A class keeps its name through the minifier (`keep_classnames`, `keep_class_names`): `Class.name`
+// is what the program wrote on every engine, which a stack and the scene editor read. Functions and
+// variables are still renamed.
+#[test]
+fn minify_keeps_class_names() {
+    let out = run(
+        &[(
+            "/main.ts",
+            "class PlayerController { tick(): number { return 1 } }\nconst Shape = class Circle {}\nfunction helperWithALongName(n: number): number { return n * 2 }\nconsole.log(new PlayerController().tick(), PlayerController.name, Shape.name, helperWithALongName(2), helperWithALongName(3))",
+        )],
+        true,
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(out.code.contains("class PlayerController"), "{}", out.code);
+    assert!(out.code.contains("class Circle"), "{}", out.code);
+    assert!(!out.code.contains("helperWithALongName"), "a function is still renamed:\n{}", out.code);
+}

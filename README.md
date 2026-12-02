@@ -206,7 +206,8 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
 - **Minify** runs the real SWC minifier (compress + top-level mangle). The fully-linked bundle is one
   closed scope with no exports, so every top-level binding is private and renameable; free identifiers
   are exactly the host globals, which the resolver marks `unresolved` so they pass through by name.
-  Bit-exact with fusion (no float reassociation).
+  Bit-exact with fusion (no float reassociation). A class keeps its name (`keep_classnames`):
+  `Class.name` is the written one on every engine.
 - **No manifest needed** for DCE — classes and members are discovered structurally from the AST, so
   nothing can drift out of sync.
 
