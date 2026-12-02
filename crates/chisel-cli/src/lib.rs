@@ -6,11 +6,16 @@
 //! Scan mode (no bundling — per-module imports/exports facts):
 //!   stdin : { "files": { … }, "scan": true }
 //!   stdout: { "code": "", "scan": { "/main.ts": { "imports": ["/util.ts"], "hasExports": false } } }
-//! Bytecode mode (no bundling — a finished bundle's text compiled to a tsundere bytecode file):
-//!   stdin : { "bytecode": { "code": "...", "file": "app.js" } }
-//!   stdout: { "code": "", "diagnostics": [], "bytecode": "<the file, base64>" }
-//!   Only a chisel built with the back end has it (crates/chisel-tsundere); another answers with an
-//!   error and exit code 2, which is how a caller finds out.
+//! Bytecode (with a bundle — the bundle's code compiled to a tsundere bytecode file as well):
+//!   stdin : { "files": { … }, "entry": "/main.ts", …, "bytecode": "app.js" }
+//!   stdout: { "code": "...", "diagnostics": [], "bytecode": "<the file, base64>" }
+//!   The value is the name the file records as its source (an error's stack reads
+//!   `<name>:<line>:<column>`). Only a chisel built with the back end answers with the file
+//!   (crates/chisel-tsundere); another ignores the field, as a chisel that predates it does, and
+//!   a caller tells by the answer. Code the back end cannot compile is a diagnostic
+//!   (`bytecode: <why>`) and no file: the bundle is good either way. The file has no preamble: a
+//!   caller that puts a header in front of the code puts it in the file too (tsundere's
+//!   `with_preamble`; the layout is in its `crates/vm/src/bytecode.rs`).
 //!
 //! Exit codes: 0 ok · 1 compile error (error field set) · 2 bad invocation / unreadable input.
 
@@ -35,32 +40,39 @@ pub fn run(bytecode: Option<Bytecode>) -> ! {
         Ok(v) => v,
         Err(e) => bad(format!("invalid input json: {e}")),
     };
-
-    if let Some(job) = request.get_mut("bytecode").map(serde_json::Value::take) {
-        let Some(compile) = bytecode else { bad("this chisel has no bytecode back end".into()) };
-        let (Some(code), Some(file)) = (job.get("code").and_then(|v| v.as_str()), job.get("file").and_then(|v| v.as_str())) else {
-            bad("invalid input json: bytecode needs `code` and `file`".into())
-        };
-        match compile(code, file) {
-            Ok(bytes) => {
-                println!("{}", serde_json::json!({ "code": "", "diagnostics": [], "bytecode": base64(&bytes) }));
-                std::process::exit(0);
-            }
-            Err(e) => {
-                emit(&Output { error: Some(e), ..Default::default() });
-                std::process::exit(1);
-            }
-        }
-    }
+    // The name of the bytecode file's source, when the caller asks for the file.
+    let file = match request.get_mut("bytecode").map(serde_json::Value::take) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(name)) => Some(name),
+        Some(_) => bad("invalid input json: `bytecode` is the name of the file's source".into()),
+    };
 
     let input: Input = match serde_json::from_value(request) {
         Ok(i) => i,
         Err(e) => bad(format!("invalid input json: {e}")),
     };
 
-    let out = bundle(input);
+    let mut out = bundle(input);
     let failed = out.error.is_some();
-    emit(&out);
+    let compiled = match (bytecode, file) {
+        (Some(compile), Some(file)) if !failed && out.scan.is_none() => match compile(&out.code, &file) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                out.diagnostics.push(format!("bytecode: {e}"));
+                None
+            }
+        },
+        _ => None,
+    };
+    match serde_json::to_value(&out) {
+        Ok(mut v) => {
+            if let Some(bytes) = compiled {
+                v["bytecode"] = serde_json::Value::String(base64(&bytes));
+            }
+            println!("{v}");
+        }
+        Err(e) => eprintln!("chisel: failed to serialize output: {e}"),
+    }
     std::process::exit(if failed { 1 } else { 0 });
 }
 

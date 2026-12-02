@@ -1,5 +1,6 @@
-//! The bytecode back end: a bundle's text compiled by tsundere to a bytecode file, the same bytes
+//! The bytecode back end: a bundle's code compiled by tsundere to a bytecode file, the same bytes
 //! `tsun compile` writes for that text. A host loads the file with `tsun_eval`, which verifies it.
+//! The file comes with the bundle, in the one answer (chisel-cli's protocol).
 //!
 //! The text is parsed again here, by tsundere's own front end. The step after this one hands over
 //! chisel's tree instead (both projects are on the same `swc_ecma_ast`), which is what carries the
