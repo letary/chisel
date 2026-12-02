@@ -21,4 +21,8 @@ path = "src/main.rs"
 chisel-cli = { path = "../chisel-cli" }
 serde_json = "1"
 # The engine through its library, `tsun` (crates/cli there): one function, text to a file.
-tsun = { path = "../../../../Research/tsundere/crates/cli" }
+# Pinned to a commit: a bytecode file belongs to one version of the engine, so the hosts that
+# load what this binary writes are built from the same one. To build against a checkout beside
+# this repository instead (a change in both projects at once):
+#   cargo build --release --config 'patch."https://github.com/letary/tsundere".tsun.path="../../../../Research/tsundere/crates/cli"'
+tsun = { git = "https://github.com/letary/tsundere", rev = "885eea08de82f359cbd7d3a1df05ae3a94929793" }

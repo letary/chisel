@@ -1567,6 +1567,7 @@ checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 [[package]]
 name = "tsun"
 version = "0.0.0"
+source = "git+https://github.com/letary/tsundere?rev=885eea08de82f359cbd7d3a1df05ae3a94929793#885eea08de82f359cbd7d3a1df05ae3a94929793"
 dependencies = [
  "tsundere-builtins",
  "tsundere-front",
@@ -1576,6 +1577,7 @@ dependencies = [
 [[package]]
 name = "tsundere-builtins"
 version = "0.0.0"
+source = "git+https://github.com/letary/tsundere?rev=885eea08de82f359cbd7d3a1df05ae3a94929793#885eea08de82f359cbd7d3a1df05ae3a94929793"
 dependencies = [
  "icu_normalizer",
  "libm",
@@ -1586,6 +1588,7 @@ dependencies = [
 [[package]]
 name = "tsundere-front"
 version = "0.0.0"
+source = "git+https://github.com/letary/tsundere?rev=885eea08de82f359cbd7d3a1df05ae3a94929793#885eea08de82f359cbd7d3a1df05ae3a94929793"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",
@@ -1598,6 +1601,7 @@ dependencies = [
 [[package]]
 name = "tsundere-regexp"
 version = "0.0.0"
+source = "git+https://github.com/letary/tsundere?rev=885eea08de82f359cbd7d3a1df05ae3a94929793#885eea08de82f359cbd7d3a1df05ae3a94929793"
 dependencies = [
  "memchr",
 ]
@@ -1605,6 +1609,7 @@ dependencies = [
 [[package]]
 name = "tsundere-vm"
 version = "0.0.0"
+source = "git+https://github.com/letary/tsundere?rev=885eea08de82f359cbd7d3a1df05ae3a94929793#885eea08de82f359cbd7d3a1df05ae3a94929793"
 dependencies = [
  "libc",
  "ryu-js",
