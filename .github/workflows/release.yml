@@ -1,4 +1,5 @@
-# On a `v*` tag: build chisel for every platform, attach archives to the GitHub release, and publish
+# On a `v*` tag: build chisel for every platform (the binary with the bytecode back end,
+# crates/chisel-tsundere: a workspace of its own on the engine's nightly, see its README), attach archives to the GitHub release, and publish
 # the npm packages (esbuild-style per-platform distribution: @letary/chisel-<platform> + the
 # @letary/chisel resolver). Push a tag to trigger:  git tag v0.1.2 && git push origin v0.1.2
 #
@@ -38,13 +39,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # The nightly is the one crates/chisel-tsundere/rust-toolchain.toml names (the engine's): keep the two the same.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-11-18
           targets: ${{ matrix.target }}
       - name: Install musl tools
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
+        working-directory: crates/chisel-tsundere
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Archive + upload to the GitHub release
@@ -55,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then BIN=chisel.exe; else BIN=chisel; fi
-          mkdir -p dist && cp "target/${{ matrix.target }}/release/$BIN" "dist/$BIN"
+          mkdir -p dist && cp "crates/chisel-tsundere/target/${{ matrix.target }}/release/$BIN" "dist/$BIN"
           [ "$BIN" = "chisel" ] && strip "dist/$BIN" || true
           ( cd dist
             if [ "$BIN" = "chisel.exe" ]; then

@@ -16,13 +16,17 @@ bundle, no file, and a diagnostic that starts with `bytecode:`.
 
 ## Building
 
-This crate is a workspace of its own, outside chisel's, because it needs two things chisel proper
-does not:
+This crate is a workspace of its own, outside chisel's, because it builds on tsundere's nightly
+toolchain (`rust-toolchain.toml` here, the same channel as tsundere's) while chisel proper stays
+on stable. It is the binary a release ships (`.github/workflows/release.yml`): `@letary/chisel`
+on npm is this one.
 
-- a checkout of tsundere at `../../../../Research/tsundere` (a path dependency until that project
-  has a remote; then a `git` dependency with a `rev`, and this crate can become a feature of
-  `chisel-cli`);
-- tsundere's nightly toolchain (`rust-toolchain.toml` here, the same channel as tsundere's).
+The engine is a `git` dependency pinned to a commit of https://github.com/letary/tsundere. To
+work on both projects at once, build against a checkout instead:
+
+```
+cargo build --release --config 'patch."https://github.com/letary/tsundere".tsun.path="<tsundere>/crates/cli"'
+```
 
 ```
 cd crates/chisel-tsundere
