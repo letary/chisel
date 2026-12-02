@@ -20,9 +20,8 @@ path = "src/main.rs"
 [dependencies]
 chisel-cli = { path = "../chisel-cli" }
 serde_json = "1"
-tsundere-front = { path = "../../../../Research/tsundere/crates/front" }
-tsundere-vm = { path = "../../../../Research/tsundere/crates/vm" }
-tsundere-builtins = { path = "../../../../Research/tsundere/crates/builtins" }
+# The engine through its library, `tsun` (crates/cli there): one function, text to a file.
+tsun = { path = "../../../../Research/tsundere/crates/cli" }
 
 # tsundere's own patch (a patch applies in the workspace that is built, so it is repeated here):
 # the regular expression matcher with a bound on a match's work.

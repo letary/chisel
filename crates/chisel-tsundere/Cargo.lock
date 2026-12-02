@@ -205,9 +205,7 @@ version = "0.0.1"
 dependencies = [
  "chisel-cli",
  "serde_json",
- "tsundere-builtins",
- "tsundere-front",
- "tsundere-vm",
+ "tsun",
 ]
 
 [[package]]
@@ -1572,6 +1570,15 @@ name = "triomphe"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
+
+[[package]]
+name = "tsun"
+version = "0.0.0"
+dependencies = [
+ "tsundere-builtins",
+ "tsundere-front",
+ "tsundere-vm",
+]
 
 [[package]]
 name = "tsundere-builtins"
