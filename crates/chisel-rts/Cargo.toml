@@ -1,0 +1,34 @@
+# chisel with the bytecode back end: the `chisel` binary of chisel-cli, plus a mode that compiles
+# a bundle's text to a rust-ts bytecode file (README.md here).
+#
+# A workspace of its own, outside chisel's: it needs a checkout of rust-ts next to this
+# repository and that project's nightly toolchain, and chisel proper builds without either.
+# Build it from this folder: `cargo build --release` (the binary is target/release/chisel).
+
+[workspace]
+
+[package]
+name = "chisel-rts"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "chisel"
+path = "src/main.rs"
+
+[dependencies]
+chisel-cli = { path = "../chisel-cli" }
+serde_json = "1"
+rts-front = { path = "../../../../Research/rust-ts/crates/front" }
+rts-vm = { path = "../../../../Research/rust-ts/crates/vm" }
+rts-builtins = { path = "../../../../Research/rust-ts/crates/builtins" }
+
+# rust-ts's own patch (a patch applies in the workspace that is built, so it is repeated here):
+# the regular expression matcher with a bound on a match's work.
+[patch.crates-io]
+regress = { path = "../../../../Research/rust-ts/vendor/regress" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

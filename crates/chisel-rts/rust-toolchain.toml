@@ -1,0 +1,3 @@
+# rust-ts builds on this nightly only (its own rust-toolchain.toml): keep the two the same.
+[toolchain]
+channel = "nightly-2026-11-18"
