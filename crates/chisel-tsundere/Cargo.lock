@@ -1568,7 +1568,7 @@ checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 [[package]]
 name = "tsundere-builtins"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=5309d59c851baf67951f86afdc69fe96579ad3c5#5309d59c851baf67951f86afdc69fe96579ad3c5"
+source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
 dependencies = [
  "icu_normalizer",
  "libm",
@@ -1579,7 +1579,7 @@ dependencies = [
 [[package]]
 name = "tsundere-compiler"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=5309d59c851baf67951f86afdc69fe96579ad3c5#5309d59c851baf67951f86afdc69fe96579ad3c5"
+source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",
@@ -1592,7 +1592,7 @@ dependencies = [
 [[package]]
 name = "tsundere-core"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=5309d59c851baf67951f86afdc69fe96579ad3c5#5309d59c851baf67951f86afdc69fe96579ad3c5"
+source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
 dependencies = [
  "libc",
  "ryu-js",
@@ -1601,7 +1601,7 @@ dependencies = [
 [[package]]
 name = "tsundere-regexp"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=5309d59c851baf67951f86afdc69fe96579ad3c5#5309d59c851baf67951f86afdc69fe96579ad3c5"
+source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
 dependencies = [
  "memchr",
 ]
@@ -1609,7 +1609,7 @@ dependencies = [
 [[package]]
 name = "tsundere-vm"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=5309d59c851baf67951f86afdc69fe96579ad3c5#5309d59c851baf67951f86afdc69fe96579ad3c5"
+source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",
