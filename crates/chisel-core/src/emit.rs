@@ -1,10 +1,20 @@
 //! Codegen — AST back to JS. When `minify` is set we run the full SWC minifier (compress + mangle,
 //! including top-level mangling — the whole bundle is one closed scope with no exports, so every
 //! top-level name is private) and then print compactly. Without it, a readable pretty-print.
+//!
+//! A back end that compiles the tree gets the printed one, but for a bundle with declared number
+//! types (`types.rs`): it then gets a second minification of the same module in which the calls of
+//! the gates and of the functions with declared types stay calls (`types::protected`), so that
+//! the types reach it; the text keeps the minifier's own choices (a gate inlined as `+x` costs a
+//! JIT-less engine no call). Both are the one program: the same results, as the engine compiles
+//! either.
 
+use std::collections::HashSet;
+
+use swc_core::common::comments::{Comment, CommentKind, Comments, SingleThreadedComments};
 use swc_core::common::source_map::DefaultSourceMapGenConfig;
 use swc_core::common::sync::Lrc;
-use swc_core::common::{BytePos, LineCol, Mark, SourceMap};
+use swc_core::common::{BytePos, LineCol, Mark, SourceMap, DUMMY_SP};
 use swc_core::ecma::ast::{Module, Program};
 use swc_core::ecma::codegen::text_writer::JsWriter;
 use swc_core::ecma::codegen::{Config, Emitter};
@@ -14,14 +24,29 @@ use swc_core::ecma::transforms::base::fixer::{fixer, paren_remover};
 use swc_core::ecma::transforms::base::resolver;
 use swc_core::ecma::visit::VisitMutWith;
 
+use crate::types::{self, Types};
+
 /// Emit a `Module` to JS source. When `source_map` is set, also returns the source-map JSON (its
-/// `sources` are the original module paths, mapped against the shared `SourceMap`).
-pub fn codegen(cm: &Lrc<SourceMap>, module: &Module, minify: bool, source_map: bool) -> anyhow::Result<(String, Option<String>)> {
+/// `sources` are the original module paths, mapped against the shared `SourceMap`). `tree` sees
+/// the tree that is printed, after the minifier: what a back end compiles in place of the text;
+/// with declared number types (`types`), minified keeping their functions' calls (see the module
+/// comment).
+pub fn codegen(cm: &Lrc<SourceMap>, module: &Module, minify: bool, source_map: bool, types: &Types, tree: Option<&mut dyn FnMut(&Module)>) -> anyhow::Result<(String, Option<String>)> {
     // `fixer` inserts the parentheses the printer needs to stay correct — e.g. an IIFE at statement
     // position `(function(){…})()` (how TS namespaces/enums lower) would otherwise print as a
     // nameless function *declaration*. The minify path runs it inside `minify_module`; the readable
     // path needs it too.
-    let module = if minify { minify_module(cm, module.clone()) } else { fix_module(module.clone()) };
+    let printed = if minify { minify_module(cm, module.clone(), &Default::default()) } else { fix_module(module.clone()) };
+    if let Some(tree) = tree {
+        // After the text's minification, which nothing here may change.
+        let kept = if minify { types::protected(module, types) } else { Default::default() };
+        if kept.is_empty() {
+            tree(&printed);
+        } else {
+            tree(&minify_module(cm, module.clone(), &kept));
+        }
+    }
+    let module = printed;
 
     let mut buf = Vec::new();
     let mut mappings: Vec<(BytePos, LineCol)> = Vec::new();
@@ -65,13 +90,20 @@ fn fix_module(module: Module) -> Module {
 /// imports/exports were linked away), so free identifiers are exactly the host globals
 /// (`_creator*`, `console`, `Math`, `setLoop`, …) — the resolver marks those `unresolved`, and the
 /// mangler leaves them alone while renaming every (now-private) top-level binding.
-fn minify_module(cm: &Lrc<SourceMap>, module: Module) -> Module {
+///
+/// The calls that start at the places `kept` are the minifier's `/*#__NOINLINE__*/` calls
+/// (`types::protected`): the comments go to the minifier only.
+fn minify_module(cm: &Lrc<SourceMap>, module: Module, kept: &HashSet<BytePos>) -> Module {
     let unresolved_mark = Mark::new();
     let top_level_mark = Mark::new();
 
     let mut program = Program::Module(module);
     // A fresh resolver pass over the merged module so the minifier sees consistent scopes/marks.
     program.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, false));
+    let comments = SingleThreadedComments::default();
+    for pos in kept {
+        comments.add_leading(*pos, Comment { kind: CommentKind::Block, span: DUMMY_SP, text: "#__NOINLINE__".into() });
+    }
     // The compressor works on a tree WITHOUT `Expr::Paren` (swc's own pipeline removes them first; the
     // `fixer` below puts back the ones the output needs). Its passes tell a function by the node's kind,
     // and a parenthesised one — `const set = ((...args) => { … }) as any`, what a TS cast leaves — is
@@ -85,7 +117,7 @@ fn minify_module(cm: &Lrc<SourceMap>, module: Module) -> Module {
     let mut program = optimize(
         program,
         cm.clone(),
-        None,
+        if kept.is_empty() { None } else { Some(&comments as &dyn Comments) },
         None,
         &MinifyOptions {
             // The same closed scope lets the compressor work on the top level: a constant it has inlined

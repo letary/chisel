@@ -1,10 +1,11 @@
 //! The module graph: parse every reachable module (resolver + TS-strip), and extract its imports,
-//! exports, and the hygiene contexts (`SyntaxContext`) the linker keys on.
+//! exports, and the hygiene contexts (`SyntaxContext`) the linker keys on. The declared number
+//! types are collected between the two (`types.rs`).
 //!
 //! Each module gets fresh resolver marks, so a top-level binding is globally identified by
 //! `(name, top_level_ctxt)` and a free/global reference by `(name, unresolved_ctxt)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_core::atoms::{Atom, Wtf8Atom};
 use swc_core::common::sync::Lrc;
@@ -19,6 +20,7 @@ use crate::parse;
 use crate::reactive_ui;
 use crate::resolve;
 use crate::tla;
+use crate::types::{self, Types};
 use crate::vocab::Vocab;
 
 /// A specifier that imports a non-JS/TS file is an asset (`./hero.png`, `./model.glb`, `./font.ttf`).
@@ -248,6 +250,11 @@ pub struct ModuleInfo {
 pub struct ModuleGraph {
     pub modules: Vec<ModuleInfo>,
     pub path_to_id: HashMap<String, usize>,
+    /// The modules' declared number types (`types.rs`), and the modules that declare any.
+    pub types: Types,
+    pub typed: HashSet<usize>,
+    /// What each module says of types, for the struct classes (`structs.rs`), by module id.
+    pub type_info: Vec<crate::structs::ModuleTypes>,
 }
 
 impl ModuleGraph {
@@ -334,6 +341,10 @@ pub fn build(
     // Each entry holds the raw (string-source) imports/exports until all paths are interned.
     let mut raw_imports: Vec<Vec<(String, Vec<ImportSpec>)>> = Vec::new();
 
+    let mut types = Types::default();
+    let mut typed = HashSet::new();
+    let mut type_info = Vec::new();
+
     let mut queue: Vec<String> = Vec::new();
     let enqueue = |q: &mut Vec<String>, seen: &HashMap<String, usize>, p: String| {
         if !seen.contains_key(&p) && !q.contains(&p) {
@@ -360,9 +371,14 @@ pub fn build(
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         module.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
+        let unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved_mark);
+        // The declared number types, while the annotations are there to read.
+        if types::collect(&module, unresolved_ctxt, &vocab.types, &mut types) {
+            typed.insert(modules.len());
+        }
+        type_info.push(crate::structs::collect(&module, unresolved_ctxt));
         parse::strip_types(&mut module, unresolved_mark, top_level_mark);
 
-        let unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved_mark);
         let top_level_ctxt =
             first_top_binding_ctxt(&module).unwrap_or_else(|| SyntaxContext::empty().apply_mark(top_level_mark));
 
@@ -563,7 +579,7 @@ pub fn build(
         modules[i].imports = resolved;
     }
 
-    let mut graph = ModuleGraph { modules, path_to_id };
+    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info };
 
     // Reactive-UI desugaring (memoized children maps + auto-wrapped signal reads), over the WHOLE
     // graph: a signal imported from another module is a signal where it is read. Keys on free

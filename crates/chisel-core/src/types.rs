@@ -1,0 +1,380 @@
+//! The declared number types `f64` / `i32` of a bundle's modules, for a back end that compiles
+//! typed code (the tsundere engine: `Tree::types`). TypeScript sees both as aliases of `number`;
+//! the engine compiles a variable, a parameter or a result declared with one of them to unchecked
+//! number instructions, after checking every flow into it. The text of the bundle carries none of
+//! this: the types are stripped with the rest of TypeScript's syntax, and travel beside the tree.
+//!
+//! - **Collected before stripping** ([`collect`]), from each module right after the resolver, so a
+//!   type's name is known for what it refers to: the SDK's alias is the global one (a free name,
+//!   the vocabulary's `types.f64` / `types.i32`), a type the module declares under that name is
+//!   not, and a module's own alias of the global one (`type Meters = f64`, chains of them) is. An
+//!   alias another module exports is not followed. Each type is kept by where its node starts,
+//!   which the linker and the minifier keep, as they keep the places real names are found by
+//!   (`real_names.rs`): a variable's or a parameter's name (its `BindingIdent`), a function's node
+//!   (a `Function`, an `ArrowExpr`) for its result. A class field's type is not collected: the
+//!   engine has no typed fields.
+//! - **The gates** ([`gates`]): `f64(x)` / `i32(x)` are the SDK's functions (`+x`, `x | 0`), which
+//!   the minifier renames like any other, so the table names their declarations, found from the
+//!   inject entries through the vocabulary; the engine compiles a call of one to the conversion.
+//! - **Kept as calls in the back end's tree** ([`protected`]): the minifier would inline a gate as
+//!   `+x` (which the engine's rules read as a dynamic value) and a function called once into its
+//!   caller (its parameters and result gone). The tree a back end compiles is minified a second
+//!   time with each call of a gate or of a function with declared types marked
+//!   `/*#__NOINLINE__*/` for the minifier (`emit.rs`), so such a function stays a module-level
+//!   declaration called by name, which is what the engine can type. The text is the first
+//!   minification, the minifier's own: the same text as without types; a bundle with no such call
+//!   is minified once.
+//! - **Checked as written** ([`checks`]): the modules that declare types, or import a function that
+//!   does, as parsed and stripped, before linking, with the signatures of their typed imports; a
+//!   back end with the engine checks them by its rules, and an error fails the build at its place
+//!   in the module (`Hooks::check`).
+//! - **Struct classes** are `structs.rs`'s: collected beside these, resolved across the modules,
+//!   and carried in the same table (`Types::structs`, the predictions).
+
+use std::collections::{HashMap, HashSet};
+
+use swc_core::common::sync::Lrc;
+use swc_core::common::{BytePos, SourceMap, SyntaxContext};
+use swc_core::ecma::ast::*;
+use swc_core::ecma::visit::{Visit, VisitWith};
+
+use crate::graph::{resolve_export, ModuleGraph};
+use crate::vocab;
+
+/// A declared number type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumType {
+    F64,
+    I32,
+}
+
+/// The element type of a typed array a hint names (`Float32Array` ...: the global constructors'
+/// names, which chisel knows as JS's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedArray {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TypedArray {
+    /// The typed array a global constructor's name is.
+    pub fn of_name(name: &str) -> Option<TypedArray> {
+        Some(match name {
+            "Int8Array" => TypedArray::Int8,
+            "Uint8Array" => TypedArray::Uint8,
+            "Uint8ClampedArray" => TypedArray::Uint8Clamped,
+            "Int16Array" => TypedArray::Int16,
+            "Uint16Array" => TypedArray::Uint16,
+            "Int32Array" => TypedArray::Int32,
+            "Uint32Array" => TypedArray::Uint32,
+            "Float32Array" => TypedArray::Float32,
+            "Float64Array" => TypedArray::Float64,
+            _ => return None,
+        })
+    }
+}
+
+/// What a place is predicted to hold besides an instance of a struct class (`Types::predicted`
+/// keeps those), for the engine (its `Hint`): a dense array (`f64[]`, `i32[]`, `Array<f64>`), a
+/// typed array, an array of struct instances (`Vec3[]`), an instance of a class whose fields are
+/// declared with hints, an object of an annotated type (an object literal type, an interface).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hint {
+    Struct(BytePos),
+    Class(BytePos),
+    Object(Vec<(String, Hint)>),
+    Dense(NumType),
+    Elements(BytePos),
+    Typed(TypedArray),
+}
+
+/// The declared types of a bundle, each by where its node starts (see the module comment).
+#[derive(Clone, Debug, Default)]
+pub struct Types {
+    /// A variable's or a parameter's type, by where its name starts.
+    pub bindings: HashMap<BytePos, NumType>,
+    /// A function's result, by where its node starts (a `Function`, an `ArrowExpr`).
+    pub results: HashMap<BytePos, NumType>,
+    /// The gate functions, by where their `Function` node starts: the type each converts to.
+    pub gates: HashMap<BytePos, NumType>,
+    /// The struct classes, by where each one's node starts: its fields and their types
+    /// (`structs.rs`).
+    pub structs: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
+    /// The predictions: a binding (by where its name starts) or a function's result (by where its
+    /// node starts) declared with a struct class, the class by where its node starts.
+    pub predicted: HashMap<BytePos, BytePos>,
+    pub predicted_results: HashMap<BytePos, BytePos>,
+    /// The other hints (`Hint`): a binding (by where its name starts) or a function's result (by
+    /// where its node starts) declared with one (`structs.rs`).
+    pub hints: HashMap<BytePos, Hint>,
+    pub hint_results: HashMap<BytePos, Hint>,
+    /// The fields a class (a struct class or another) declares with a hint, by where the class's
+    /// node starts, in order.
+    pub fields: HashMap<BytePos, Vec<(String, Hint)>>,
+}
+
+impl Types {
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+            && self.results.is_empty()
+            && self.gates.is_empty()
+            && self.structs.is_empty()
+            && self.hints.is_empty()
+            && self.hint_results.is_empty()
+            && self.fields.is_empty()
+    }
+
+    /// Whether the program declares any type (the gates alone are the SDK's): a number type, a
+    /// struct class or a hint.
+    pub fn declared(&self) -> bool {
+        !self.bindings.is_empty() || !self.results.is_empty() || !self.structs.is_empty() || !self.hints.is_empty() || !self.hint_results.is_empty() || !self.fields.is_empty()
+    }
+
+    /// The types a function declares: its parameters' and its result's.
+    pub fn signature(&self, f: &Function) -> Signature {
+        let params = f.params.iter().map(|p| if let Pat::Ident(b) = &p.pat { self.bindings.get(&b.id.span.lo).copied() } else { None }).collect();
+        Signature { params, result: self.results.get(&f.span.lo).copied() }
+    }
+}
+
+/// The declared types of a function's parameters (by position) and result.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Signature {
+    pub params: Vec<Option<NumType>>,
+    pub result: Option<NumType>,
+}
+
+impl Signature {
+    pub fn typed(&self) -> bool {
+        self.result.is_some() || self.params.iter().any(Option::is_some)
+    }
+}
+
+/// Collects the declared types of `module`, after the resolver and before the types are stripped
+/// (`unresolved`: its free names' context). Whether it declared any.
+pub fn collect(module: &Module, unresolved: SyntaxContext, names: &vocab::Types, out: &mut Types) -> bool {
+    let mut aliases = Aliases(HashMap::new());
+    module.visit_with(&mut aliases);
+    let mut c = Collect { names, unresolved, aliases: HashMap::new(), out, found: false };
+    // A module's aliases of the types, chains included: as many rounds as there are aliases.
+    for _ in 0..aliases.0.len() {
+        let known: HashMap<_, _> = aliases.0.iter().filter_map(|(id, t)| c.num_type(t).map(|n| (id.clone(), n))).collect();
+        if known.len() == c.aliases.len() {
+            break;
+        }
+        c.aliases = known;
+    }
+    module.visit_with(&mut c);
+    c.found
+}
+
+/// The type aliases a module declares, by their identity.
+struct Aliases(HashMap<Id, TsType>);
+
+impl Visit for Aliases {
+    fn visit_ts_type_alias_decl(&mut self, d: &TsTypeAliasDecl) {
+        if d.type_params.is_none() {
+            self.0.insert(d.id.to_id(), (*d.type_ann).clone());
+        }
+    }
+}
+
+struct Collect<'a> {
+    names: &'a vocab::Types,
+    unresolved: SyntaxContext,
+    aliases: HashMap<Id, NumType>,
+    out: &'a mut Types,
+    found: bool,
+}
+
+impl Collect<'_> {
+    /// `f64` / `i32` as a type: the SDK's alias (the free name) or the module's alias of it. A
+    /// bare reference only, as the engine reads an annotation.
+    fn num_type(&self, t: &TsType) -> Option<NumType> {
+        let TsType::TsTypeRef(r) = t else { return None };
+        let TsEntityName::Ident(id) = &r.type_name else { return None };
+        if r.type_params.is_some() {
+            return None;
+        }
+        if id.ctxt == self.unresolved {
+            return match id.sym.as_str() {
+                n if !n.is_empty() && n == self.names.f64 => Some(NumType::F64),
+                n if !n.is_empty() && n == self.names.i32 => Some(NumType::I32),
+                _ => None,
+            };
+        }
+        self.aliases.get(&id.to_id()).copied()
+    }
+
+    fn ann(&self, t: Option<&TsTypeAnn>) -> Option<NumType> {
+        self.num_type(&t?.type_ann)
+    }
+}
+
+impl Visit for Collect<'_> {
+    fn visit_binding_ident(&mut self, b: &BindingIdent) {
+        if let Some(t) = self.ann(b.type_ann.as_deref()) {
+            self.out.bindings.insert(b.id.span.lo, t);
+            self.found = true;
+        }
+    }
+
+    fn visit_function(&mut self, f: &Function) {
+        if let Some(t) = self.ann(f.return_type.as_deref()) {
+            self.out.results.insert(f.span.lo, t);
+            self.found = true;
+        }
+        f.visit_children_with(self);
+    }
+
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        if let Some(t) = self.ann(a.return_type.as_deref()) {
+            self.out.results.insert(a.span.lo, t);
+            self.found = true;
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// The function declared at the top level of `module` under `name`.
+fn top_fn<'a>(module: &'a Module, name: &str) -> Option<&'a Function> {
+    module.body.iter().find_map(|item| {
+        let decl = match item {
+            ModuleItem::Stmt(Stmt::Decl(d)) => d,
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(e)) => &e.decl,
+            _ => return None,
+        };
+        match decl {
+            Decl::Fn(f) if f.ident.sym == name => Some(&*f.function),
+            _ => None,
+        }
+    })
+}
+
+/// The gates: the functions the inject entries export under the vocabulary's names, by where
+/// each one's node starts.
+pub fn gates(graph: &ModuleGraph, inject: &[usize], names: &vocab::Types) -> HashMap<BytePos, NumType> {
+    let mut out = HashMap::new();
+    for (name, t) in [(&names.f64, NumType::F64), (&names.i32, NumType::I32)] {
+        if name.is_empty() {
+            continue;
+        }
+        for &id in inject {
+            let found = resolve_export(graph, id, name).and_then(|(m, local)| top_fn(&graph.get(m).module, &local));
+            if let Some(f) = found {
+                out.insert(f.span.lo, t);
+            }
+        }
+    }
+    out
+}
+
+/// The calls a back end's tree keeps (see the module comment): every place a call of a gate or a
+/// function with a declared type starts, in the linked `module`. Its callees are the function
+/// declarations whose node the table names; a call names one by its identity.
+pub fn protected(module: &Module, types: &Types) -> HashSet<BytePos> {
+    struct Fns<'a>(&'a Types, HashSet<Id>);
+    impl Visit for Fns<'_> {
+        fn visit_fn_decl(&mut self, d: &FnDecl) {
+            let f = &d.function;
+            if self.0.gates.contains_key(&f.span.lo) || self.0.signature(f).typed() {
+                self.1.insert(d.ident.to_id());
+            }
+            d.visit_children_with(self);
+        }
+    }
+    struct Calls<'a>(&'a HashSet<Id>, HashSet<BytePos>);
+    impl Visit for Calls<'_> {
+        fn visit_call_expr(&mut self, c: &CallExpr) {
+            if let Callee::Expr(e) = &c.callee {
+                if matches!(&**e, Expr::Ident(id) if self.0.contains(&id.to_id())) && !c.span.lo.is_dummy() {
+                    self.1.insert(c.span.lo);
+                }
+            }
+            c.visit_children_with(self);
+        }
+    }
+    if types.is_empty() {
+        return HashSet::new();
+    }
+    let mut fns = Fns(types, HashSet::new());
+    module.visit_with(&mut fns);
+    let mut calls = Calls(&fns.1, HashSet::new());
+    module.visit_with(&mut calls);
+    calls.1
+}
+
+/// The declared types (not the gates) that have their node in `module`, by where it starts: in the
+/// minified tree, those the minifier kept the place of.
+pub fn present(module: &Module, types: &Types) -> HashSet<BytePos> {
+    struct Present<'a>(&'a Types, HashSet<BytePos>);
+    impl Visit for Present<'_> {
+        fn visit_binding_ident(&mut self, b: &BindingIdent) {
+            if self.0.bindings.contains_key(&b.id.span.lo) {
+                self.1.insert(b.id.span.lo);
+            }
+        }
+        fn visit_function(&mut self, f: &Function) {
+            if self.0.results.contains_key(&f.span.lo) {
+                self.1.insert(f.span.lo);
+            }
+            f.visit_children_with(self);
+        }
+        fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+            if self.0.results.contains_key(&a.span.lo) {
+                self.1.insert(a.span.lo);
+            }
+            a.visit_children_with(self);
+        }
+    }
+    let mut p = Present(types, HashSet::new());
+    module.visit_with(&mut p);
+    p.1
+}
+
+/// One module the check gets ([`checks`]): as parsed, with the signatures of the typed functions
+/// it imports, by their local names.
+pub struct Checked<'a> {
+    pub path: &'a str,
+    pub module: &'a Module,
+    pub imports: HashMap<String, Signature>,
+}
+
+/// What a back end checks the declared types of (`Hooks::check`).
+pub struct Checks<'a> {
+    /// The source map the modules' spans belong to.
+    pub cm: &'a Lrc<SourceMap>,
+    pub types: &'a Types,
+    pub modules: Vec<Checked<'a>>,
+}
+
+/// The modules of `graph` the check gets: those that declare types (`typed`, by module id) and
+/// those that import a function that does.
+pub fn checks<'a>(graph: &'a ModuleGraph, cm: &'a Lrc<SourceMap>, types: &'a Types, typed: &HashSet<usize>) -> Checks<'a> {
+    let mut modules = Vec::new();
+    for m in &graph.modules {
+        let mut imports = HashMap::new();
+        for (target, specs) in &m.imports {
+            for s in specs {
+                let origin = resolve_export(graph, *target, &s.imported).and_then(|(o, local)| top_fn(&graph.get(o).module, &local));
+                // A gate imported by name (a module of the SDK's own): to the check, a function of
+                // one parameter whose result has the gate's type, which is what a call of it is.
+                let gate = origin.and_then(|f| types.gates.get(&f.span.lo)).map(|t| Signature { params: vec![None], result: Some(*t) });
+                if let Some(sig) = gate.or_else(|| origin.map(|f| types.signature(f)).filter(Signature::typed)) {
+                    imports.insert(s.local.clone(), sig);
+                }
+            }
+        }
+        if typed.contains(&m.id) || !imports.is_empty() {
+            modules.push(Checked { path: &m.path, module: &m.module, imports });
+        }
+    }
+    Checks { cm, types, modules }
+}

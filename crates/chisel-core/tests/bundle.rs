@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use chisel_core::{bundle, Format, Input};
+use chisel_core::{Format, Input};
+use common::bundle;
 
 mod common;
 
@@ -1234,4 +1235,52 @@ fn minify_keeps_class_names() {
     assert!(out.code.contains("class PlayerController"), "{}", out.code);
     assert!(out.code.contains("class Circle"), "{}", out.code);
     assert!(!out.code.contains("helperWithALongName"), "a function is still renamed:\n{}", out.code);
+}
+
+// The back end gets the tree the bundle is printed from, with the functions' real names: by the
+// span of each function's node, which the minifier keeps, the name a stack should show.
+#[test]
+fn the_back_end_gets_the_tree_and_the_real_names() {
+    use chisel_core::{Hooks, Tree};
+    use swc_core::ecma::ast::{ArrowExpr, Constructor, Function};
+    use swc_core::ecma::visit::{Visit, VisitWith};
+    struct Starts(Vec<swc_core::common::BytePos>);
+    impl Visit for Starts {
+        fn visit_function(&mut self, f: &Function) {
+            self.0.push(f.span.lo);
+            f.visit_children_with(self);
+        }
+        fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+            self.0.push(a.span.lo);
+            a.visit_children_with(self);
+        }
+        fn visit_constructor(&mut self, c: &Constructor) {
+            self.0.push(c.span.lo);
+            c.visit_children_with(self);
+        }
+    }
+    let player = "export class Player {\n  hp = 3;\n  constructor(public name: string) {}\n  get alive(): boolean { return this.hp > 0 }\n  update(dt: number): void { this.hp -= dt; if (!this.alive) throw new Error(this.name) }\n  onHit = (n: number) => { this.hp -= n }\n}\n";
+    let main = "import { Player } from './player'\nfunction runGame(p: Player, steps: number) { for (let i = 0; i < steps; i++) p.update(1) }\nconst device = { language(): string { return 'en' }, scale: (x: number) => x * 2 }\nconst p = new Player(device.language())\np.onHit(device.scale(1))\nrunGame(p, 1)\nrunGame(p, 2)\nconsole.log(device)\n";
+    let files = [("/main.ts", main), ("/player.ts", player)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+    let input = Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: true, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None };
+    let mut seen: Option<Vec<String>> = None;
+    let out = chisel_core::bundle(
+        input,
+        Hooks {
+            tree: Some(&mut |tree: Tree| {
+                // Every function of the tree is one the modules wrote: its span survived the minifier.
+                let mut starts = Starts(Vec::new());
+                tree.module.visit_with(&mut starts);
+                assert!(!starts.0.is_empty() && starts.0.iter().all(|lo| !lo.is_dummy()));
+                seen = Some(starts.0.iter().filter_map(|lo| tree.names.get(lo).cloned()).collect());
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(!out.code.contains("runGame"), "{}", out.code);
+    let seen = seen.expect("the back end saw the tree");
+    for name in ["runGame", "Player.constructor", "get Player.alive", "Player.update", "Player.onHit", "device.language", "device.scale"] {
+        assert!(seen.iter().any(|n| n == name), "{name} in {seen:?}");
+    }
 }

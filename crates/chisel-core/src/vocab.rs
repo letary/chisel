@@ -6,7 +6,8 @@
 //! `sdk/src/chisel.ts`) and the bundler passes it as `Input.vocab`. A bundle with `vocab` uses the
 //! manifest's entries in place of the built-in ones — a list the manifest gives replaces the default
 //! list outright, nothing is merged. Without `vocab` (an SDK older than the manifest) the built-in
-//! defaults below apply: they are the schema-1 manifest, kept for one release as that fallback.
+//! defaults below apply: they are the schema-1 manifest, kept for one release as that fallback
+//! (and schema 2's `types`, the names an SDK that has them gives).
 //!
 //! Schema rule: `schema` is the manifest's contract version. A NEWER schema than [`SCHEMA`] is a hard
 //! error (the SDK needs a newer chisel). A group, field or role the manifest omits takes its default
@@ -28,8 +29,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-/// The manifest schema this chisel implements.
-pub const SCHEMA: u64 = 1;
+/// The manifest schema this chisel implements. Schema 2 added `types`.
+pub const SCHEMA: u64 = 2;
 
 /// The whole manifest. Every group is optional on the wire: a missing one takes its default.
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +43,7 @@ pub struct Vocab {
     pub fusion: Fusion,
     pub comp_write: CompWrite,
     pub assets: Assets,
+    pub types: Types,
 }
 
 impl Vocab {
@@ -74,6 +76,7 @@ impl Default for Vocab {
             fusion: Fusion::default(),
             comp_write: CompWrite::default(),
             assets: Assets::default(),
+            types: Types::default(),
         }
     }
 }
@@ -511,6 +514,25 @@ pub struct Assets {
 impl Default for Assets {
     fn default() -> Self {
         Assets { macro_name: "asset".into() }
+    }
+}
+
+/// The declared number types (`types.rs`): the SDK's names of `f64` and `i32`, each both a type
+/// (an alias of `number`, global to the app's code) and a value, the gate function that
+/// converts to it (an inject export, `+x` / `x | 0`); and of the struct marker (`structs.rs`), an
+/// empty interface a struct class implements.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Types {
+    pub f64: String,
+    pub i32: String,
+    #[serde(rename = "struct")]
+    pub struct_name: String,
+}
+
+impl Default for Types {
+    fn default() -> Self {
+        Types { f64: "f64".into(), i32: "i32".into(), struct_name: "Struct".into() }
     }
 }
 

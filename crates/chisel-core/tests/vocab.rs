@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 
-use chisel_core::{bundle, Format, Input, Output};
+use chisel_core::{Format, Input, Output};
+use common::bundle;
 use serde_json::{json, Value};
 
 mod common;
@@ -77,7 +78,7 @@ fn renamed_ui() -> Value {
 fn the_fixture_is_a_complete_manifest_of_this_schema() {
     let v = common::sdk_vocab().unwrap();
     assert_eq!(v["schema"].as_u64(), Some(chisel_core::vocab::SCHEMA), "fixtures/vocab.json is not this chisel's schema");
-    for group in ["ui", "signals", "fusion", "compWrite", "assets"] {
+    for group in ["ui", "signals", "fusion", "compWrite", "assets", "types"] {
         assert!(v.get(group).is_some(), "fixtures/vocab.json lacks `{group}` — the tests would run on a default");
     }
     chisel_core::vocab::Vocab::from_input(Some(&v)).expect("the fixture parses");

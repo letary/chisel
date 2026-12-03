@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use chisel_core::{bundle, Format, Input};
+use chisel_core::{Format, Input};
+use common::bundle;
 
 mod common;
 

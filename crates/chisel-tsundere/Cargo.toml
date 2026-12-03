@@ -1,8 +1,10 @@
 # chisel with the bytecode back end: the `chisel` binary of chisel-cli, plus a mode that compiles
-# a bundle's text to a tsundere bytecode file (README.md here).
+# a bundle's text to a tsundere bytecode file (README.md here). The back end is this crate's
+# library (src/lib.rs), which a tool that bundles and runs a project depends on; the binary is its
+# thin `main`.
 #
-# A workspace of its own, outside chisel's: it needs a checkout of tsundere next to this
-# repository and that project's nightly toolchain, and chisel proper builds without either.
+# A workspace of its own, outside chisel's: it needs the engine's nightly toolchain, and chisel
+# proper builds without it.
 # Build it from this folder: `cargo build --release` (the binary is target/release/chisel).
 
 [workspace]
@@ -19,13 +21,15 @@ path = "src/main.rs"
 
 [dependencies]
 chisel-cli = { path = "../chisel-cli" }
+chisel-core = { path = "../chisel-core" }
 serde_json = "1"
-# The engine through its library, `tsun` (crates/cli there): one function, text to a file.
-# Pinned to a commit: a bytecode file belongs to one version of the engine, so the hosts that
-# load what this binary writes are built from the same one. To build against a checkout beside
-# this repository instead (a change in both projects at once):
-#   cargo build --release --config 'patch."https://github.com/letary/tsundere".tsun.path="../../../../Research/tsundere/crates/cli"'
-tsun = { git = "https://github.com/letary/tsundere", rev = "650d42b6d1037c7f70253ae9eca6a2505802a133" }
+# The engine through its library, `tsundere-vm` (crates/vm there), with its `bundler` feature:
+# chisel's tree to a bytecode file, and the check of the declared types. Pinned to a commit: a
+# bytecode file belongs to one version of the engine, so the hosts that load what this binary
+# writes are built from the same one. To build against a checkout beside this repository instead
+# (a change in both projects at once; the same flag for `cargo test`):
+#   cargo build -j 8 --release --config 'patch."https://github.com/letary/tsundere".tsundere-vm.path="../../../../Research/tsundere/crates/vm"'
+tsundere-vm = { git = "https://github.com/letary/tsundere", rev = "3f9c8c383e7ef86eb03437462a0e819df2669eae", features = ["bundler"] }
 
 # The shipped binary's profile: chisel's own (a workspace does not take another's).
 [profile.release]

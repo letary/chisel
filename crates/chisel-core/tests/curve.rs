@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 
-use chisel_core::{bundle, Format, Input, Output};
+use chisel_core::{Format, Input, Output};
+use common::bundle;
 
 mod common;
 

@@ -69,7 +69,7 @@ fn scan_via_bundle_input() {
         r#"{ "scan": true, "files": { "/main.ts": "import './x'", "/x.ts": "console.log(1)" } }"#,
     )
     .unwrap();
-    let out = chisel_core::bundle(input);
+    let out = chisel_core::bundle(input, chisel_core::Hooks::default());
     assert!(out.error.is_none());
     let scan = out.scan.expect("scan result present");
     assert_eq!(scan["/main.ts"].imports, vec!["/x.ts".to_string()]);

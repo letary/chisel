@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "ui": {
     "factories": [
       "UIColumn",
@@ -32,12 +32,11 @@
       "UISpacer",
       "UITabs",
       "UIVirtualizedList",
-      "NativeView",
-      "CameraView",
-      "MapView",
-      "QRScanner",
-      "WebView",
-      "RTCVideoView"
+      "UIGlassTabBarNode",
+      "UIMapNode",
+      "UICameraNode",
+      "UIWebViewNode",
+      "UIRTCVideoNode"
     ],
     "containers": [
       "UIColumn",
@@ -73,6 +72,9 @@
       "onBlur",
       "onOverlayTap",
       "onDetent",
+      "onDragStart",
+      "onDismiss",
+      "bindShow",
       "onEndReached",
       "onStartReached",
       "append",
@@ -86,6 +88,8 @@
       "dismissible",
       "transition",
       "setSourceRect",
+      "cache",
+      "preview",
       "push",
       "pop",
       "popToRoot",
@@ -96,13 +100,15 @@
       "update",
       "prepend",
       "removeByKey",
-      "on",
-      "off",
       "onReady",
       "onError",
       "onTap",
       "onMove",
-      "onScan",
+      "onNavigate",
+      "onLoad",
+      "onStop",
+      "onMessage",
+      "onResize",
       "flyTo",
       "jumpTo",
       "fitPoints",
@@ -244,5 +250,10 @@
   },
   "assets": {
     "macro": "asset"
+  },
+  "types": {
+    "f64": "f64",
+    "i32": "i32",
+    "struct": "Struct"
   }
 }

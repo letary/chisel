@@ -798,8 +798,20 @@ pub fn link(
         let names = &vocab.fusion;
         if let Some(t) = sdk_map.get(&Atom::from(names.vec3.class.as_str())) {
             let key = (t.sym.clone(), t.ctxt);
+            // The class's node, for the predictions of the locals fusion proves hold one.
+            let class = graph.modules.iter().find_map(|m| {
+                m.module.body.iter().find_map(|item| match item_decl(item) {
+                    Some(Decl::Class(c)) if c.ident.sym == key.0 && c.ident.ctxt == key.1 => Some(c.class.span.lo),
+                    _ => None,
+                })
+            });
             for i in 0..n {
-                crate::fusion::fuse_module(&mut graph.modules[i].module, key.clone(), &names.vec3);
+                let (_, vars) = crate::fusion::fuse_module(&mut graph.modules[i].module, key.clone(), &names.vec3);
+                if let Some(class) = class.filter(|c| graph.types.structs.contains_key(c)) {
+                    for at in vars {
+                        graph.types.predicted.entry(at).or_insert(class);
+                    }
+                }
             }
         }
         // Date chains: the `date()` value type. Enabled only when its module still declares the

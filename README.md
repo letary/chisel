@@ -88,8 +88,10 @@ produce.
 
 ## Use
 
-Build from source, or install the prebuilt binary from npm (resolves your platform automatically via
-optional `@letary/chisel-<platform>` packages — macOS/Linux/Windows, x64/arm64):
+chisel ships as a binary on npm, not on crates.io: `@letary/chisel` resolves your platform's
+prebuilt binary through optional `@letary/chisel-<platform>` packages (macOS/Linux/Windows,
+x64/arm64). The released binary is the one with the bytecode back end
+([`crates/chisel-tsundere`](crates/chisel-tsundere/README.md)). Or build from source:
 
 ```sh
 npm i @letary/chisel        # then: require("@letary/chisel").binaryPath()
@@ -142,7 +144,8 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
   built-in defaults apply (the schema-1 manifest, the fallback for an older SDK). Shape and docs:
   [`crates/chisel-core/src/vocab.rs`](crates/chisel-core/src/vocab.rs); the LeCodes SDK's manifest
   (`sdk/src/chisel.ts`) is copied to [`fixtures/vocab.json`](fixtures/vocab.json), which the pass
-  tests run on. Groups: `ui`, `signals`, `fusion` (`vec3`, `date`, `curve`), `compWrite`, `assets`.
+  tests run on. Groups: `ui`, `signals`, `fusion` (`vec3`, `date`, `curve`), `compWrite`, `assets`,
+  `types` (schema 2: the declared number types and their gates, below).
   Role maps (`fusion.vec3.methods`, `fusion.date.methods`, `fusion.curve.stops`, `…range`) name the
   SDK method each lowering mirrors — the lowering itself stays in chisel.
   `schema` is the manifest's contract version: a **newer** schema than this chisel implements is a
@@ -208,6 +211,24 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
   are exactly the host globals, which the resolver marks `unresolved` so they pass through by name.
   Bit-exact with fusion (no float reassociation). A class keeps its name (`keep_classnames`):
   `Class.name` is the written one on every engine.
+- **A back end gets the tree** (`Hooks::tree`, `Tree`): the module the printer prints, after the
+  minifier, with the source map its spans belong to and the functions' real names (`real_names.rs`:
+  `Player.update`, collected from the modules as written and keyed by where each function's node
+  starts, which the minifier keeps). The tsundere back end (`crates/chisel-tsundere`) compiles it to
+  a bytecode file whose stacks name the modules' files, lines and real names.
+- **Declared number types** (`types.rs`): `f64` / `i32` (the SDK's global aliases of `number`,
+  the vocabulary's `types`) on a variable, a parameter or a function's result are collected from
+  each module before its types are stripped, by where the node starts, as real names are, and go
+  to the back end with the tree (`Tree::types`), never into the text; so do the SDK's gate
+  functions `f64(x)` / `i32(x)` (`+x`, `x | 0`), found through the inject entries. The engine
+  compiles typed code where the minified tree bears a type out and drops the type where it does
+  not, never an error. For a bundle with such types the back end's tree is a second minification
+  in which the calls of the gates and of the typed functions stay calls (the minifier would inline
+  a gate as `+x` and a function called once into its caller, and the types with them); the text is
+  the first, the minifier's own, the same text as without the types. With the back end built in,
+  the modules that declare types (or import a function that does) are checked as parsed, before
+  linking, by the engine's rules (`Hooks::check`): an error fails the build at its place in the
+  module.
 - **No manifest needed** for DCE — classes and members are discovered structurally from the AST, so
   nothing can drift out of sync.
 

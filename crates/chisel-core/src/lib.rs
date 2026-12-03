@@ -18,10 +18,13 @@ pub mod graph;
 pub mod link;
 pub mod parse;
 pub mod reactive_ui;
+pub mod real_names;
 pub mod resolve;
 pub mod scan;
+pub mod structs;
 pub mod text_code;
 pub mod tla;
+pub mod types;
 pub mod vocab;
 
 /// Output module format.
@@ -120,12 +123,49 @@ pub struct Output {
     pub scan: Option<HashMap<String, scan::ScanModule>>,
 }
 
-/// Bundle a project. Never panics on user error — failures surface in `Output::error`.
-pub fn bundle(input: Input) -> Output {
+/// The bundle as a tree, for a back end that compiles it in place of its text ([`Hooks::tree`]):
+/// what the printer prints, after the minifier; for a bundle with declared number types, a
+/// minification of its own that keeps their functions' calls ([`types`], `emit.rs`).
+pub struct Tree<'a> {
+    /// The program: the linked modules' statements, minified when `Input.minify` is. The text of
+    /// `Format::Iife` wraps these in `(()=>{…})();`, which changes nothing a script observes: the
+    /// tree is the program of either format.
+    pub module: &'a swc_core::ecma::ast::Module,
+    /// The source map the tree's spans belong to: a node's file (the module paths, as a source
+    /// map's `sources`), line and column. A node the bundler or the minifier made has a dummy span.
+    pub cm: &'a swc_core::common::sync::Lrc<swc_core::common::SourceMap>,
+    /// The functions' real names ([`real_names`]): by where a function's node starts, the name a
+    /// stack should show for it, as the modules wrote it.
+    pub names: &'a HashMap<swc_core::common::BytePos, String>,
+    /// The modules' declared number types and the gate functions ([`types`]), by where their nodes
+    /// start, as `names`: what the text does not say.
+    pub types: &'a types::Types,
+}
+
+/// A check of the modules' declared types before they are linked ([`Hooks::check`]): the
+/// errors it returns (`path:line:col: message`) fail the build.
+pub type Check<'a> = &'a dyn Fn(&types::Checks) -> Vec<String>;
+
+/// What a back end hooks into a bundle ([`bundle`]); `Hooks::default()` hooks nothing, a plain
+/// bundle.
+#[derive(Default)]
+pub struct Hooks<'a> {
+    /// Called with the modules that declare number types or import a function that does
+    /// ([`types::checks`]), as parsed, before linking: an error it returns fails the build. A
+    /// program that declares no types is not checked.
+    pub check: Option<Check<'a>>,
+    /// Called with the bundle's tree ([`Tree`]) before it is printed: how a back end compiles what
+    /// the text says without parsing the text again.
+    pub tree: Option<&'a mut dyn FnMut(Tree)>,
+}
+
+/// Bundle a project, with what a back end hooks in (`Hooks::default()`: nothing). Never panics on
+/// user error — failures surface in `Output::error`.
+pub fn bundle(input: Input, hooks: Hooks) -> Output {
     if input.scan {
         return Output { scan: Some(scan::scan(&input.files)), ..Default::default() };
     }
-    match bundle_inner(&input) {
+    match bundle_inner(&input, hooks.check, hooks.tree) {
         Ok((code, map, diagnostics)) => Output { code, map, diagnostics, ..Default::default() },
         Err(e) => Output { error: Some(format!("{e:#}")), ..Default::default() },
     }
@@ -133,7 +173,7 @@ pub fn bundle(input: Input) -> Output {
 
 /// `(code, source map, diagnostics)`. Diagnostics are non-fatal build-time findings (today: particle
 /// curve chains that native would reject at set time) — `path:line:col: message`.
-fn bundle_inner(input: &Input) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
+fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
     if !input.files.contains_key(&input.entry) {
         anyhow::bail!("Entrypoint not found: {}", input.entry);
     }
@@ -155,10 +195,39 @@ fn bundle_inner(input: &Input) -> anyhow::Result<(String, Option<String>, Vec<St
         let mut g = graph::build(&cm, &input.files, &entries, &input.assets, &input.define, input.reactive_ui, input.flatten_ui, &vocab)?;
         let entry_id = g.path_to_id[&input.entry];
         let inject_ids: Vec<usize> = input.inject.iter().map(|p| g.path_to_id[p]).collect();
+        // The declared number types: the gates are the inject entries' functions; the modules as
+        // parsed are checked before the linker merges them.
+        g.types.gates = types::gates(&g, &inject_ids, &vocab.types);
+        // The struct classes and the predictions, resolved across the modules.
+        let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
+        (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
+        (g.types.hints, g.types.hint_results, g.types.fields) = (s.hints, s.hint_results, s.fields);
+        for (at, n) in s.numbers {
+            g.types.bindings.entry(at).or_insert(n);
+        }
+        for (at, n) in s.number_results {
+            g.types.results.entry(at).or_insert(n);
+        }
+        g.typed.extend(s.modules);
+        if let Some(check) = check.filter(|_| g.types.declared()) {
+            let errors = check(&types::checks(&g, &cm, &g.types, &g.typed));
+            if !errors.is_empty() {
+                anyhow::bail!("{}", errors.join("\n"));
+            }
+        }
+        // The real names, before the linker renames what clashes and the minifier the rest.
+        let names = match back_end {
+            Some(_) => real_names::collect(g.modules.iter().map(|m| &m.module)),
+            None => HashMap::new(),
+        };
 
         let mut diagnostics = Vec::new();
         let merged = link::link(&mut g, entry_id, &inject_ids, input.fuse, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics)?;
-        let (code, map) = emit::codegen(&cm, &merged, input.minify, input.sourcemap)?;
+        // After the linker: fusion adds the locals it proves hold a Vec3 to the predictions.
+        let table = std::mem::take(&mut g.types);
+        let (cm_of, names_of, types_of) = (&cm, &names, &table);
+        let mut tree = back_end.map(|f| move |module: &swc_core::ecma::ast::Module| f(Tree { module, cm: cm_of, names: names_of, types: types_of }));
+        let (code, map) = emit::codegen(&cm, &merged, input.minify, input.sourcemap, &table, tree.as_mut().map(|f| f as &mut dyn FnMut(&swc_core::ecma::ast::Module)))?;
         // The IIFE wrapper must not add a leading line, or every source-map line would shift by one.
         let code = match input.format {
             Format::Esm => code,

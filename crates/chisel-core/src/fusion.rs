@@ -17,12 +17,17 @@
 //! The SDK names (the class, its fields, statics and methods, the date factory / class / helpers /
 //! methods) are the SDK's vocabulary (`vocab::Vec3`, `vocab::Date`); each method's lowering, keyed
 //! by its role, is the algorithm.
+//!
+//! The locals it proves to hold a Vec3 are what a back end that compiles struct classes predicts
+//! one in (`structs.rs`): `fuse_module` gives the places their names start, which the bundle's
+//! table takes as predictions of the class (the field reads fusion writes on them are the engine's
+//! guarded reads).
 
 use std::collections::HashSet;
 
 use swc_core::atoms::Atom;
 use swc_core::common::util::take::Take;
-use swc_core::common::{SyntaxContext, DUMMY_SP};
+use swc_core::common::{BytePos, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -407,24 +412,25 @@ fn is_vec3_typed(e: &Expr, vec3: &Key, names: &vocab::Vec3, vars: &HashSet<Key>)
 }
 
 struct VarScan {
-    decls: Vec<(Key, Expr)>,
+    decls: Vec<(Key, Expr, BytePos)>,
 }
 impl Visit for VarScan {
     fn visit_var_declarator(&mut self, d: &VarDeclarator) {
         if let (Pat::Ident(b), Some(init)) = (&d.name, &d.init) {
-            self.decls.push(((b.id.sym.clone(), b.id.ctxt), (**init).clone()));
+            self.decls.push(((b.id.sym.clone(), b.id.ctxt), (**init).clone(), b.id.span.lo));
         }
         d.visit_children_with(self);
     }
 }
 
-fn collect_vec3_vars(module: &Module, vec3: &Key, names: &vocab::Vec3) -> HashSet<Key> {
+/// The locals proven to hold a Vec3, and where each one's name starts.
+fn collect_vec3_vars(module: &Module, vec3: &Key, names: &vocab::Vec3) -> (HashSet<Key>, Vec<BytePos>) {
     let mut scan = VarScan { decls: Vec::new() };
     module.visit_with(&mut scan);
     let mut vars = HashSet::new();
     loop {
         let mut changed = false;
-        for (k, init) in &scan.decls {
+        for (k, init, _) in &scan.decls {
             if !vars.contains(k) && is_vec3_typed(init, vec3, names, &vars) {
                 vars.insert(k.clone());
                 changed = true;
@@ -434,17 +440,19 @@ fn collect_vec3_vars(module: &Module, vec3: &Key, names: &vocab::Vec3) -> HashSe
             break;
         }
     }
-    vars
+    let at = scan.decls.iter().filter(|(k, _, at)| vars.contains(k) && !at.is_dummy()).map(|(_, _, at)| *at).collect();
+    (vars, at)
 }
 
 /// Run fusion over a module. `vec3` is the class's identity (resolved from the injected globals),
-/// `names` its vocabulary. Returns the number of chains fused.
-pub fn fuse_module(module: &mut Module, vec3: Key, names: &vocab::Vec3) -> usize {
+/// `names` its vocabulary. Returns the number of chains fused, and where the names of the locals
+/// proven to hold a Vec3 start (see the module comment).
+pub fn fuse_module(module: &mut Module, vec3: Key, names: &vocab::Vec3) -> (usize, Vec<BytePos>) {
     module.visit_mut_with(&mut BlockIfy);
-    let vec_vars = collect_vec3_vars(module, &vec3, names);
+    let (vec_vars, at) = collect_vec3_vars(module, &vec3, names);
     let mut f = Fuser { vec3, vocab: names, vec_vars, temps: Vec::new(), counter: 0, fused: 0 };
     module.visit_mut_with(&mut f);
-    f.fused
+    (f.fused, at)
 }
 
 // ================================================================================================
@@ -657,7 +665,7 @@ fn collect_date_vars(module: &Module, date: &Key, names: &vocab::Date) -> HashSe
     let mut vars = HashSet::new();
     loop {
         let mut changed = false;
-        for (k, init) in &scan.decls {
+        for (k, init, _) in &scan.decls {
             if !vars.contains(k) && is_date_typed(init, date, names, &vars) {
                 vars.insert(k.clone());
                 changed = true;
