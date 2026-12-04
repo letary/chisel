@@ -178,6 +178,8 @@ struct Cx<'a> {
     /// The gated functions (→ their key and stand-in), and every gate's key.
     gates: &'a HashMap<Key, (Atom, Key)>,
     gate_keys: &'a HashSet<Atom>,
+    /// The member names a string names (`values.rs`: the keys chisel's helpers are given).
+    member_strings: &'a HashSet<Atom>,
 }
 
 struct Collector<'a> {
@@ -418,6 +420,10 @@ impl Visit for Collector<'_> {
         if let Lit::Str(s) = l {
             if let Some(v) = s.value.as_str() {
                 self.note_str(v);
+                let a = Atom::from(v);
+                if self.cx.member_strings.contains(&a) {
+                    self.out.push(Edge::Instance(a));
+                }
             }
         }
     }
@@ -437,6 +443,18 @@ impl Visit for Collector<'_> {
     }
 
     fn visit_bin_expr(&mut self, b: &BinExpr) {
+        // `x instanceof C` reads `C`'s prototype (and a static `[Symbol.hasInstance]`, a computed
+        // member, which stays in the core): the class, not its statics.
+        if b.op == BinaryOp::InstanceOf {
+            if let Expr::Ident(c) = unparen(&b.right) {
+                let k = (c.sym.clone(), c.ctxt);
+                if self.cx.class_keys.contains(&k) {
+                    self.out.push(Edge::Core(k));
+                    b.left.visit_with(self);
+                    return;
+                }
+            }
+        }
         if b.op == BinaryOp::Add {
             for (lit, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
                 if let (Some(part), None) = (str_lit(lit), str_lit(other)) {
@@ -747,11 +765,18 @@ fn prop_name_is_pure(k: &PropName) -> bool {
 
 // ---- the linker --------------------------------------------------------------------------------
 
+/// The passes over the program a bundle runs (`Input.fuse`, `Input.values`).
+#[derive(Clone, Copy, Debug)]
+pub struct Passes {
+    pub fuse: bool,
+    pub values: bool,
+}
+
 pub fn link(
     graph: &mut ModuleGraph,
     entry_id: usize,
     inject_ids: &[usize],
-    fuse: bool,
+    passes: Passes,
     keep: &[String],
     vocab: &Vocab,
     names: &Names,
@@ -786,18 +811,6 @@ pub fn link(
         })
         .collect();
 
-    // --- component writes on SDK-owned vectors (`c.velocity.y = 7` → `__compWrite(c, …)`), before
-    // Phase A so the helper references resolve like any other injected global. Off unless the SDK
-    // exports both helpers, so an older SDK bundles exactly as before. ---
-    let comp_live: HashSet<Atom> = if [&vocab.comp_write.write, &vocab.comp_write.op]
-        .iter()
-        .all(|h| sdk_map.contains_key(&Atom::from(h.as_str())))
-    {
-        crate::comp_write::apply(graph, &vocab.comp_write, diagnostics)
-    } else {
-        HashSet::new()
-    };
-
     // --- Phase A. ---
     for i in 0..n {
         let top_ctxt = graph.modules[i].top_level_ctxt;
@@ -805,6 +818,21 @@ pub fn link(
         let mut relinker = Relinker { top_ctxt, unresolved_ctxt, import_map: &import_maps[i], sdk_map: &sdk_map };
         graph.modules[i].module.visit_mut_with(&mut relinker);
     }
+
+    // --- owned values (`values.rs`): a field declared with a struct class's type is its object's
+    // value, written through the owner; after the identities are unified (a `new C` names its
+    // class's binding), before `comptime` (which evaluates the program as it runs) and the
+    // inliner (which dissolves the copies it makes). The accessors it makes stay live by name. ---
+    let comp_live: crate::values::Live = if passes.values {
+        let legacy = vocab.fusion.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
+        // The classes the program reaches as it stands: a name only they own is no owner's in what
+        // ships, and its sites stay as written where the owner is not known.
+        let reached = shake(graph, &reachable_from(graph, entry_id), Vec::new(), keep, names, &Default::default(), false).reached;
+        let ships = |k: &Key| reached.contains(&Unit::Core(k.clone()));
+        crate::values::run(graph, entry_id, &vocab.comp_write, legacy, cm, &ships, diagnostics)?.live
+    } else {
+        Default::default()
+    };
 
     // --- compile-time evaluation (`comptime.rs`): the calls the author marked are evaluated and
     // become their values, every wrapper goes; before the inliner (a struct instance it wrote can
@@ -829,7 +857,7 @@ pub fn link(
     // before DCE so the methods no call reaches any more are dropped. The locals left holding an
     // instance become the engine's predictions. ---
     let mut inlined = None;
-    if fuse {
+    if passes.fuse {
         let names = &vocab.fusion;
         let legacy = names.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
         inlined = Some(crate::inline::run(graph, legacy));
@@ -903,7 +931,7 @@ struct LinkShaker<'a> {
     user: &'a HashSet<usize>,
     keep: &'a [String],
     names: &'a Names,
-    comp_live: &'a HashSet<Atom>,
+    comp_live: &'a crate::values::Live,
     reached: std::cell::OnceCell<HashSet<Unit>>,
 }
 
@@ -914,7 +942,7 @@ impl crate::comptime::Shaker for LinkShaker<'_> {
     }
 
     fn program(&self, graph: &ModuleGraph, roots: Vec<&ModuleItem>) -> Vec<ModuleItem> {
-        shake(graph, &HashSet::new(), roots, &[], self.names, &HashSet::new(), true).body
+        shake(graph, &HashSet::new(), roots, &[], self.names, &Default::default(), true).body
     }
 }
 
@@ -948,7 +976,7 @@ struct Shaken {
 /// closed gate's references renamed to its stand-in. With no user module and roots of its own,
 /// it is the smallest program that defines what those roots need (`comptime.rs`). Without `emit`,
 /// only what it reached.
-fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>, keep: &[String], names: &Names, comp_live: &HashSet<Atom>, emit: bool) -> Shaken {
+fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>, keep: &[String], names: &Names, comp_live: &crate::values::Live, emit: bool) -> Shaken {
     let n = graph.modules.len();
     // --- catalog every top-level binding + per-class member names. ---
     let mut binding_keys: HashSet<Key> = HashSet::new();
@@ -1044,6 +1072,7 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
         table_names: &table_names,
         gates: &gates,
         gate_keys: &gate_keys,
+        member_strings: &comp_live.strings,
     };
 
     // --- build reachability units + seed roots from user code. ---
@@ -1162,11 +1191,12 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
             None => work.push(Task::Live(Atom::from(pat.as_str()))),
         }
     }
-    // Getters the comp_write pass rewrote out of user code: the helper's fallback reads them by a
-    // computed key, which DCE cannot see, so they stay live by name.
-    for name in comp_live {
+    // The accessors the owned values (`values.rs`) made of fields: what the program, a host or
+    // JSON reads by name (a computed key DCE cannot see), live by name.
+    for name in &comp_live.live {
         work.push(Task::Live(name.clone()));
     }
+    let exempt = &comp_live.exempt;
     loop {
     while let Some(t) = work.pop() {
         match t {
@@ -1180,7 +1210,7 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
                     Unit::Core(k) => {
                         if let Some(names) = class_instance.get(k) {
                             for name in names {
-                                if all_instance || live.contains(name) {
+                                if (all_instance && !exempt.contains(name)) || live.contains(name) {
                                     work.push(Task::Reach(Unit::Instance(k.clone(), name.clone())));
                                 }
                             }
@@ -1215,7 +1245,7 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
                 }
             }
             Task::Live(name) => {
-                if all_instance || !live.insert(name.clone()) {
+                if (all_instance && !exempt.contains(&name)) || !live.insert(name.clone()) {
                     continue;
                 }
                 if let Some(classes) = classes_with_instance.get(&name) {
@@ -1240,7 +1270,7 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
                 all_instance = true;
                 for (k, names) in &class_instance {
                     if reached.contains(&Unit::Core(k.clone())) {
-                        for name in names {
+                        for name in names.iter().filter(|n| !exempt.contains(*n)) {
                             work.push(Task::Reach(Unit::Instance(k.clone(), name.clone())));
                         }
                     }

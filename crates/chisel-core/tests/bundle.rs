@@ -10,7 +10,7 @@ mod common;
 /// Bundle a set of files. `entry` defaults to `/main.ts`.
 fn run(files: &[(&str, &str)], minify: bool) -> chisel_core::Output {
     let files = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
-    bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() })
+    bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() })
 }
 
 fn ok(files: &[(&str, &str)]) -> String {
@@ -98,6 +98,7 @@ fn run_inject(files: &[(&str, &str)], inject: &[&str]) -> chisel_core::Output {
         format: Format::Esm,
         minify: false,
         fuse: false,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -272,7 +273,7 @@ fn struct_bundle(main: &str) -> String {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect::<HashMap<_, _>>();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify: false, fuse: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify: false, fuse: true, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.is_none(), "error: {:?}", out.error);
     out.code
 }
@@ -344,6 +345,7 @@ fn fuse_date_bundle(main: &str) -> String {
         format: Format::Esm,
         minify: false,
         fuse: true,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -478,7 +480,7 @@ fn m6_define_substitutes_free_global() {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect::<HashMap<_, _>>();
     let define = [("DEG2RAD".to_string(), "0.017453292519943295".to_string())].into_iter().collect();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, assets: Default::default(), define, sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, values: true, assets: Default::default(), define, sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.is_none(), "error: {:?}", out.error);
     assert!(out.code.contains("0.017453292519943295"), "DEG2RAD must be substituted:\n{}", out.code);
     assert!(!out.code.contains("DEG2RAD"), "no free DEG2RAD should remain:\n{}", out.code);
@@ -492,7 +494,7 @@ fn m6_define_leaves_local_const_alone() {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect::<HashMap<_, _>>();
     let define = [("DEG2RAD".to_string(), "0.017453292519943295".to_string())].into_iter().collect();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, assets: Default::default(), define, sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, values: true, assets: Default::default(), define, sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.is_none(), "error: {:?}", out.error);
     assert!(out.code.contains("Math.PI / 180"), "local const must survive untouched:\n{}", out.code);
 }
@@ -508,6 +510,7 @@ fn run_editor_define(files: &[(&str, &str)], value: &str) -> chisel_core::Output
         format: Format::Esm,
         minify: false,
         fuse: false,
+        values: true,
         assets: Default::default(),
         define,
         sourcemap: false,
@@ -555,7 +558,7 @@ fn m6_boolean_define_leaves_local_binding_alone() {
     let files: &[(&str, &str)] = &[("/main.ts", "const EDITOR = compute()\nfunction compute(): boolean { return Math.random() > 0.5 }\nif (EDITOR) { console.log('maybe') }")];
     let files = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
     let define = [("EDITOR".to_string(), "false".to_string())].into_iter().collect();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, assets: Default::default(), define, sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, values: true, assets: Default::default(), define, sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.is_none(), "error: {:?}", out.error);
     assert!(out.code.contains("if (EDITOR)"), "local EDITOR branch must survive:\n{}", out.code);
     assert!(out.code.contains("maybe"), "local EDITOR branch body must survive:\n{}", out.code);
@@ -592,7 +595,7 @@ fn m6_mapped_asset_const_is_hoisted() {
     assets.insert("./logo.png".to_string(), "https://cdn.example/logo.png".to_string());
     let files = [("/main.ts", "console.log(logo)\nimport logo from './logo.png'")]
         .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, assets, define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, values: true, assets, define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
     let code = out.code;
     let decl = code.find("https://cdn.example/logo.png").expect("asset const missing");
@@ -636,7 +639,7 @@ fn m8_source_map_emitted_with_original_sources() {
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect::<HashMap<_, _>>();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: true, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: true, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.is_none(), "error: {:?}", out.error);
     let map = out.map.expect("source map should be present when requested");
     assert!(map.contains("\"version\":3") || map.contains("\"version\": 3"), "v3 source map:\n{map}");
@@ -675,6 +678,7 @@ fn m9_keep_retains_host_called_methods() {
         format: Format::Esm,
         minify: false,
         fuse: false,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -707,6 +711,7 @@ fn m9_keep_exact_name() {
         format: Format::Esm,
         minify: false,
         fuse: false,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -721,7 +726,7 @@ fn m9_keep_exact_name() {
 #[test]
 fn m0_missing_entry_errors() {
     let files = [("/a.ts", "export const x = 1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: false, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() });
     assert!(out.error.as_deref().unwrap_or_default().contains("Entrypoint not found"));
 }
 
@@ -926,35 +931,36 @@ fn m10_destructuring_reads_members_by_name() {
     assert!(!code.contains("dead()"), "unrelated method dropped:\n{code}");
 }
 
-// ---- M11: component writes on SDK-owned vectors ---------------------------------------------------
+// ---- M11: component writes on SDK-owned vectors (native owners, `values.rs`) ----------------------
 
-const COMP_SDK: &str = "export class Ctl {\n  _id = 1\n  static _comps = [\"velocity\"]\n  get velocity(): number[] { return [1, 2, 3] }\n  get grounded(): boolean { return true }\n  _writeComp(prop: string, axis: string, v: number): void { console.log(prop, axis, v) }\n  dead(): number { return 0 }\n}\nexport const __compWrite = (o: any, p: string, a: string, v: number): number => { const f = o._writeComp; if (f !== undefined) f.call(o, p, a, v); else o[p][a] = v; return v }\nexport const __compOp = (o: any, p: string, a: string, op: number, v: number): number => { const c = o[p][a]; return __compWrite(o, p, a, op === 0 ? c + v : c - v) }";
+const COMP_SDK: &str = "export class Ctl {\n  _id = 1\n  static _comps = [\"velocity\"]\n  get velocity(): number[] { return [1, 2, 3] }\n  get grounded(): boolean { return true }\n  _writeComp(prop: string, axis: string, v: number): void { console.log(prop, axis, v) }\n  dead(): number { return 0 }\n}";
 
 #[test]
-fn m11_component_write_lowers_to_owner_helper() {
-    // `c.velocity.y = 7` → `__compWrite(c, "velocity", "y", 7)`; compound ops and statement `++` go to
-    // `__compOp`; the getter survives (nothing references `.velocity` by name any more, but the
-    // helper's fallback does); a component write on any UNLISTED name — a user record's, or another
-    // getter of the same class — is untouched; the `static _comps` list itself never ships.
+fn m11_component_write_lowers_to_owner_accessors() {
+    // A native owner lists the props its hooks answer: `c.velocity.y = 7` on a known `Ctl` is its
+    // generated accessor `velocity$y`, which calls `_writeComp`; compound ops and `++` (as a value
+    // too) are the accessor's; a plain record and an unlisted getter of the same class are
+    // untouched; the getter stays (the accessors without a read hook read through it); the
+    // `static _comps` list never ships.
     let code = ok_inject(
         &[
             (
                 "/main.ts",
                 "const c = new Ctl()\nc.velocity.y = 7\nc.velocity.x += 3\nc.velocity.z++\nconst rec = { pos: { x: 0 } }\nrec.pos.x = 1\nc.grounded.x = 1\nconst old = c.velocity.y++\nconsole.log(c, rec, old)",
             ),
-            ("/sdk/inject.ts", "export { Ctl, __compWrite, __compOp } from './ctl'"),
+            ("/sdk/inject.ts", "export { Ctl } from './ctl'"),
             ("/sdk/ctl.ts", COMP_SDK),
         ],
         &["/sdk/inject.ts"],
     );
-    assert!(code.contains("__compWrite(c, \"velocity\", \"y\", 7)"), "plain write lowered:\n{code}");
-    assert!(code.contains("__compOp(c, \"velocity\", \"x\", 0, 3)"), "`+=` lowered:\n{code}");
-    assert!(code.contains("__compOp(c, \"velocity\", \"z\", 0, 1)"), "statement `++` lowered:\n{code}");
-    assert!(code.contains("c.velocity.y++"), "postfix `++` used as a value keeps its old-value semantics:\n{code}");
-    assert!(code.contains("rec.pos.x = 1"), "non-owner property name untouched:\n{code}");
+    assert!(code.contains("c.velocity$y = 7"), "plain write routed:\n{code}");
+    assert!(code.contains("c.velocity$x += 3"), "`+=` routed:\n{code}");
+    assert!(code.contains("c.velocity$z++"), "`++` routed:\n{code}");
+    assert!(code.contains("const old = c.velocity$y++"), "postfix `++` as a value, the accessor's:\n{code}");
+    assert!(code.contains("rec.pos.x = 1"), "a plain record untouched:\n{code}");
     assert!(code.contains("c.grounded.x = 1"), "unlisted getter of the owner class untouched:\n{code}");
-    assert!(code.contains("get velocity"), "rewritten getter kept for the fallback path:\n{code}");
-    assert!(code.contains("_writeComp"), "owner hook kept:\n{code}");
+    assert!(code.contains("get velocity()"), "the getter kept:\n{code}");
+    assert!(code.contains("set velocity$y(v)") && code.contains("_writeComp(\"velocity\", \"y\", v)"), "the accessors call the hook:\n{code}");
     assert!(!code.contains("_comps"), "the compile-time list is stripped from the bundle:\n{code}");
     assert!(!code.contains("dead()"), "DCE still active:\n{code}");
 }
@@ -966,7 +972,7 @@ fn m11_hook_without_list_is_a_diagnostic() {
     let out = run_inject(
         &[
             ("/main.ts", "const c = new Ctl()\nc.velocity.y = 7\nconsole.log(c)"),
-            ("/sdk/inject.ts", "export { Ctl, __compWrite, __compOp } from './ctl'"),
+            ("/sdk/inject.ts", "export { Ctl } from './ctl'"),
             ("/sdk/ctl.ts", sdk.as_str()),
         ],
         &["/sdk/inject.ts"],
@@ -977,17 +983,20 @@ fn m11_hook_without_list_is_a_diagnostic() {
 }
 
 #[test]
-fn m11_component_write_is_off_without_sdk_helpers() {
+fn m11_unknown_owner_goes_through_the_helpers() {
+    // An owner the bundler cannot see the class of: the owner's accessor where the object has it
+    // (`"velocity$y" in o`), what the source says on anything else.
     let code = ok_inject(
         &[
-            ("/main.ts", "const c = new Ctl()\nc.velocity.y = 7\nconsole.log(c)"),
+            ("/main.ts", "function f(o: any) { o.velocity.y = 7; return o.velocity.x }\nconsole.log(f(new Ctl()), f({ velocity: { x: 1, y: 2 } }))"),
             ("/sdk/inject.ts", "export { Ctl } from './ctl'"),
             ("/sdk/ctl.ts", COMP_SDK),
         ],
         &["/sdk/inject.ts"],
     );
-    assert!(code.contains("c.velocity.y = 7"), "older SDK: bundled exactly as written:\n{code}");
-    assert!(!code.contains("__compWrite("), "no dangling helper reference:\n{code}");
+    assert!(code.contains("\"velocity$y\" in o ? o.velocity$y = 7 : o.velocity.y = 7"), "write through the owner's accessor where the object has it:\n{code}");
+    assert!(code.contains("\"velocity$x\" in o ? o.velocity$x : o.velocity.x"), "read likewise:\n{code}");
+    assert!(code.contains("get velocity$x()") && code.contains("set velocity$y(v)"), "the accessors named:\n{code}");
 }
 
 // ---- M12: object facades — an object literal's properties are members ---------------------------
@@ -1098,6 +1107,7 @@ fn names(main: &str, with_names: bool) -> String {
         format: Format::Esm,
         minify: false,
         fuse: false,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -1271,7 +1281,7 @@ fn the_back_end_gets_the_tree_and_the_real_names() {
     let player = "export class Player {\n  hp = 3;\n  constructor(public name: string) {}\n  get alive(): boolean { return this.hp > 0 }\n  update(dt: number): void { this.hp -= dt; if (!this.alive) throw new Error(this.name) }\n  onHit = (n: number) => { this.hp -= n }\n}\n";
     let main = "import { Player } from './player'\nfunction runGame(p: Player, steps: number) { for (let i = 0; i < steps; i++) p.update(1) }\nconst device = { language(): string { return 'en' }, scale: (x: number) => x * 2 }\nconst p = new Player(device.language())\np.onHit(device.scale(1))\nrunGame(p, 1)\nrunGame(p, 2)\nconsole.log(device)\n";
     let files = [("/main.ts", main), ("/player.ts", player)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
-    let input = Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: true, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() };
+    let input = Input { files, entry: "/main.ts".into(), scan: false, inject: vec![], format: Format::Esm, minify: true, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() };
     let mut seen: Option<Vec<String>> = None;
     let out = chisel_core::bundle(
         input,

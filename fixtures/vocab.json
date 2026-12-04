@@ -161,9 +161,8 @@
     }
   },
   "compWrite": {
-    "write": "__compWrite",
-    "op": "__compOp",
     "hook": "_writeComp",
+    "read": "_readComp",
     "list": "_comps",
     "axes": [
       "x",
@@ -178,7 +177,8 @@
   "types": {
     "f64": "f64",
     "i32": "i32",
-    "struct": "Struct"
+    "struct": "Struct",
+    "shared": "Shared"
   },
   "comptime": {
     "function": "comptime",

@@ -19,6 +19,9 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
 - **Compile-time evaluation** — the calls an SDK or an app marks `comptime` are evaluated at build
   by the engine (with crates/chisel-tsundere) and become their values: a curve builder's chain its
   payload, a color its floats, a table its numbers, and what only they needed leaves the bundle.
+- **Owned values** — a class field declared with a struct class's type (`pos: Vec3`, in any class)
+  is a value its object owns: laid out as the owner's own numbers, read as a copy, written through
+  the owner, the same program on every engine.
 
 Plus the usual: scope-hoisting linker, an import-free `inject` mechanism, the real SWC minifier
 (compress + mangle), source maps, ESM/IIFE output. Status: **working prototype**, see [PLAN.md](./PLAN.md).
@@ -83,7 +86,10 @@ ordinary program, the same expressions in the same order (`inline.rs`):
   captured by a closure, any member that is no field) later in the block builds the object once,
   there, from the locals, and it is the object from then on. An object read once for a field
   (`m.transformDirection(d).y`) is that field's value, and an array so read once by index its
-  element: `p.mul(m).m[8]` is four products. A module-level `const` array literal only ever read
+  element: `p.mul(m).m[8]` is four products. An object one of chisel's own temps holds in an
+  expression (a receiver or an argument of a body inlined where no statement can come before it:
+  after a call, in a branch of `?:`), assigned once and read only for its fields in that comma
+  expression, is its fields too, `let`s assigned where it was built. A module-level `const` array literal only ever read
   or written by a constant index, measured or copied is *sealed*: `IDENTITY.slice()` is its
   sixteen constants, so `new Mat4()` builds nothing and `a.mul(b).mul(c)` one array, the result's.
 - **Size.** A site is as big as what it adds once expanded (a trial pass inlines everything and
@@ -108,6 +114,133 @@ with `fromAxisAngle` / `normalize` and matrix chains (`CHISEL_INLINE_LOG` report
 `CHISEL_INLINE_SITES` each call kept and object left, with its code).
 
 Inlining runs before DCE, so a method no call reaches any more is dropped from the bundle.
+
+### Owned values (`values.rs`; on by default, `"values": false` turns it off)
+
+**The rule.** A field of any class whose declared type is a struct class (`class Ship { pos: Vec3;
+vel: Vec3 }`, `class Ray implements Struct { origin: Vec3; dir: Vec3 }`) holds a value its object
+owns, not a reference. A struct class is a *value type* when each of its fields is a number
+(`f64` / `i32`) or an owned value of another value type and it has no private member; `Mat4`, whose
+field is an `f64[]`, is none, so a `Mat4` field stays a reference. A field with no annotation is owned
+when its initialiser is `new V(…)` of a value type.
+
+```ts
+const p = ship.pos        // a copy: changing p changes nothing in the ship
+ship.pos.x += 10          // the ship's
+ship.pos = p              // p's components copied in (a tuple, a typed array: what `new Vec3(v)` takes)
+ship.pos.add(v)           // the ship's numbers read; no object kept (the struct inliner dissolves the copy)
+ship.pos.set(1, 2, 3)     // a method that writes its value: on a copy, stored back
+```
+
+**What stays a reference**: a field declared optional (`target?: Vec3`), nullable or with any other
+union (`Vec3 | null`), an array of any kind (`Vec3[]`, `f64[]`), with the SDK's `Shared<T>` (the
+vocabulary's `types.shared`, `T` to TypeScript: `target: Shared<Vec3>`), a field whose name starts
+with `_` (a backing field: the hosts read such fields by name, `node._src`), a private field (`#pos`),
+a parameter property (`constructor(public pos: Vec3)`), a static field; a binding (`const b = a`), an
+element, a plain object.
+
+**How.** chisel changes the program into another ordinary program, the same on every engine; the
+pass runs after the identities are unified, before `comptime` (which evaluates the program as it
+runs) and the struct inliner (which dissolves the copies it makes):
+
+- *Flat fields.* `pos: Vec3` is the owner's own fields `pos$x`, `pos$y`, `pos$z`, in the field's
+  place among the others; a nested value flattens recursively (`seg.ray.origin.x` is
+  `seg.ray$origin$x`, a `Ray` in a `Segment` six numbers). The names survive the minifier (it does
+  not rename properties) and the tree-shaking (a class's fields are its core). For the engine
+  (crates/chisel-tsundere) a struct class that owns values is its flat fields, each `f64` / `i32`, in
+  the table it is handed: a `Ray` is one closed object of six doubles. An ordinary owner's flat
+  fields are numbers to the inliner (`Declared::number_fields`); the engine's table has no kind for
+  them, and the owned field is no field hint any more.
+- *Accessors.* The class gets `get pos()` (a copy: `new Vec3(this.pos$x, …)`) and `set pos(v)`, which
+  copies in: an instance of the struct field by field, anything else through `new V(v)` where the
+  struct's constructor takes a value like itself as its first parameter (`x: number | Vec3Like`),
+  else field by field by name. And a `toJSON` (where neither the class nor a base declares one) that
+  gives `JSON.stringify` the nested shape it gave before. These stay live whenever their class is (a
+  host, a computed key or JSON may read them).
+- *Construction.* `pos = new Vec3(1, 2, 3)` stores the three numbers (an initialiser of number
+  literals, the constructor's defaults for the rest); any other initialiser is copied in. A field
+  the constructor assigns at its top level is `0` until it does (a number from the start: an engine
+  that tracks a field's representation keeps a double field unboxed, where `undefined` first made it
+  box every write: the N-body over `Vec3` fields ran 5x slower on node until this). A field with no
+  initialiser that the constructor does not assign at its top level is `new V()` where every
+  parameter of the struct's constructor has a default (a `Quat`'s is the identity, `(0, 0, 0, 1)`),
+  else an error of the build that asks for an initialiser.
+- *The owner known* (`this` in the class's members, `new C`, a binding, field, element or result
+  declared `C`, a local initialised with one, through subclasses): a component's read and every
+  write of it (`=`, every compound assignment, `++` / `--` as values too, a destructuring target, a
+  `for` head) is the flat field; a read of the value is a copy made in place where the owner is read
+  without effect (`this`, a binding, a data field of one), else the getter; an assignment as a
+  statement stores the components; a method that writes its `this` (read from the struct's source:
+  a field written, `this` handed on) runs on a copy that is stored back, its arguments evaluated
+  before the copy is taken. Copying a composite value is `new V(…)` of its parts where the
+  constructor takes its fields in order (`Ray`), else a copy made without the constructor
+  (`Object.create(V.prototype)`, `Plane`).
+- *The owner unknown* (an `any`, an interface): a component's read or write by a name a class that
+  ships owns is `"pos$x" in o ? o.pos$x op= v : o.pos.x op= v` — the owner's flat field (or a native
+  owner's accessor) where the object has it, exactly the source on anything else (a plain record
+  `{ pos: { x } }` behaves as written), each branch in the source's order; a destructuring target, or
+  a value that makes a function, through chisel's helpers (`__chisel_vref`, `__chisel_vw`, emitted
+  where used); a method that writes the value runs on what the source reads, stored back where the
+  object is an owner. A name only classes the program does not reach own is left alone, and so is a
+  receiver whose declared type no owner could be given as (`structs::Typing`: the declared types of
+  bindings, results, fields, array elements and `for…of` heads): an interface or an object type an
+  owner of the name lacks the required properties of, or whose property is declared with no value
+  type (a record whose `pos` is `{ x: number, y: number }`, taken at its word as declared types are
+  everywhere); only `any`, `unknown`, a type not resolved, an owner's class or a union with one pay.
+- *Native owners.* A class whose values live in the native engine lists its vector getters in
+  `static _comps = ["velocity"]` (the vocabulary's `compWrite.list`, read then stripped) and answers
+  one component through `_writeComp(prop, axis, v)` and, optionally, `_readComp(prop, axis)`
+  (`compWrite.hook`, `compWrite.read`). chisel gives it an accessor per component the bundle names
+  (`velocity$y`, calling the hooks; a dynamic call does not keep one), so both paths above reach it
+  the same way; the components are the getter's declared struct class's, else `compWrite.axes`.
+
+**What is observable, against the class as written** (the rule itself aside):
+
+- `Object.keys`, `for…in`, spread, `Object.assign` from the object, `structuredClone`, a host's walk
+  of an object's own fields (the plugin channels' arguments) see the flat fields (`pos$x`, …) in the
+  field's place, not `pos`; `hasOwnProperty("pos")` is false; `"pos" in ship` is true.
+  `JSON.stringify` gives the nested shape (`{"pos":{"x":…}}`), but a `replacer` function is called
+  with the plain object `toJSON` made as `this`. `ship.toJSON` exists.
+- `ship.pos === ship.pos` is false (a fresh copy each read), a copy's own extra properties are lost.
+- A subclass may declare an owned field of its base again with the same type; any other member of
+  that name is an error of the build (TypeScript rejects most of them too).
+- A field with no initialiser that the constructor does not assign reads as the struct's default,
+  where it read `undefined` and threw on `.x`.
+- A delete of an owned value's part is an error of the build.
+- A primitive where an owner is expected by name (`5 .pos.x`) throws its `TypeError` at the `in`
+  test; the source threw a `TypeError` too, at the read. A `Proxy` seen by name sees an extra `has`.
+- An object that is no instance but satisfies the owner's type structurally (`const s: Ship = {
+  pos, vel }`) is read as an instance: its `pos` is not seen (TypeScript's declarations are trusted,
+  as the inliner trusts them; the migration report lists such literals).
+- A method that writes its value and calls back into code that writes the same owned value while it
+  runs: the store back writes the copy's numbers over the callback's.
+- The reads an unknown-owner site makes of the object and of a source getter are in the source's
+  order on each branch; a compound assignment whose value makes a function (the helpers' path)
+  evaluates the value before the getter's read.
+
+**Measured** (the SDK's CLI, fuse on; before the rule / with it): 1,000 ships of two `Vec3` fields
+moved by component writes cost 69 / 46 ns a ship on QuickJS, 55 / 45 on node without its JIT, 37 /
+25 on the engine interpreted (the owner known: `this`, a declared ship); by `s.pos = s.pos.add(…)`
+280 / 86, 95 / 45, 62 / 25, and allocate nothing; the N-body over `Vec3` fields runs 2.5x faster on
+QuickJS, 1.8x on node without its JIT, 2x on the interpreted engine, 5x on node's JIT. A `Ray` a
+class owns, moved and passed into an inlined method or used as one's receiver in an expression,
+is its owner's numbers: 0 objects an iteration where it was 1, 140 / 79 ns on the engine's
+bytecode, 487 / 189 on QuickJS. A receiver declared with a type no owner could be given as (a
+record whose `pos` is an object type) is as written: 68 / 70 ns on QuickJS. What still costs is an
+owner seen by name, through `any`: the same component writes 70 / 174 ns on QuickJS (2.5x), 37 / 67
+on the engine; a plain record through `any` 66 / 202 (3x); `s.pos = s.pos.add(…)` 571 / 1123 and
+twice the objects (the getters' copies).
+
+**The migration report.** `CHISEL_VALUES_REPORT=<file>` appends every site where the rule changes
+what existing code does, one a line (`kind`, `known` or `by-name`, `path:line:col`, what): a copy read
+from an owned field and then mutated through another name (`alias-mutated`), read after its owner's
+field was written (`alias-tracks`), passed to a function that writes its parameter
+(`passed-to-writer`), compared by identity (`identity`), stored in a field, an array, an object or a
+container (`stored`), returned (`returned`), a property that is no field written on an owned value
+(`expando`), a value assigned to an owned field and mutated afterwards (`assigned-then-mutated`), an
+object literal where an owner class is declared (`plain-object`); and the counts by kind.
+`CHISEL_VALUES_LOG` (`1`: stderr, else a file) reports what the pass rewrote: the value types, the
+owners and their flat fields, the sites by form, the owner known or not.
 
 ### Date chain fusion
 
@@ -192,7 +325,7 @@ echo '{"files":{"/main.ts":"..."},"entry":"/main.ts","inject":["/inject.ts"],"mi
   | ./target/release/chisel
 ```
 
-Input: `{ files: {path→source}, entry, inject: [paths], format: "esm"|"iife", minify, fuse, define,
+Input: `{ files: {path→source}, entry, inject: [paths], format: "esm"|"iife", minify, fuse, values, define,
 assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Output: `{ code, map?, diagnostics, error? }`.
 
 - `inject` — every export of these entries becomes an ambient global (esbuild `inject:` semantics).
@@ -228,7 +361,7 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Out
 - `vocab` — the SDK's **vocabulary manifest**: every SDK name the passes key on. The passes are
   algorithms over SDK-shaped code; the names they look for (the UI factories and their raw
   builders, the builder methods that keep a chain a node, the signal factories and `.value`, the
-  date names and the methods the fusion lowers, the component-write helpers and hook, the asset
+  date names and the methods the fusion lowers, the native owners' hooks and list, the asset
   macro, the number types and the struct marker, `comptime`) belong to the SDK, which declares them in one
   object and passes it here.
   With `vocab`, its entries **replace** the built-in ones (a list is never merged); without, the
@@ -236,9 +369,10 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Out
   [`crates/chisel-core/src/vocab.rs`](crates/chisel-core/src/vocab.rs); the LeCodes SDK's manifest
   (`sdk/src/chisel.ts`) is copied to [`fixtures/vocab.json`](fixtures/vocab.json), which the pass
   tests run on. Groups: `ui`, `signals`, `fusion` (`date`; schema 1: `vec3`; schemas 1 and 2:
-  `curve`, read and ignored), `compWrite`, `assets`, `types` (schema 2: the declared number types
-  and their gates, below, and the struct marker), `comptime` (schema 3: the marker function and its
-  emit symbol's name). Role maps (`fusion.date.methods`) name the SDK method each lowering mirrors
+  `curve`, read and ignored), `compWrite` (the native owners; schema 3: `read`, the read hook,
+  and `write` / `op` read and ignored), `assets`, `types` (schema 2: the declared number types and
+  their gates, below, and the struct marker; schema 3: `shared`), `comptime` (schema 3: the marker
+  function and its emit symbol's name). Role maps (`fusion.date.methods`) name the SDK method each lowering mirrors
   — the lowering itself stays in chisel. The math types have none: they are struct
   classes, whose methods chisel reads from their source, so schema 2 needs no `fusion.vec3`. A
   manifest that names one (schema 1's role map of the old Vec3 fusion, or a schema-2 manifest
@@ -272,6 +406,10 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Out
 - `CHISEL_INLINE_OFF` (environment, a comma-separated list of `branch`, `stmts`, `fn`, `alias`,
   `ctor-branch`, `retry`, `big`): turns a form of the inliner off, to measure what it costs and
   gains.
+- `values` — owned values (above): on unless `false`, which bundles every class as written.
+- `CHISEL_VALUES_REPORT` (environment, a file to append to): the migration report, every site where
+  the owned values change what the code does. `CHISEL_VALUES_LOG` (`1` for stderr, else a file):
+  what the pass rewrote.
 
 Helpers: `node scripts/run.mjs <file|dir>` runs a quick bundle; `node scripts/robustness.mjs` runs a
 broad JS/TS syntax corpus through the binary and checks each survives.
@@ -280,21 +418,17 @@ broad JS/TS syntax corpus through the binary and checks each survives.
 
 ```
 parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify identities
-  → comptime → [struct inlining + scalar replacement, date fusion] → Phase B: member-aware reachability
+  → owned values → comptime → [struct inlining + scalar replacement, date fusion] → Phase B: member-aware reachability
   DCE → Phase C: concat in dep order
   → Phase D: hygiene → [minify: SWC compress + top-level mangle] → emit (+ source map)
 ```
 
-- **Component writes on SDK-owned vectors** (`comp_write.rs`): `hero.controller.velocity.y = 7` is,
-  as written, a write to the throwaway copy the `velocity` getter returns. The pass rewrites the exact
-  `<owner>.<prop>.<x|y|z|w> = v` shape (also `+= -= *= /=`, statement `++`/`--`) into
-  `__compWrite(owner, "velocity", "y", 7)` / `__compOp(owner, …, op, v)` — SDK helpers that ask the
-  owner's `_writeComp(prop, axis, v)` to apply the write (no getter, no allocation) and fall back to
-  the plain write on anything without the hook, so a user record behaves as spelled. Which names
-  qualify is compile-time data on the owner class — `static _comps = ["velocity"]`, read and then
-  stripped from the bundle (a hook without the list is a diagnostic); only the direct spelling is
-  covered (a stored copy stays a copy); off when the SDK does not export the helpers; rewritten
-  getters stay live.
+- **Owned values** (`values.rs`, above): the native owners' component writes (`hero.controller.velocity.y
+  = 7`, which as written would write the throwaway copy a getter returns) are the same mechanism as
+  the fields chisel lays out; `comp_write.rs` and the SDK's `__compWrite` helpers are gone. The linker
+  counts a string a site gives the helpers as its member's presence, keeps a native owner's
+  component accessors out of what a dynamic call keeps, and counts `x instanceof C` as the class's
+  core, not its statics.
 - **Identity unification** rewrites each `import`-local and injected global to its origin binding's
   `(name, SyntaxContext)`, so all references to a logical binding share one identity.
 - **Member-aware reachability** splits each class into a *core* unit, one unit per *static method*, and
@@ -346,7 +480,11 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
 
 `cargo test` covers strip/codegen, the linker, static & instance method DCE, the struct inliner and
 scalar replacement (`tests/inline.rs`: run on node with the pass and without, on a copy of the SDK's
-math in `fixtures/math-sdk/`), date fusion, `comptime` without the engine (`tests/comptime.rs`; with
+math in `fixtures/math-sdk/`), the owned values (`tests/values.rs`, its programs in
+`tests/values_programs.rs`: run with the pass and without, readable and minified, with the inliner
+and without, on node, and on QuickJS and JavaScriptCore without its JIT with `CHISEL_TEST_QJS` /
+`CHISEL_TEST_BUN`; the engine's text, bytecode and JIT in crates/chisel-tsundere's with `TSUN_DEV`
+/ `TSUN_DEV_JIT`), date fusion, `comptime` without the engine (`tests/comptime.rs`; with
 it: `crates/chisel-tsundere/tests/comptime.rs`, every program run on node folded and not), user-code
 tree-shaking, `define`/default-export handling, and source maps. `node scripts/robustness.mjs` runs a broad syntax corpus (destructuring, private fields,
 generators, enums, namespaces, …) through the binary, readable and minified, and executes each.

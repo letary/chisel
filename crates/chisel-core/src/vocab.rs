@@ -33,7 +33,8 @@ use serde::Deserialize;
 
 /// The manifest schema this chisel implements. Schema 2 added `types` (the struct marker among
 /// them), which makes `fusion.vec3` needless; schema 3 added `comptime` (`comptime.rs`), which
-/// makes `fusion.curve` needless.
+/// makes `fusion.curve` needless, `types.shared` and `compWrite.read` (the owned values,
+/// `values.rs`), which make `compWrite.write` / `op` needless.
 pub const SCHEMA: u64 = 3;
 
 /// The whole manifest. Every group is optional on the wire: a missing one takes its default.
@@ -336,19 +337,25 @@ impl Default for DateMethods {
     }
 }
 
-/// `comp_write`: component writes on SDK-owned vectors.
+/// The owners whose values live in the native engine (`values.rs`): a class that lists vector
+/// properties its accessors answer from native storage, and the hooks that read and write one
+/// component of them. (Owned values of every other class are chisel's, by the declared types.)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CompWrite {
-    /// `__compWrite(owner, prop, axis, v)` — an inject export.
+    /// Schemas 1 and 2: the SDK's helpers `__compWrite` / `__compOp`, which the component writes
+    /// were lowered to. The helpers are chisel's own since schema 3 (`values.rs`): a manifest that
+    /// names them is read, and the names ignored.
     pub write: String,
-    /// `__compOp(owner, prop, axis, opCode, v)` — an inject export.
     pub op: String,
-    /// The owner's instance hook the helpers call (`_writeComp(prop, axis, v)`).
+    /// The owner's instance hook that writes one component (`_writeComp(prop, axis, v)`).
     pub hook: String,
+    /// The owner's instance hook that reads one (`_readComp(prop, axis)`), if it has one: without
+    /// it a component is read through the property's getter.
+    pub read: String,
     /// The owner's static list of routed props (`static _comps = ["velocity"]`), stripped once read.
     pub list: String,
-    /// The component names a write may target (`<owner>.<prop>.<axis>`).
+    /// The components of a routed prop whose getter declares no struct class as its result.
     pub axes: Vec<String>,
 }
 
@@ -358,6 +365,7 @@ impl Default for CompWrite {
             write: "__compWrite".into(),
             op: "__compOp".into(),
             hook: "_writeComp".into(),
+            read: "_readComp".into(),
             list: "_comps".into(),
             axes: strings(&["x", "y", "z", "w"]),
         }
@@ -381,8 +389,10 @@ impl Default for Assets {
 
 /// The declared number types (`types.rs`): the SDK's names of `f64` and `i32`, each both a type
 /// (an alias of `number`, global to the app's code) and a value, the gate function that
-/// converts to it (an inject export, `+x` / `x | 0`); and of the struct marker (`structs.rs`), an
-/// empty interface a struct class implements.
+/// converts to it (an inject export, `+x` / `x | 0`); of the struct marker (`structs.rs`), an
+/// empty interface a struct class implements; and (schema 3) of the alias that keeps a field of a
+/// struct class's type a reference, `type Shared<T> = T` (`values.rs`: any other such field is a
+/// value its object owns).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Types {
@@ -390,11 +400,12 @@ pub struct Types {
     pub i32: String,
     #[serde(rename = "struct")]
     pub struct_name: String,
+    pub shared: String,
 }
 
 impl Default for Types {
     fn default() -> Self {
-        Types { f64: "f64".into(), i32: "i32".into(), struct_name: "Struct".into() }
+        Types { f64: "f64".into(), i32: "i32".into(), struct_name: "Struct".into(), shared: "Shared".into() }
     }
 }
 

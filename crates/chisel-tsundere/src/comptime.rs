@@ -77,7 +77,7 @@ fn one(engine: &Engine, program: &Program, i: usize, sb: &Sandbox) -> Result<Dat
         // A native function owns its state: the engine, by address, lives as long as the context
         // the function belongs to (both are this call's, the context dropped first).
         let at = engine as *const Engine as usize;
-        let tick = ctx.function(TICK, 1, move |ctx, _, args| {
+        let tick = ctx.function_untyped(TICK, 1, move |ctx, _, args| {
             // SAFETY: `at` is the engine that runs this context, alive while it runs (above).
             let engine = unsafe { &*(at as *const Engine) };
             if stop.get() == Stop::No {
@@ -196,6 +196,7 @@ fn read<'e>(ctx: &tsundere_vm::Context<'e>, v: &Value<'e>) -> Result<Data, Failu
             Visit::String(s) => put(&mut stack, Data::String(s.to_owned())),
             Visit::Bytes(k, b) => put(&mut stack, Data::Bytes(k.map(typed), b.to_vec())),
             Visit::Symbol => Err("a symbol".into()),
+            Visit::BigInt(_) => Err("a bigint".into()),
             Visit::Function => Err("a function".into()),
             Visit::Array(n) => {
                 stack.push(Open::Array(Vec::with_capacity(n as usize)));
@@ -227,7 +228,7 @@ fn read<'e>(ctx: &tsundere_vm::Context<'e>, v: &Value<'e>) -> Result<Data, Failu
             Some(Open::Array(mut a)) if a.len() == 1 && stack.is_empty() => Ok(a.remove(0)),
             _ => Err(Failure { message: "the value was not read whole".into(), load: false }),
         },
-        Err(WalkError::Thrown(e)) => Err(describe(&e, false)),
+        Err(WalkError::Thrown { exception: e, .. }) => Err(describe(&e, false)),
         Err(WalkError::Stopped(what)) => Err(Failure { message: format!("the value cannot be written: {what}"), load: false }),
     }
 }

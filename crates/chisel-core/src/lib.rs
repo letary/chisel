@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use swc_core::common::{Globals, GLOBALS};
 
-pub mod comp_write;
 pub mod comptime;
 pub mod emit;
 pub mod flatten_ui;
@@ -26,6 +25,7 @@ pub mod structs;
 pub mod text_code;
 pub mod tla;
 pub mod types;
+pub mod values;
 pub mod vocab;
 
 /// Output module format.
@@ -64,6 +64,11 @@ pub struct Input {
     /// app marks `comptime` are evaluated whether or not, `comptime.rs`.)
     #[serde(default)]
     pub fuse: bool,
+    /// Owned values (`values.rs`): a field declared with a struct class's type is a value its
+    /// object owns (a read is a copy, a write through the owner the owner's). On by default; off
+    /// (`false`) bundles the classes as written, references all.
+    #[serde(default = "on")]
+    pub values: bool,
     /// Asset path → URL map. `import x from './hero.png'` and `asset('./hero.png')` are resolved to
     /// the mapped URL (a compile-time string), mirroring the production loader. Unmapped paths fall
     /// back to the path itself (fine for local testing; the backend supplies real URLs).
@@ -114,6 +119,10 @@ pub struct Input {
     /// hooked in ([`Hooks::comptime`]); the wrappers are removed either way.
     #[serde(default)]
     pub comptime: comptime::Options,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// Bundler output. `error` is `Some` on a hard failure (and `code` is empty).
@@ -214,6 +223,7 @@ fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn F
         let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
         // What the inliner trusts of the declarations (`inline.rs`).
         g.declared = structs::declared(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
+        g.typing = Some(structs::Typing::take(&mut g, &inject_ids, input.files.keys().cloned().collect()));
         (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
         (g.types.hints, g.types.hint_results, g.types.fields) = (s.hints, s.hint_results, s.fields);
         for (at, n) in s.numbers {
@@ -236,7 +246,7 @@ fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn F
         };
 
         let mut diagnostics = Vec::new();
-        let merged = link::link(&mut g, entry_id, &inject_ids, input.fuse, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
+        let merged = link::link(&mut g, entry_id, &inject_ids, link::Passes { fuse: input.fuse, values: input.values }, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
         // After the linker: the inliner adds the locals it proves hold a struct's instance to the
         // predictions.
         let table = std::mem::take(&mut g.types);

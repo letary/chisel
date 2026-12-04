@@ -36,6 +36,7 @@ fn run_files(project: &[(&str, &str)], reactive_ui: bool) -> String {
         format: Format::Esm,
         minify: false,
         fuse: false,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,

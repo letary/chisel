@@ -22,7 +22,7 @@ console.log(JSON.stringify([f(2), later]));\n";
 
 fn input(minify: bool, options: Options) -> Input {
     let files: HashMap<String, String> = [("/main.ts", MAIN), ("/sdk/comptime.ts", COMPTIME), ("/sdk/inject.ts", INJECT)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: options }
+    Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: options }
 }
 
 fn run(code: &str) -> Option<String> {

@@ -48,6 +48,7 @@ fn input(files: HashMap<String, String>, minify: bool, comptime: Options) -> Inp
         format: Format::Esm,
         minify,
         fuse: true,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,

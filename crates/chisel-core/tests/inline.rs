@@ -40,6 +40,7 @@ fn build(main: &str, fuse: bool, minify: bool) -> String {
         format: Format::Esm,
         minify,
         fuse,
+        values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,

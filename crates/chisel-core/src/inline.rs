@@ -1635,6 +1635,9 @@ struct Facts {
     /// inlined body is an expression: a `let` of the caller's assigned once, in a comma
     /// expression, before every read.
     once: HashSet<Key>,
+    /// The `let`s of chisel's assigned once in a comma expression before every read: those, and a
+    /// receiver's or an argument's temp of a body inlined as an expression.
+    expr_temps: HashSet<Key>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2762,6 +2765,8 @@ impl<'r> Inliner<'r, '_> {
         self.note(&id, Some(&v), !assigned);
         if assigned {
             self.mutable.insert(key(&id));
+        } else if !hoist {
+            self.facts.expr_temps.insert(key(&id));
         }
         if hoist {
             let kind = if assigned { VarDeclKind::Let } else { VarDeclKind::Const };
@@ -3075,6 +3080,7 @@ impl<'r> Inliner<'r, '_> {
                         } else {
                             if stable {
                                 self.facts.once.insert(key(&b.id));
+                                self.facts.expr_temps.insert(key(&b.id));
                             }
                             self.lets.push(b.id.clone());
                             parts.push(assign(&b.id, init.unwrap_or_else(void0)));
@@ -3146,6 +3152,7 @@ impl<'r> Inliner<'r, '_> {
                         self.note(&b.id, Some(&init), stable);
                         if stable {
                             self.facts.once.insert(key(&b.id));
+                            self.facts.expr_temps.insert(key(&b.id));
                         }
                         self.lets.push(b.id.clone());
                         parts.push(assign(&b.id, init));
@@ -4055,6 +4062,139 @@ fn step_stmts(steps: Vec<Step>, locals: &[Ident]) -> Vec<Stmt> {
         .collect()
 }
 
+/// What a statement does with one of chisel's expression temps (`try_dissolve_temp`): assigns it
+/// once, an operand of a comma expression whose value is not that operand's, and reads its fields
+/// after; anything else is no case.
+struct TempScan<'a> {
+    k: &'a Key,
+    init: Option<Expr>,
+    fields: Vec<Atom>,
+    ok: bool,
+    depth: usize,
+    /// Inside the operands after the assignment, of its comma expression: where a read may be.
+    open: bool,
+}
+
+impl Visit for TempScan<'_> {
+    fn visit_seq_expr(&mut self, q: &SeqExpr) {
+        let n = q.exprs.len();
+        let was = self.open;
+        for (i, x) in q.exprs.iter().enumerate() {
+            if let Expr::Assign(a) = unparen(x) {
+                if let AssignTarget::Simple(SimpleAssignTarget::Ident(b)) = &a.left {
+                    if key(&b.id) == *self.k {
+                        if i + 1 == n || a.op != AssignOp::Assign || self.init.is_some() || self.depth > 0 || !self.fields.is_empty() {
+                            self.ok = false;
+                        }
+                        self.init = Some((*a.right).clone());
+                        a.right.visit_with(self);
+                        self.open = true;
+                        continue;
+                    }
+                }
+            }
+            x.visit_with(self);
+        }
+        self.open = was;
+    }
+    fn visit_member_expr(&mut self, m: &MemberExpr) {
+        if let (Expr::Ident(id), MemberProp::Ident(f)) = (unparen(&m.obj), &m.prop) {
+            if key(id) == *self.k {
+                if !self.open || self.depth > 0 {
+                    self.ok = false;
+                }
+                self.fields.push(f.sym.clone());
+                return;
+            }
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_simple_assign_target(&mut self, t: &SimpleAssignTarget) {
+        match t {
+            SimpleAssignTarget::Member(m) if matches!(unparen(&m.obj), Expr::Ident(id) if key(id) == *self.k) => self.ok = false,
+            _ => t.visit_children_with(self),
+        }
+    }
+    fn visit_update_expr(&mut self, u: &UpdateExpr) {
+        if matches!(unparen(&u.arg), Expr::Member(m) if matches!(unparen(&m.obj), Expr::Ident(id) if key(id) == *self.k)) {
+            self.ok = false;
+        }
+        u.visit_children_with(self);
+    }
+    fn visit_unary_expr(&mut self, u: &UnaryExpr) {
+        if u.op == UnaryOp::Delete && refers(&*u.arg, self.k) {
+            self.ok = false;
+        }
+        u.visit_children_with(self);
+    }
+    fn visit_callee(&mut self, c: &Callee) {
+        if let Callee::Expr(e) = c {
+            if matches!(unparen(e), Expr::Member(m) if matches!(unparen(&m.obj), Expr::Ident(id) if key(id) == *self.k)) {
+                self.ok = false;
+            }
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_ident(&mut self, id: &Ident) {
+        if key(id) == *self.k {
+            self.ok = false;
+        }
+    }
+    fn visit_function(&mut self, f: &Function) {
+        self.depth += 1;
+        f.visit_children_with(self);
+        self.depth -= 1;
+    }
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        self.depth += 1;
+        a.visit_children_with(self);
+        self.depth -= 1;
+    }
+}
+
+/// Puts the steps' expression in place of the temp's assignment.
+struct PutTemp<'a> {
+    k: &'a Key,
+    value: Option<Expr>,
+}
+
+impl VisitMut for PutTemp<'_> {
+    fn visit_mut_expr(&mut self, e: &mut Expr) {
+        if let Expr::Assign(a) = e {
+            if matches!(&a.left, AssignTarget::Simple(SimpleAssignTarget::Ident(b)) if key(&b.id) == *self.k) {
+                if let Some(v) = self.value.take() {
+                    *e = v;
+                    return;
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// A model's steps as one expression (its value nothing): a temp an assignment of a `let` added
+/// to `lets`, a store its local's, a branch a `?:`.
+fn steps_expr(steps: Vec<Step>, locals: &[Ident], lets: &mut Vec<Ident>, once: &mut HashSet<Key>) -> Expr {
+    let mut parts = Vec::new();
+    for s in steps {
+        match s {
+            Step::Temp(id, x) => {
+                once.insert(key(&id));
+                lets.push(id.clone());
+                parts.push(assign(&id, x));
+            }
+            Step::Eval(x) => parts.push(x),
+            Step::Store(fi, x) => parts.push(assign(&locals[fi], x)),
+            Step::Branch(t, a, b) => {
+                let a = steps_expr(a, locals, lets, once);
+                let b = steps_expr(b, locals, lets, once);
+                parts.push(cond(t, a, b));
+            }
+        }
+    }
+    seq(parts, void0())
+}
+
 struct Dissolver<'r, 'f> {
     reg: &'r Registry,
     g: &'r Global,
@@ -4303,11 +4443,32 @@ impl<'r> Dissolver<'r, '_> {
                 steps.push(Step::Eval(extra));
             }
         }
-        // The fields' initialisers, before the parameters' defaults (a base class's order).
+        // The fields' initialisers, before the parameters' defaults (a base class's order). A number
+        // literal the body's top level stores over (the owned values' `pos$x = 0`) is no store: it
+        // has no effect, and a read of the field before the body's store is not modelled.
+        let assigned_at_top: HashSet<Atom> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Expr(es) => match unparen(&es.expr) {
+                    Expr::Assign(a) if a.op == AssignOp::Assign => match &a.left {
+                        AssignTarget::Simple(SimpleAssignTarget::Member(m)) if matches!(unparen(&m.obj), Expr::This(_)) => match &m.prop {
+                            MemberProp::Ident(f) => Some(f.sym.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let mut stored: Vec<bool> = vec![false; cls.fields.len()];
         for (fi, x) in &cls.field_inits {
             if has_this(x) || stored[*fi] {
                 return None;
+            }
+            if matches!(unparen(x), Expr::Lit(Lit::Num(_))) && assigned_at_top.contains(&cls.fields[*fi].name) {
+                continue;
             }
             stored[*fi] = true;
             steps.push(Step::Store(*fi, x.clone()));
@@ -4671,6 +4832,82 @@ impl<'r> Dissolver<'r, '_> {
                 i += 1;
             }
         }
+        // The objects chisel's expression temps hold (a receiver or an argument of a body inlined
+        // as an expression): until none dissolves more (an object built from another's fields).
+        if on("expr-temps") {
+            loop {
+                let mut changed = false;
+                for i in 0..stmts.len() {
+                    while self.try_dissolve_temp(stmts, i).is_some() {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// An object one of chisel's `let`s holds, assigned once in a comma expression of the next
+    /// statement that uses it (`(r = new Ray(…), r.x * k)`), read only for its fields after: its
+    /// fields are `let`s, assigned there as its constructor stores them, the reads theirs. The
+    /// same values in the same order; nothing between the store and the reads can reach an object
+    /// no one else holds.
+    fn try_dissolve_temp(&mut self, stmts: &mut Vec<Stmt>, i: usize) -> Option<()> {
+        let Stmt::Decl(Decl::Var(v)) = &stmts[i] else { return None };
+        if v.kind != VarDeclKind::Let {
+            return None;
+        }
+        for (di, d) in v.decls.iter().enumerate() {
+            let (Pat::Ident(b), None) = (&d.name, &d.init) else { continue };
+            let k = key(&b.id);
+            if !self.facts.expr_temps.contains(&k) || self.gone.keys.contains(&k) {
+                continue;
+            }
+            let users: Vec<usize> = (i + 1..stmts.len()).filter(|j| refers(&stmts[*j], &k)).collect();
+            let [j] = users[..] else { continue };
+            let mut scan = TempScan { k: &k, init: None, fields: Vec::new(), ok: true, depth: 0, open: false };
+            stmts[j].visit_with(&mut scan);
+            let (true, Some(init)) = (scan.ok, scan.init.clone()) else { continue };
+            let Some(shape @ ObjShape::Struct(_)) = self.shape(&init) else { continue };
+            let ObjShape::Struct(ck) = &shape else { unreachable!() };
+            let fields: Vec<Field> = self.reg.classes[ck].fields.clone();
+            if scan.fields.iter().any(|f| !fields.iter().any(|x| x.name == *f)) || fields.iter().any(|f| f.int) {
+                continue;
+            }
+            let locals: Vec<Ident> = fields.iter().map(|f| fresh(&format!("{}_{}", b.id.sym, f.name))).collect();
+            self.ctor_branched = false;
+            let Some(steps) = self.model(&init, &shape, &locals) else { continue };
+            if self.ctor_branched && step_values(&steps).iter().map(|x| size(*x)).sum::<usize>() > PATHS {
+                continue;
+            }
+            for (f, l) in fields.iter().zip(&locals) {
+                self.facts.temps.insert(key(l));
+                self.facts.expr_temps.insert(key(l));
+                if f.num {
+                    self.facts.nums.insert(key(l));
+                }
+            }
+            // The steps as one expression, its temps `let`s of the declaration too.
+            let mut lets = locals.clone();
+            let value = steps_expr(steps, &locals, &mut lets, &mut self.facts.expr_temps);
+            let keys: HashSet<Key> = [k.clone()].into_iter().collect();
+            let mut put = PutTemp { k: &k, value: Some(value) };
+            stmts[j].visit_mut_with(&mut put);
+            stmts[j].visit_mut_with(&mut FieldSub { keys: &keys, shape: &shape, reg: self.reg, locals: &locals });
+            let Stmt::Decl(Decl::Var(v)) = &mut stmts[i] else { unreachable!() };
+            let at = v.decls.remove(di);
+            let _ = at;
+            for (n, id) in lets.into_iter().enumerate() {
+                v.decls.insert(di + n, VarDeclarator { span: DUMMY_SP, name: Pat::Ident(BindingIdent { id, type_ann: None }), init: None, definite: false });
+            }
+            self.gone.keys.insert(k.clone());
+            self.gone.parts.insert(k, locals.iter().map(key).collect());
+            self.stats.dissolved.push((self.site.clone(), self.label(&shape)));
+            return Some(());
+        }
+        None
     }
 
     fn try_dissolve(&mut self, stmts: &mut Vec<Stmt>, i: usize) -> Option<()> {

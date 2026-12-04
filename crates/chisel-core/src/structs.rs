@@ -53,6 +53,11 @@ enum Raw {
     Num,
     /// A tuple type (`readonly [number, number, number]`): an array, never a number.
     Tuple,
+    /// A type no object of a class is: `string`, `boolean`, a literal type, `null`, `undefined`,
+    /// a function type.
+    Prim,
+    /// An intersection (`A & { dir?: Vec2Like }`).
+    Inter(Vec<Raw>),
     Other,
 }
 
@@ -81,6 +86,13 @@ struct ClassInfo {
     pos: BytePos,
     implements: Vec<Raw>,
     fields: Vec<(String, Raw)>,
+    /// The fields declared optional (`target?: Vec3`), with no annotation, and with the SDK's
+    /// `Shared<T>` (its name as written: the alias it refers to is resolved with the others).
+    optional: HashSet<String>,
+    unannotated: HashSet<String>,
+    shared: Vec<(String, Raw, Raw)>,
+    /// Where the name of its constructor's first parameter starts (`constructor(x: number | Vec3Like)`).
+    ctor_first: Option<BytePos>,
 }
 
 /// What one module says of types (see the module comment), collected before they are stripped.
@@ -113,6 +125,12 @@ fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
         TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => Raw::Union(u.types.iter().map(|t| raw(t, unresolved)).collect()),
         TsType::TsParenthesizedType(p) => raw(&p.type_ann, unresolved),
         TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword => Raw::Num,
+        TsType::TsKeywordType(k) => match k.kind {
+            TsKeywordTypeKind::TsAnyKeyword | TsKeywordTypeKind::TsUnknownKeyword | TsKeywordTypeKind::TsObjectKeyword | TsKeywordTypeKind::TsIntrinsicKeyword => Raw::Other,
+            _ => Raw::Prim,
+        },
+        TsType::TsLitType(_) | TsType::TsFnOrConstructorType(_) => Raw::Prim,
+        TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(i)) => Raw::Inter(i.types.iter().map(|t| raw(t, unresolved)).collect()),
         TsType::TsTupleType(_) => Raw::Tuple,
         _ => Raw::Other,
     }
@@ -123,7 +141,9 @@ fn props(members: &[TsTypeElement], unresolved: SyntaxContext) -> Vec<(String, R
     members
         .iter()
         .filter_map(|m| match m {
+            // An optional property may be absent: its type and `undefined`.
             TsTypeElement::TsPropertySignature(p) => match (&*p.key, &p.type_ann) {
+                (Expr::Ident(id), Some(t)) if p.optional => Some((id.sym.to_string(), Raw::Union(vec![raw(&t.type_ann, unresolved), Raw::Prim]))),
                 (Expr::Ident(id), Some(t)) => Some((id.sym.to_string(), raw(&t.type_ann, unresolved))),
                 _ => None,
             },
@@ -225,19 +245,50 @@ impl Annotations<'_> {
             _ => None,
         });
         let implements: Vec<Raw> = implements.collect();
-        let fields = c
-            .body
-            .iter()
-            .filter_map(|m| match m {
-                ClassMember::ClassProp(p) if !p.is_static && !p.declare && !p.is_abstract => {
-                    let PropName::Ident(name) = &p.key else { return None };
-                    let t = p.type_ann.as_ref().map_or(Raw::Other, |t| raw(&t.type_ann, self.unresolved));
-                    Some((name.sym.to_string(), t))
+        let (mut fields, mut optional, mut unannotated, mut shared) = (Vec::new(), HashSet::new(), HashSet::new(), Vec::new());
+        for m in &c.body {
+            let ClassMember::ClassProp(p) = m else { continue };
+            if p.is_static || p.declare || p.is_abstract {
+                continue;
+            }
+            let PropName::Ident(name) = &p.key else { continue };
+            let name = name.sym.to_string();
+            if p.is_optional {
+                optional.insert(name.clone());
+            }
+            let t = match &p.type_ann {
+                None => {
+                    unannotated.insert(name.clone());
+                    Raw::Other
                 }
+                Some(t) => {
+                    // A generic of one parameter may be the SDK's `Shared<T>` (resolved in
+                    // `declared`): its base and its parameter.
+                    if let TsType::TsTypeRef(TsTypeRef { type_name: TsEntityName::Ident(id), type_params: Some(ps), .. }) = &*t.type_ann {
+                        if ps.params.len() == 1 {
+                            shared.push((name.clone(), Raw::Ref(id.sym.to_string(), id.ctxt == self.unresolved), raw(&ps.params[0], self.unresolved)));
+                        }
+                    }
+                    raw(&t.type_ann, self.unresolved)
+                }
+            };
+            fields.push((name, t));
+        }
+        let ctor_first = c.body.iter().find_map(|m| match m {
+            ClassMember::Constructor(k) => match k.params.first()? {
+                ParamOrTsParamProp::Param(p) => match &p.pat {
+                    Pat::Ident(b) => Some(b.id.span.lo),
+                    Pat::Assign(a) => match &*a.left {
+                        Pat::Ident(b) => Some(b.id.span.lo),
+                        _ => None,
+                    },
+                    _ => None,
+                },
                 _ => None,
-            })
-            .collect();
-        self.t.classes.push(ClassInfo { pos: c.span.lo, implements, fields });
+            },
+            _ => None,
+        });
+        self.t.classes.push(ClassInfo { pos: c.span.lo, implements, fields, optional, unannotated, shared, ctor_first });
     }
 }
 
@@ -297,17 +348,22 @@ pub struct Structs {
 type Origin = (usize, String);
 
 struct Resolver<'a> {
-    graph: &'a ModuleGraph,
+    paths: Vec<&'a str>,
+    ids: &'a HashMap<String, usize>,
     infos: &'a [ModuleTypes],
     inject: &'a [usize],
     exists: &'a dyn Fn(&str) -> bool,
 }
 
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
+    fn of(graph: &'a ModuleGraph, infos: &'a [ModuleTypes], inject: &'a [usize], exists: &'a dyn Fn(&str) -> bool) -> Resolver<'a> {
+        Resolver { paths: graph.modules.iter().map(|m| m.path.as_str()).collect(), ids: &graph.path_to_id, infos, inject, exists }
+    }
+
     /// The module a specifier of module `m` names.
     fn target(&self, m: usize, spec: &str) -> Option<usize> {
-        let path = crate::resolve::resolve(self.exists, &self.graph.modules[m].path, spec).ok()?;
-        self.graph.path_to_id.get(&path).copied()
+        let path = crate::resolve::resolve(self.exists, self.paths[m], spec).ok()?;
+        self.ids.get(&path).copied()
     }
 
     /// What the name `name` refers to in module `m` (`free`: a global's, the inject entries').
@@ -379,7 +435,7 @@ impl Resolver<'_> {
                 }
             }
             Raw::Union(ts) => ts.iter().for_each(|t| self.structs_of(m, t, structs, out, depth + 1)),
-            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Other => {}
+            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Prim | Raw::Inter(_) | Raw::Other => {}
         }
     }
 
@@ -412,7 +468,7 @@ impl Resolver<'_> {
             },
             Raw::Object(fields) => self.object(m, fields, k, depth + 1),
             Raw::Union(ts) => union_hint(ts.iter().filter_map(|t| self.hint(m, t, k, depth + 1)).collect()),
-            Raw::Num | Raw::Tuple | Raw::Other => None,
+            Raw::Num | Raw::Tuple | Raw::Prim | Raw::Inter(_) | Raw::Other => None,
         }
     }
 
@@ -445,7 +501,7 @@ fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
 /// modules' collected types, by module id; `inject` the inject entries; `exists` whether a path
 /// is a file of the bundle's.
 pub fn resolve(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types, exists: &dyn Fn(&str) -> bool) -> Structs {
-    let r = Resolver { graph, infos, inject, exists };
+    let r = Resolver::of(graph, infos, inject, exists);
     let marker = |name: &str| (!name.is_empty()).then(|| inject.iter().find_map(|i| r.export(*i, name, 0))).flatten();
     let (struct_marker, f64_marker, i32_marker) = (marker(&names.struct_name), marker(&names.f64), marker(&names.i32));
     let mut out = Structs::default();
@@ -589,6 +645,16 @@ pub struct Declared {
     pub numbers: HashSet<BytePos>,
     pub number_results: HashSet<BytePos>,
     pub objects: HashSet<BytePos>,
+    /// What the owned values (`values.rs`) read of a class's fields beside their classes: the fields
+    /// declared optional, those declared with the SDK's `Shared<T>` (a reference by the author's
+    /// word: its class is in `fields` all the same), and those with no annotation.
+    pub optional_fields: HashMap<BytePos, HashSet<String>>,
+    pub shared_fields: HashMap<BytePos, HashSet<String>>,
+    pub unannotated_fields: HashMap<BytePos, HashSet<String>>,
+    /// The classes whose constructor's first parameter is declared with a type that names the class
+    /// itself (`constructor(x: number | Vec3Like = 0, …)`): `new C(v)` takes an instance or what is
+    /// like one.
+    pub like_ctor: HashSet<BytePos>,
 }
 
 impl Resolver<'_> {
@@ -603,6 +669,23 @@ impl Resolver<'_> {
             Decl::Class(pos) => Some(*pos),
             Decl::Alias(a) => self.exact(o.0, &a.clone(), depth + 1),
             _ => None,
+        }
+    }
+
+    /// Whether `t` (written in module `m`) names the class at `class`: the class, an alias of it, a
+    /// union that has it as a member.
+    fn names_class(&self, m: usize, t: &Raw, class: BytePos, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            Raw::Ref(n, free) => match self.origin(m, n, *free, 0).and_then(|o| Some((o.0, self.decl(&o)?.clone()))) {
+                Some((_, Decl::Class(pos))) => pos == class,
+                Some((om, Decl::Alias(a))) => self.names_class(om, &a, class, depth + 1),
+                _ => false,
+            },
+            Raw::Union(ts) => ts.iter().any(|t| self.names_class(m, t, class, depth + 1)),
+            _ => false,
         }
     }
 
@@ -623,7 +706,7 @@ impl Resolver<'_> {
                 },
                 None => *free && TypedArray::of_name(n).is_some(),
             },
-            Raw::Num | Raw::Other => false,
+            Raw::Num | Raw::Prim | Raw::Inter(_) | Raw::Other => false,
         }
     }
 }
@@ -631,20 +714,45 @@ impl Resolver<'_> {
 /// The declarations the inliner reads ([`Declared`]), resolved across the modules as [`resolve`]
 /// resolves the struct classes.
 pub fn declared(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types, exists: &dyn Fn(&str) -> bool) -> Declared {
-    let r = Resolver { graph, infos, inject, exists };
+    let r = Resolver::of(graph, infos, inject, exists);
     let marker = |name: &str| (!name.is_empty()).then(|| inject.iter().find_map(|i| r.export(*i, name, 0))).flatten();
     let (f64_marker, i32_marker) = (marker(&names.f64), marker(&names.i32));
+    let shared_marker = marker(&names.shared);
     let num = |m: usize, t: &Raw| matches!(t, Raw::Num) || r.is(m, t, &names.f64, f64_marker.as_ref(), 0) || r.is(m, t, &names.i32, i32_marker.as_ref(), 0);
     let mut out = Declared::default();
     for (m, info) in infos.iter().enumerate() {
         for c in info.classes.iter().filter(|c| !c.pos.is_dummy()) {
-            let fields: HashMap<String, BytePos> = c.fields.iter().filter_map(|(n, t)| Some((n.clone(), r.exact(m, t, 0)?))).collect();
+            let mut fields: HashMap<String, BytePos> = c.fields.iter().filter_map(|(n, t)| Some((n.clone(), r.exact(m, t, 0)?))).collect();
+            // `Shared<T>`: a field that holds a `T` the author shares (a reference, `values.rs`).
+            let mut shared = HashSet::new();
+            for (n, base, inner) in &c.shared {
+                if r.is(m, base, &names.shared, shared_marker.as_ref(), 0) {
+                    shared.insert(n.clone());
+                    if let Some(k) = r.exact(m, inner, 0) {
+                        fields.insert(n.clone(), k);
+                    }
+                }
+            }
             if !fields.is_empty() {
                 out.fields.insert(c.pos, fields);
             }
             let numbers: HashSet<String> = c.fields.iter().filter(|(_, t)| num(m, t)).map(|(n, _)| n.clone()).collect();
             if !numbers.is_empty() {
                 out.number_fields.insert(c.pos, numbers);
+            }
+            if !c.optional.is_empty() {
+                out.optional_fields.insert(c.pos, c.optional.clone());
+            }
+            if !c.unannotated.is_empty() {
+                out.unannotated_fields.insert(c.pos, c.unannotated.clone());
+            }
+            if !shared.is_empty() {
+                out.shared_fields.insert(c.pos, shared);
+            }
+            if let Some(first) = c.ctor_first {
+                if info.bindings.iter().any(|(at, t)| *at == first && r.names_class(m, t, c.pos, 0)) {
+                    out.like_ctor.insert(c.pos);
+                }
             }
         }
         for (at, t) in &info.bindings {
@@ -751,4 +859,172 @@ pub fn present(module: &Module, types: &crate::types::Types) -> (usize, usize, u
     let mut p = Present(types, HashSet::new(), HashSet::new(), 0, fields);
     module.visit_with(&mut p);
     (p.1.len(), p.2.len(), p.3)
+}
+
+// ---- the declared types, for the owned values ------------------------------------------------------
+
+/// The declared types of the bindings, the functions' results and the classes' fields, as the
+/// owned values' sites read them (`values.rs`): what a receiver declared with an interface, an
+/// object type or a union may be, and what its property is declared. It owns what it resolves
+/// with (the modules' paths and types), so the pass may hold it while it changes the modules.
+#[derive(Default)]
+pub struct Typing {
+    paths: Vec<String>,
+    ids: HashMap<String, usize>,
+    files: HashSet<String>,
+    inject: Vec<usize>,
+    infos: Vec<ModuleTypes>,
+    bindings: HashMap<BytePos, (usize, usize)>,
+    results: HashMap<BytePos, (usize, usize)>,
+    fields: HashMap<BytePos, (usize, usize)>,
+}
+
+/// A declared type, in the module that writes it.
+#[derive(Clone, Debug)]
+pub struct Ty(usize, Raw);
+
+/// What a declared type may be: anything (`any`, `unknown`, a generic, a name not resolved), the
+/// classes it names, the object types and interfaces (their properties), the arrays (their
+/// elements), or values no object of a class is (numbers, strings, a typed array).
+#[derive(Default, Debug)]
+pub struct Members {
+    pub any: bool,
+    pub classes: Vec<BytePos>,
+    pub objects: Vec<Ty>,
+    pub arrays: Vec<Ty>,
+    pub prims: bool,
+}
+
+impl Typing {
+    /// The table of `graph` (its `type_info`, which it takes).
+    pub fn take(graph: &mut ModuleGraph, inject: &[usize], files: HashSet<String>) -> Typing {
+        let infos = std::mem::take(&mut graph.type_info);
+        let mut t = Typing {
+            paths: graph.modules.iter().map(|m| m.path.clone()).collect(),
+            ids: graph.path_to_id.clone(),
+            files,
+            inject: inject.to_vec(),
+            infos,
+            bindings: HashMap::new(),
+            results: HashMap::new(),
+            fields: HashMap::new(),
+        };
+        for (m, info) in t.infos.iter().enumerate() {
+            for (i, (at, _)) in info.bindings.iter().enumerate() {
+                t.bindings.insert(*at, (m, i));
+            }
+            for (i, (at, _)) in info.results.iter().enumerate() {
+                t.results.insert(*at, (m, i));
+            }
+            for (i, c) in info.classes.iter().enumerate() {
+                t.fields.insert(c.pos, (m, i));
+            }
+        }
+        t
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&Resolver) -> R) -> R {
+        let exists = |p: &str| self.files.contains(p);
+        let r = Resolver { paths: self.paths.iter().map(|p| p.as_str()).collect(), ids: &self.ids, infos: &self.infos, inject: &self.inject, exists: &exists };
+        f(&r)
+    }
+
+    /// The type a binding is declared with (by where its name starts).
+    pub fn binding(&self, at: BytePos) -> Option<Ty> {
+        let (m, i) = *self.bindings.get(&at)?;
+        Some(Ty(m, self.infos[m].bindings[i].1.clone()))
+    }
+
+    /// The type a function's result is declared with (by where its node starts).
+    pub fn result(&self, at: BytePos) -> Option<Ty> {
+        let (m, i) = *self.results.get(&at)?;
+        Some(Ty(m, self.infos[m].results[i].1.clone()))
+    }
+
+    /// The type the field `name` of the class at `class` is declared with.
+    pub fn field(&self, class: BytePos, name: &str) -> Option<Ty> {
+        let (m, i) = *self.fields.get(&class)?;
+        let c = &self.infos[m].classes[i];
+        if let Some((_, _, inner)) = c.shared.iter().find(|(n, _, _)| n == name) {
+            return Some(Ty(m, inner.clone()));
+        }
+        c.fields.iter().find(|(n, _)| n == name).map(|(_, t)| Ty(m, t.clone()))
+    }
+
+    /// What `t` may be (see [`Members`]).
+    pub fn members(&self, t: &Ty) -> Members {
+        let mut out = Members::default();
+        self.with(|r| collect_members(r, t.0, &t.1, &mut out, 0));
+        out
+    }
+
+    /// The type the property `name` of an object member of [`Members`] is declared with; `None`
+    /// where it declares none.
+    pub fn prop(&self, t: &Ty, name: &str) -> Option<Ty> {
+        match &t.1 {
+            Raw::Object(props) => props.iter().find(|(n, _)| n == name).map(|(_, r)| Ty(t.0, r.clone())),
+            Raw::Inter(parts) => parts.iter().find_map(|p| {
+                let m = self.members(&Ty(t.0, p.clone()));
+                m.objects.iter().find_map(|o| self.prop(o, name))
+            }),
+            _ => None,
+        }
+    }
+
+    /// The properties an object member of [`Members`] requires (an object of it has each); `None`
+    /// where that is not known.
+    pub fn required(&self, t: &Ty) -> Option<Vec<String>> {
+        let optional = |r: &Raw| matches!(r, Raw::Union(ts) if ts.iter().any(|t| matches!(t, Raw::Prim)));
+        match &t.1 {
+            Raw::Object(props) => Some(props.iter().filter(|(_, r)| !optional(r)).map(|(n, _)| n.clone()).collect()),
+            Raw::Inter(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    let m = self.members(&Ty(t.0, p.clone()));
+                    if m.any {
+                        return None;
+                    }
+                    for o in &m.objects {
+                        out.extend(self.required(o)?);
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// The elements' type of an array type (one, and nothing else).
+    pub fn element(&self, t: &Ty) -> Option<Ty> {
+        let m = self.members(t);
+        if m.any || !m.classes.is_empty() || !m.objects.is_empty() || m.arrays.len() != 1 {
+            return None;
+        }
+        m.arrays.into_iter().next()
+    }
+}
+
+fn collect_members(r: &Resolver, m: usize, t: &Raw, out: &mut Members, depth: usize) {
+    if depth > 12 {
+        out.any = true;
+        return;
+    }
+    match t {
+        Raw::Ref(n, free) => match r.origin(m, n, *free, 0) {
+            Some(o) => match r.decl(&o).cloned() {
+                Some(Decl::Class(pos)) => out.classes.push(pos),
+                Some(Decl::Alias(a)) => collect_members(r, o.0, &a, out, depth + 1),
+                Some(Decl::Interface(props)) => out.objects.push(Ty(o.0, Raw::Object(props))),
+                _ => out.any = true,
+            },
+            None if *free && TypedArray::of_name(n).is_some() => out.prims = true,
+            None => out.any = true,
+        },
+        Raw::Union(ts) => ts.iter().for_each(|t| collect_members(r, m, t, out, depth + 1)),
+        Raw::Inter(_) => out.objects.push(Ty(m, t.clone())),
+        Raw::Object(_) => out.objects.push(Ty(m, t.clone())),
+        Raw::Array(e) => out.arrays.push(Ty(m, (**e).clone())),
+        Raw::Num | Raw::Prim | Raw::Tuple => out.prims = true,
+        Raw::Other => out.any = true,
+    }
 }

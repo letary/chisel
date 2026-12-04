@@ -40,5 +40,19 @@ export function i32(x: number): number { return x | 0 }
 // a field read before the constructor writes it is 0. chisel knows the name through the
 // vocabulary (`chisel.ts`, `types.struct`).
 
-/** The marker of a struct class (see above): `class V implements Struct`. Its fields are `f64` / `i32`. */
+/** The marker of a struct class (see above): `class V implements Struct`. Its fields are `f64` / `i32`,
+ *  or values of other struct classes (`class Ray implements Struct { origin: Vec3; dir: Vec3 }`). */
 export interface Struct {}
+
+// Owned values. A class field declared with a struct class as its type (`pos: Vec3`, in any class)
+// is a VALUE its object owns, not a reference: a read of it is a copy (`const p = ship.pos` changes
+// nothing in the ship when `p` changes), a write through the owner is the owner's
+// (`ship.pos.x += 1`, `ship.pos.set(1, 2, 3)`), an assignment copies the components in
+// (`ship.pos = p`, `ship.pos = [1, 2, 3]`). chisel lays the value out as the owner's own numbers;
+// `JSON.stringify` gives the nested shape. A field stays a reference when it is optional, nullable,
+// a union or an array, when its name starts with `_`, or when it is declared `Shared<T>` below.
+// chisel knows the name through the vocabulary (`chisel.ts`, `types.shared`).
+
+/** A field of a struct class's type that holds a REFERENCE the author shares (see above): for
+ *  TypeScript it is `T`. `target: Shared<Vec3>` keeps the object assigned to it. */
+export type Shared<T> = T

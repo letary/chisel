@@ -203,7 +203,7 @@ mod tests {
     fn input(files: &[(&str, &str)], minify: bool) -> Input {
         let files = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
         let inject = if files.contains_key("/sdk/inject.ts") { vec!["/sdk/inject.ts".to_string()] } else { vec![] };
-        Input { files, entry: "/main.ts".into(), scan: false, inject, format: Format::Esm, minify, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: None, names: None, comptime: Default::default() }
+        Input { files, entry: "/main.ts".into(), scan: false, inject, format: Format::Esm, minify, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: None, names: None, comptime: Default::default() }
     }
 
     /// The bundle of `files` (minified, as a build ships it) and what `compile` makes of its tree.
