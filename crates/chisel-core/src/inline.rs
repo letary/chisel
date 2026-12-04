@@ -9,42 +9,85 @@
 //!
 //! - **Inlining.** `recv.m(args)` where `recv` is known to be an instance of a struct class `C`
 //!   (`new C(...)`, `this` in `C`'s methods, a binding or a result or a field or an array's elements
-//!   declared exactly `C`, a local the fixpoint proves holds one, the result of a method that builds
-//!   one or is declared to return one) is replaced by the method's body when it is *inlinable*: a
-//!   straight line of `const` / `let` declarations and expression statements with at most one
-//!   `return`, at its end (no branch, loop, `try`, `throw` or early return), no closure, no
-//!   `arguments`, `super`, `new.target`, private name, `delete`, `yield` or `await`, not a generator
-//!   or an async method, not on the stack of methods being inlined (recursion stays a call). The
-//!   receiver and the arguments are evaluated once each, in source order, receiver first; one that
-//!   is not inert (a literal, `this`, a binding nothing can change meanwhile) is bound to a temp.
-//!   Parameters take their defaults as JS does (`p === undefined ? D : p` where that is not known).
-//!   A temp is a `const` before the statement where the call is the first thing the statement
-//!   evaluates, or everything evaluated before it is inert; elsewhere (a loop's test, a branch of
-//!   `?:`, after an argument with effects) it is a `let` declared before the statement and assigned
-//!   in a comma expression at the call's place. Static methods and getters (instance and static)
-//!   follow the same rule; setters are not covered.
+//!   declared exactly `C`, a local the fixpoint proves holds one, the result of a method or a
+//!   function that builds one, through calls too, or is declared to return one) is replaced by the
+//!   method's body when it is *inlinable*: no closure, no `arguments`, `super`, `new.target`,
+//!   private name, `delete`, `var`, label, `yield` or `await`, not a generator or an async method,
+//!   not on the stack of bodies being inlined (recursion stays a call), and of one of three forms
+//!   ([`Form`]): a straight line (declarations and expression statements, a `return` at its end);
+//!   branches and early returns (`if`, a `switch` whose cases return, blocks), made one expression
+//!   from the first statement that holds a `return` (see [`Inliner::conv`]: an `if` that returns
+//!   on one side takes the code after it on the other, so nothing is written twice; one that
+//!   returns on no side is an operand, `t && (…)`; a `switch` is a chain of `===` tests in its
+//!   cases' order); statements of any kind before the first `return` (a loop, a `throw`), which
+//!   are the caller's statements, so the call must start its statement. A test the arguments
+//!   decide (their kinds, two literals compared) takes its branch only, unevaluated.
+//!   The receiver and the arguments are evaluated once each, in source order, receiver first; one
+//!   that is not inert (a literal, `this`, a binding nothing can change meanwhile: never a
+//!   parameter or a local an inlined body assigns) is bound to a temp, a `let` of nothing known
+//!   where the body assigns it. The last argument that is not inert is evaluated in place instead
+//!   where its parameter is read once, as the first thing the body (`return E`) evaluates, and not
+//!   as a callee (`fromArray([…])` is `new Mat4([…], true)`). Defaults run after every argument,
+//!   as JS runs them (`p === undefined ? D : p` where that is not known). A temp is a `const`
+//!   before the statement where everything the statement evaluates before it is inert (a
+//!   template literal's substitution converts to a string before the next one runs); elsewhere
+//!   (a loop's test, a branch of `?:`, after an argument with effects) it is a `let` declared
+//!   before the statement and assigned in a comma expression at the call's place. A receiver that
+//!   may be null (declared, not built) throws where the call looked the method up: the body's
+//!   first effect is a read of its field, or the inlined code reads the method's name off it
+//!   first (a getter's site, where that read would run the getter, stays a call). Static methods,
+//!   getters (instance and static) and top-level functions whose binding never changes (a
+//!   declaration nothing assigns, a `const` arrow or anonymous function, `this` in neither)
+//!   follow the same rules; a function only where it concerns a struct (it returns an instance, or
+//!   an argument is one). Setters are not covered.
 //! - **The `*Like` helpers**, recognised by form as the engine recognises them: a module-level
 //!   `(p) => p.F ?? p[N]` (or `p.F ?? p`). Called on a known struct instance with a field `F` it folds
 //!   to `p.F`; on an array literal (or a temp bound to one) to `p[N]` (an array has no `F`: chisel
 //!   takes JS's builtins as they are, as it takes `Math`); on anything else it stays a call, so a
 //!   tuple or a typed array computes what it did. The written-out form `p.F ?? p[N]` folds alike.
-//! - **Scalar replacement.** A `const` / `let` initialised with `new C(...)` (or a `?:` of two, or an
-//!   array literal) whose constructor is modelled at that site, and whose object does not escape, is
-//!   not built: its fields become locals, a field read or write a read or write of the local, a
-//!   reassignment `v = new C(...)` assignments of the locals (its arguments taken into temps first),
-//!   under any control flow of the block. The constructor is modelled by running it on what is known
-//!   of the arguments: defaults, `typeof x === "number"`, `x === undefined` and plain truthiness are
-//!   folded from the arguments' kinds, every path must store each field once (`this.f = e`), field
-//!   initialisers first. An escape is any other use: passed to a call that was not inlined, returned,
-//!   thrown, stored, aliased, captured by a closure, a member that is no field. Where the first
-//!   escape is a later statement of the same block, the object is built there, once, from the
-//!   locals (`const v = new C(v_x, v_y, v_z)`, when a call of the constructor with the fields as its
-//!   arguments stores exactly them) and is the object from then on; uses before it are the locals.
-//!   An `i32` field (which the engine converts with `x | 0`) dissolves only when every value stored
-//!   in it is proved an int32; an `f64` field trusts TypeScript, as the engine's predictions do.
-//! - **Size.** A body of at most [`SMALL`] nodes is inlined everywhere; up to [`MEDIUM`] only where
-//!   the site removes an object (its receiver or its result is one that dissolves); beyond, the same
-//!   and at no more than [`BIG_SITES`] sites per method.
+//! - **Scalar replacement.** A `const` / `let` initialised with `new C(...)` (or a `?:` of two, a
+//!   sequence that ends in one, an array literal of at most 16 elements, a sealed tuple's
+//!   `.slice()`) whose constructor is modelled at that site, and whose object does not escape, is
+//!   not built: its fields become locals, a field read or write a read or write of the local (an
+//!   element of a tuple by a constant index alike), a reassignment `v = new C(...)` assignments of
+//!   the locals (its arguments taken into temps first), under any control flow of the block, in a
+//!   switch case's statements too (where no other case reads it). The constructor is modelled by
+//!   running it on what is known of the arguments: defaults, `typeof x === "number"`,
+//!   `x === undefined`, truthiness and literals compared are folded from the arguments' kinds; an
+//!   `if` they do not decide is two paths ([`Step::Branch`]) where its values come to at most
+//!   [`PATHS`] nodes; every path must store each field once (`this.f = e`), field initialisers
+//!   first. A `?:` whose sides build the object unlike each other is two paths too; the fields
+//!   are then `let`s assigned on each. Another name of the object (`const e = d`, a `let` nothing
+//!   reassigns, an inlined body's `const` in a comma expression) is the same object, while the
+//!   original is not reassigned. An escape is any other use: passed to a call that was not
+//!   inlined, returned, thrown, stored, captured by a closure, a member that is no field, written
+//!   by a destructuring pattern or deleted. Where the first escape is a later statement of the
+//!   same block, the object is built there, once, from the locals (`const v = new C(v_x, v_y,
+//!   v_z)`, when a call of the constructor with the fields as its arguments stores exactly them;
+//!   its other names of the block declared again after it) and is the object from then on; uses
+//!   before it are the locals. A block's candidates are tried until none dissolves more (one
+//!   passed to a constructor that dissolved after it is a field read then). An object read once
+//!   for a field (`m.transformDirection(d).y`, a `?:` of two) is that field's value, and an array
+//!   so read once by a constant index (`p.mul(m).m[8]`) its element, where the other values run no
+//!   code. An `i32` field (which the engine converts with `x | 0`) dissolves only when every value
+//!   stored in it is proved an int32; an `f64` field trusts TypeScript, as the engine's
+//!   predictions do, and so do the elements of an array declared `f64[]`: numbers, or undefined
+//!   out of its range, on which arithmetic runs no code.
+//! - **Sealed tuples.** A module-level `const` array literal (16 elements at most) every use of
+//!   which is an element read or write by a constant index in range, `.length` or `.slice()`
+//!   (no destructuring write, no `delete`, no shorthand property, no export) never changes its
+//!   length: `X.slice()` is a tuple of its elements, the literal's own where none is ever written.
+//! - **Size.** A site is as big as what it adds once expanded (the trial's count, the calls in its
+//!   body inlined too, its receiver and arguments not). At most [`SMALL`] nodes it is inlined
+//!   everywhere; up to [`MEDIUM`] only where it removes an object (its receiver, an argument or
+//!   its result dissolves; a field read once of its result, and an array element of it, count; an
+//!   object that dissolves only as two paths of its constructor does not); beyond, where it
+//!   removes two, starts its statement, and is one of its callee's first [`BIG_SITES`] such sites
+//!   (a link of a chain, `a.mul(b).mul(c)`'s inner call, and a site in a struct class's method no
+//!   code names do not count).
+//!
+//! `CHISEL_INLINE_OFF` turns forms off to measure them ([`on`]); `CHISEL_INLINE_SITES` (a file)
+//! lists the calls kept and the objects that stay, with their code.
 //!
 //! What remains an object keeps its prediction for the engine (`structs.rs`): the locals proven to
 //! hold an instance, and the temps holding one, whose names take the place of the value they hold.
@@ -66,13 +109,25 @@ use crate::types::{NumType, Types};
 
 type Key = (Atom, SyntaxContext);
 
-/// A method body of at most this many nodes is inlined at every call site: its inlined form is
-/// about as long as the call it replaces once the arguments are in (`Vec3.add` is 21, `cross` 41).
+/// A site that adds at most this many nodes is inlined everywhere: about as long as the call it
+/// replaces once the arguments are in (`Vec3.add` is 21, `cross` 40).
 pub const SMALL: usize = 40;
-/// Up to this many nodes, a body is inlined only where the site removes an object.
+/// Up to this many nodes, a site is inlined only where it removes an object.
 pub const MEDIUM: usize = 120;
-/// A body past [`MEDIUM`] is inlined where it removes an object, at its first sites only.
+/// A site past [`MEDIUM`] is inlined where it removes two objects and starts its statement, at its
+/// callee's first sites only.
 pub const BIG_SITES: usize = 2;
+/// A constructor's `if` the arguments do not decide is written out as its two paths where their
+/// values come to at most this many nodes (a `Vec3` of one value of no known kind: 16).
+pub const PATHS: usize = 30;
+
+/// Whether a form of the pass is on: `CHISEL_INLINE_OFF` (a comma-separated list: `branch`,
+/// `stmts`, `fn`, `alias`, `ctor-branch`, `retry`, `big`) turns forms off to measure what each
+/// costs and gains.
+fn on(form: &str) -> bool {
+    static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    !OFF.get_or_init(|| std::env::var("CHISEL_INLINE_OFF").unwrap_or_default().split(',').map(|s| s.trim().to_string()).collect()).iter().any(|s| s == form)
+}
 
 fn key(id: &Ident) -> Key {
     (id.sym.clone(), id.ctxt)
@@ -180,6 +235,10 @@ fn new_expr(class: &Key, args: Vec<Expr>) -> Expr {
     })
 }
 
+fn is_void0(e: &Expr) -> bool {
+    matches!(unparen(e), Expr::Unary(u) if u.op == UnaryOp::Void && matches!(&*u.arg, Expr::Lit(Lit::Num(_))))
+}
+
 fn seq(mut parts: Vec<Expr>, last: Expr) -> Expr {
     if parts.is_empty() {
         return paren(last);
@@ -240,6 +299,12 @@ impl Visit for Targets {
             self.0.insert(key(id));
         }
         u.visit_children_with(self);
+    }
+    fn visit_for_head(&mut self, h: &ForHead) {
+        if let ForHead::Pat(p) = h {
+            p.visit_with(&mut PatIds(&mut self.0));
+        }
+        h.visit_children_with(self);
     }
 }
 
@@ -304,17 +369,36 @@ struct Param {
     default: Option<Box<Expr>>,
 }
 
+/// The shape of an inlinable body's control flow, which says what its inlined form is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    /// A straight line: declarations and expression statements, a `return` at most, at its end.
+    Line,
+    /// Branches and early returns (`if`, a `switch` whose cases return, blocks): from its first
+    /// statement that holds a `return` on, one expression of `?:` and `,` (see [`Inliner::conv`]),
+    /// usable wherever the call is.
+    Branch,
+    /// Statements of any kind before its first `return`-bearing one (a loop, a `throw`, a `try`):
+    /// those are statements of the caller's, so the call must start its statement.
+    Stmts,
+}
+
 #[derive(Clone, Debug)]
 struct Body {
     params: Vec<Param>,
     stmts: Vec<Stmt>,
     /// Why the body cannot be inlined, if it cannot.
     why_not: Option<&'static str>,
+    form: Form,
     cost: usize,
     ret: Ret,
     /// The parameters and locals the body assigns.
     assigned: HashSet<Key>,
+    /// The body's own bindings, at any depth (each gets a fresh name at a site).
     locals: Vec<Key>,
+    /// The first thing it does that could throw or run code is reading a field of `this` (a null
+    /// receiver throws there, as the call's lookup did, nothing done before).
+    this_first: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -363,8 +447,13 @@ pub struct Registry {
     helpers: HashMap<Key, Helper>,
     /// The top-level functions (declarations, `const f = () => …`): where each one's node starts.
     fns: HashMap<Key, BytePos>,
+    /// The top-level functions whose binding never changes (a declaration nothing assigns, a
+    /// `const`): their bodies, inlined by a method's rules ([`Inliner::plan_fn`]).
+    fn_bodies: HashMap<Key, (String, Body)>,
     declared: Declared,
     unresolved: HashSet<SyntaxContext>,
+    /// The fields declared `f64[]` (or `i32[]`), by class.
+    dense_fields: HashMap<BytePos, HashSet<Atom>>,
 }
 
 impl Registry {
@@ -448,6 +537,8 @@ fn arrow_helper(a: &ArrowExpr) -> Option<Helper> {
 struct Shape {
     why: Option<&'static str>,
     cost: usize,
+    /// A function's body (not a method's): `this` there is no receiver chisel has.
+    function: bool,
 }
 
 impl Visit for Shape {
@@ -457,6 +548,7 @@ impl Visit for Shape {
         }
         let why = match e {
             Expr::Fn(_) | Expr::Arrow(_) | Expr::Class(_) => Some("a closure"),
+            Expr::This(_) if self.function => Some("`this` in a function"),
             Expr::Yield(_) | Expr::Await(_) => Some("yield or await"),
             Expr::SuperProp(_) => Some("super"),
             Expr::MetaProp(_) => Some("new.target or import.meta"),
@@ -480,58 +572,240 @@ impl Visit for Shape {
     }
     fn visit_stmt(&mut self, s: &Stmt) {
         self.cost += 1;
+        let why = match s {
+            Stmt::Decl(Decl::Fn(_) | Decl::Class(_)) => Some("a closure"),
+            Stmt::Decl(Decl::Var(v)) if v.kind == VarDeclKind::Var => Some("a `var` declaration"),
+            Stmt::Decl(Decl::Var(v)) if !v.decls.iter().all(|d| matches!(d.name, Pat::Ident(_))) => Some("a destructuring declaration"),
+            Stmt::Decl(Decl::Var(_)) => None,
+            Stmt::Decl(_) => Some("a declaration of another kind"),
+            Stmt::Labeled(_) => Some("a label"),
+            Stmt::With(_) | Stmt::Debugger(_) => Some("a statement of another kind"),
+            _ => None,
+        };
+        if self.why.is_none() {
+            self.why = why;
+        }
         s.visit_children_with(self);
     }
 }
 
-fn straight(stmts: &[Stmt]) -> Option<&'static str> {
-    for (i, s) in stmts.iter().enumerate() {
+/// Whether a statement holds a `return`.
+fn has_return(s: &Stmt) -> bool {
+    struct R(bool);
+    impl Visit for R {
+        fn visit_return_stmt(&mut self, _: &ReturnStmt) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &Function) {}
+        fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+        fn visit_class(&mut self, _: &swc_core::ecma::ast::Class) {}
+    }
+    let mut r = R(false);
+    s.visit_with(&mut r);
+    r.0
+}
+
+/// How a statement list ends where it is one expression: no path returns, every path does, some do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ends {
+    Never,
+    Always,
+    Some,
+}
+
+/// How `list` ends when it is made one expression ([`Inliner::conv`]), whatever follows it being
+/// part of `list` (a branch that may fall through takes the code after it, so that code is
+/// never written twice); `Err`: what cannot be.
+fn expr_flow(list: &[&Stmt]) -> Result<Ends, &'static str> {
+    for (i, s) in list.iter().enumerate() {
+        let rest = &list[i + 1..];
+        let tail = |side: Option<&Stmt>| -> Result<Ends, &'static str> {
+            let mut l: Vec<&Stmt> = side.into_iter().collect();
+            l.extend_from_slice(rest);
+            Ok(if expr_flow(&l)? == Ends::Always { Ends::Always } else { Ends::Some })
+        };
         match s {
-            Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var && v.decls.iter().all(|d| matches!(d.name, Pat::Ident(_))) => {}
-            Stmt::Decl(Decl::Var(_)) => return Some("a `var` or a destructuring declaration"),
-            Stmt::Expr(_) | Stmt::Empty(_) => {}
-            Stmt::Return(_) if i + 1 == stmts.len() => {}
-            Stmt::Return(_) => return Some("an early return"),
-            Stmt::If(_) | Stmt::Switch(_) => return Some("a branch"),
-            Stmt::For(_) | Stmt::ForIn(_) | Stmt::ForOf(_) | Stmt::While(_) | Stmt::DoWhile(_) => return Some("a loop"),
-            Stmt::Try(_) => return Some("a try"),
-            Stmt::Throw(_) => return Some("a throw"),
-            _ => return Some("a statement of another kind"),
+            Stmt::Decl(Decl::Var(_)) | Stmt::Expr(_) | Stmt::Empty(_) => {}
+            Stmt::Return(_) => return Ok(Ends::Always),
+            Stmt::Block(b) => {
+                let mut l: Vec<&Stmt> = b.stmts.iter().collect();
+                l.extend_from_slice(rest);
+                return expr_flow(&l);
+            }
+            Stmt::If(f) => {
+                let c = expr_flow(&[&*f.cons])?;
+                let a = match &f.alt {
+                    Some(a) => expr_flow(&[&**a])?,
+                    None => Ends::Never,
+                };
+                match (c, a) {
+                    (Ends::Always, Ends::Always) => return Ok(Ends::Always),
+                    (Ends::Never, Ends::Never) => {}
+                    _ if rest.is_empty() => return Ok(Ends::Some),
+                    (Ends::Always, _) => return tail(f.alt.as_deref()),
+                    (_, Ends::Always) => return tail(Some(&f.cons)),
+                    _ => return Err("a return in a branch the code after it runs on"),
+                }
+            }
+            Stmt::Switch(sw) => {
+                // Cases that return, a case with no statements falling through to the next, the
+                // `default` last: a chain of `===` tests (a switch compares strictly, in order).
+                let n = sw.cases.len();
+                for (j, c) in sw.cases.iter().enumerate() {
+                    if c.test.is_none() && j + 1 != n {
+                        return Err("a `default` that is not the last case");
+                    }
+                    if c.cons.is_empty() {
+                        if j + 1 == n {
+                            return Err("a last case with no statements");
+                        }
+                        continue;
+                    }
+                    if expr_flow(&c.cons.iter().collect::<Vec<_>>())? != Ends::Always {
+                        return Err("a case that does not return");
+                    }
+                }
+                let has_default = sw.cases.last().is_some_and(|c| c.test.is_none());
+                return if has_default { Ok(Ends::Always) } else { tail(None) };
+            }
+            Stmt::For(_) | Stmt::ForIn(_) | Stmt::ForOf(_) | Stmt::While(_) | Stmt::DoWhile(_) => return Err("a loop"),
+            Stmt::Throw(_) => return Err("a throw"),
+            Stmt::Try(_) => return Err("a try"),
+            _ => return Err("a statement of another kind"),
         }
     }
-    None
+    Ok(Ends::Never)
+}
+
+/// The form of a body ([`Form`]), or why it has none.
+fn form_of(stmts: &[Stmt]) -> Result<Form, &'static str> {
+    let line = stmts.iter().enumerate().all(|(i, s)| match s {
+        Stmt::Decl(Decl::Var(_)) | Stmt::Expr(_) | Stmt::Empty(_) => true,
+        Stmt::Return(_) => i + 1 == stmts.len(),
+        _ => false,
+    });
+    if line {
+        return Ok(Form::Line);
+    }
+    let all: Vec<&Stmt> = stmts.iter().collect();
+    let err = match expr_flow(&all) {
+        Ok(_) => return Ok(Form::Branch),
+        Err(e) => e,
+    };
+    // The statements before the first that holds a `return` are the caller's statements.
+    let first = stmts.iter().position(has_return).unwrap_or(stmts.len());
+    if first > 0 && expr_flow(&all[first..]).is_ok() {
+        return Ok(Form::Stmts);
+    }
+    Err(err)
+}
+
+/// Every path through the body returns.
+fn always_returns(stmts: &[Stmt]) -> bool {
+    let all: Vec<&Stmt> = stmts.iter().collect();
+    let first = stmts.iter().position(has_return).unwrap_or(stmts.len());
+    first < stmts.len() && expr_flow(&all[first..]) == Ok(Ends::Always)
+}
+
+/// The values a body returns (outside the functions in it).
+fn returns(stmts: &[Stmt]) -> Vec<Option<Expr>> {
+    struct R(Vec<Option<Expr>>);
+    impl Visit for R {
+        fn visit_return_stmt(&mut self, r: &ReturnStmt) {
+            self.0.push(r.arg.as_deref().cloned());
+        }
+        fn visit_function(&mut self, _: &Function) {}
+        fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+        fn visit_class(&mut self, _: &swc_core::ecma::ast::Class) {}
+    }
+    let mut r = R(Vec::new());
+    for s in stmts {
+        s.visit_with(&mut r);
+    }
+    r.0
+}
+
+/// A new instance of a class of `classes` that the expression builds (`new C`, a `?:` of two, the
+/// last of a sequence).
+fn built_new(e: &Expr, classes: &HashMap<Key, BytePos>) -> Option<BytePos> {
+    match unparen(e) {
+        Expr::New(n) => match unparen(&n.callee) {
+            Expr::Ident(id) => classes.get(&key(id)).copied(),
+            _ => None,
+        },
+        Expr::Cond(c) => {
+            let (a, b) = (built_new(&c.cons, classes)?, built_new(&c.alt, classes)?);
+            (a == b).then_some(a)
+        }
+        Expr::Seq(s) => built_new(s.exprs.last()?, classes),
+        _ => None,
+    }
 }
 
 fn ret_of(stmts: &[Stmt], classes: &HashMap<Key, BytePos>) -> Ret {
-    fn built(e: &Expr, classes: &HashMap<Key, BytePos>) -> Option<BytePos> {
-        match unparen(e) {
-            Expr::New(n) => match unparen(&n.callee) {
-                Expr::Ident(id) => classes.get(&key(id)).copied(),
-                _ => None,
-            },
-            Expr::Cond(c) => {
-                let (a, b) = (built(&c.cons, classes)?, built(&c.alt, classes)?);
-                (a == b).then_some(a)
-            }
-            _ => None,
+    if !always_returns(stmts) {
+        return Ret::Unknown;
+    }
+    let rs = returns(stmts);
+    if rs.iter().all(|r| matches!(r.as_ref().map(unparen), Some(Expr::This(_)))) {
+        return Ret::This;
+    }
+    let mut class = None;
+    for r in rs {
+        let Some(c) = r.as_ref().and_then(|e| built_new(e, classes)) else { return Ret::Unknown };
+        if class.is_some_and(|k| k != c) {
+            return Ret::Unknown;
         }
+        class = Some(c);
     }
-    match stmts.last() {
-        Some(Stmt::Return(ReturnStmt { arg: Some(e), .. })) => match unparen(e) {
-            Expr::This(_) => Ret::This,
-            e => built(e, classes).map_or(Ret::Unknown, |c| Ret::Class(c, true)),
-        },
-        _ => Ret::Unknown,
-    }
+    class.map_or(Ret::Unknown, |c| Ret::Class(c, true))
 }
 
-fn body_of(params: Option<Vec<Param>>, why: Option<&'static str>, stmts: Vec<Stmt>, pos: BytePos, declared: &Declared, classes: &HashMap<Key, BytePos>) -> Body {
+/// The bindings a body declares, at any depth.
+fn locals_of(stmts: &[Stmt]) -> Vec<Key> {
+    struct L(Vec<Key>);
+    impl Visit for L {
+        fn visit_var_declarator(&mut self, d: &VarDeclarator) {
+            let mut ids = HashSet::new();
+            d.name.visit_with(&mut PatIds(&mut ids));
+            let mut ids: Vec<Key> = ids.into_iter().collect();
+            ids.sort_by(|a, b| a.0.cmp(&b.0));
+            self.0.extend(ids);
+            d.init.visit_with(self);
+        }
+        fn visit_catch_clause(&mut self, c: &CatchClause) {
+            if let Some(p) = &c.param {
+                let mut ids = HashSet::new();
+                p.visit_with(&mut PatIds(&mut ids));
+                self.0.extend(ids);
+            }
+            c.body.visit_with(self);
+        }
+        fn visit_function(&mut self, _: &Function) {}
+        fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+        fn visit_class(&mut self, _: &swc_core::ecma::ast::Class) {}
+    }
+    let mut l = L(Vec::new());
+    for s in stmts {
+        s.visit_with(&mut l);
+    }
+    l.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn body_of(params: Option<Vec<Param>>, why: Option<&'static str>, stmts: Vec<Stmt>, pos: BytePos, declared: &Declared, classes: &HashMap<Key, BytePos>, function: bool) -> Body {
     let mut why = why.or(params.is_none().then_some("a parameter pattern"));
     let params = params.unwrap_or_default();
+    let mut form = Form::Line;
     if why.is_none() {
-        why = straight(&stmts);
+        match form_of(&stmts) {
+            Ok(Form::Branch) if !on("branch") => why = Some("a branch (off)"),
+            Ok(Form::Stmts) if !on("stmts") || !on("branch") => why = Some("statements (off)"),
+            Ok(f) => form = f,
+            Err(e) => why = Some(e),
+        }
     }
-    let mut shape = Shape { why: None, cost: 0 };
+    let mut shape = Shape { why: None, cost: 0, function };
     for s in &stmts {
         s.visit_with(&mut shape);
     }
@@ -555,21 +829,124 @@ fn body_of(params: Option<Vec<Param>>, why: Option<&'static str>, stmts: Vec<Stm
     for s in &stmts {
         s.visit_with(&mut t);
     }
-    let locals = stmts
-        .iter()
-        .flat_map(|s| match s {
-            Stmt::Decl(Decl::Var(v)) => v.decls.iter().filter_map(|d| if let Pat::Ident(b) = &d.name { Some(key(&b.id)) } else { None }).collect(),
-            _ => vec![],
-        })
-        .collect();
-    Body { params, stmts, why_not: why, cost: shape.cost, ret, assigned: t.0, locals }
+    let locals = locals_of(&stmts);
+    let this_first = this_first(&stmts);
+    Body { params, stmts, why_not: why, form, cost: shape.cost, ret, assigned: t.0, locals, this_first }
 }
 
-fn function_body(f: &Function, declared: &Declared, classes: &HashMap<Key, BytePos>) -> Body {
+/// Whether the first thing a body does that could throw or run code is reading a field of `this`
+/// (literals, bindings, reads of other things and `*Like` helpers' reads before it; a test is no
+/// such read, a site may decide it).
+fn this_first(stmts: &[Stmt]) -> bool {
+    #[derive(PartialEq)]
+    enum At {
+        Found,
+        Clean,
+        Blocked,
+    }
+    fn walk(e: &Expr) -> At {
+        let seq = |es: &mut dyn Iterator<Item = &Expr>| {
+            for x in es {
+                match walk(x) {
+                    At::Clean => {}
+                    other => return other,
+                }
+            }
+            At::Clean
+        };
+        match e {
+            Expr::Ident(_) | Expr::Lit(_) | Expr::This(_) => At::Clean,
+            Expr::Paren(x) => walk(&x.expr),
+            Expr::Member(m) if matches!(unparen(&m.obj), Expr::This(_)) => At::Found,
+            Expr::Member(m) => match walk(&m.obj) {
+                At::Clean => match &m.prop {
+                    MemberProp::Computed(k) => walk(&k.expr),
+                    _ => At::Clean,
+                },
+                other => other,
+            },
+            Expr::Array(a) => match a.elems.iter().map(|x| x.as_ref().filter(|x| x.spread.is_none()).map(|x| &*x.expr)).collect::<Option<Vec<_>>>() {
+                Some(xs) => seq(&mut xs.into_iter()),
+                None => At::Blocked,
+            },
+            Expr::New(n) => {
+                let args: Vec<&Expr> = n.args.iter().flatten().map(|a| &*a.expr).collect();
+                match seq(&mut std::iter::once(&*n.callee).chain(args)) {
+                    At::Clean => At::Blocked,
+                    other => other,
+                }
+            }
+            Expr::Call(c) => {
+                let Callee::Expr(callee) = &c.callee else { return At::Blocked };
+                let head = walk(callee);
+                if head != At::Clean {
+                    return head;
+                }
+                match seq(&mut c.args.iter().map(|a| &*a.expr)) {
+                    At::Clean => At::Blocked,
+                    other => other,
+                }
+            }
+            Expr::Bin(b) if !matches!(b.op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) => match walk(&b.left) {
+                At::Clean => match walk(&b.right) {
+                    At::Clean => At::Blocked,
+                    other => other,
+                },
+                other => other,
+            },
+            Expr::Bin(b) => match walk(&b.left) {
+                At::Found => At::Found,
+                _ => At::Blocked,
+            },
+            Expr::Unary(u) if u.op != UnaryOp::Delete => match walk(&u.arg) {
+                At::Clean => At::Blocked,
+                other => other,
+            },
+            _ => At::Blocked,
+        }
+    }
+    for s in stmts {
+        let at = match s {
+            Stmt::Empty(_) => At::Clean,
+            Stmt::Decl(Decl::Var(v)) => {
+                let mut at = At::Clean;
+                for d in &v.decls {
+                    at = d.init.as_deref().map_or(At::Clean, walk);
+                    if at != At::Clean {
+                        break;
+                    }
+                }
+                at
+            }
+            Stmt::Expr(es) => walk(&es.expr),
+            Stmt::Return(r) => return r.arg.as_deref().is_some_and(|a| walk(a) == At::Found),
+            _ => At::Blocked,
+        };
+        match at {
+            At::Clean => {}
+            At::Found => return true,
+            At::Blocked => return false,
+        }
+    }
+    false
+}
+
+fn function_body(f: &Function, declared: &Declared, classes: &HashMap<Key, BytePos>, function: bool) -> Body {
     let why = if f.is_generator || f.is_async { Some("a generator or an async method") } else if f.body.is_none() { Some("no body") } else { None };
     let params = f.params.iter().map(|p| param_of(&p.pat)).collect::<Option<Vec<_>>>();
     let stmts = f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
-    body_of(params, why, stmts, f.span.lo, declared, classes)
+    body_of(params, why, stmts, f.span.lo, declared, classes, function)
+}
+
+/// An arrow function's body as a function's: an expression body is its `return`.
+fn arrow_body(a: &ArrowExpr, declared: &Declared, classes: &HashMap<Key, BytePos>) -> Body {
+    let why = if a.is_generator || a.is_async { Some("a generator or an async function") } else { None };
+    let params = a.params.iter().map(param_of).collect::<Option<Vec<_>>>();
+    let stmts = match &*a.body {
+        ArrowFunctionBody::Expr(e) => vec![Stmt::Return(ReturnStmt { span: e.span(), arg: Some(e.clone()) })],
+        ArrowFunctionBody::FunctionBody(b) => b.stmts.clone(),
+    };
+    body_of(params, why, stmts, a.span.lo, declared, classes, true)
 }
 
 /// The classes `extends` names and the classes whose `prototype` is reached.
@@ -600,15 +977,22 @@ impl Visit for Disqualify<'_> {
 }
 
 impl Registry {
-    fn build(graph: &ModuleGraph, legacy: Option<&Key>) -> Registry {
+    fn build(graph: &ModuleGraph, legacy: Option<&Key>, g: &Global) -> Registry {
         let mut r = Registry {
             classes: HashMap::new(),
             by_pos: HashMap::new(),
             any_class: HashMap::new(),
             helpers: HashMap::new(),
             fns: HashMap::new(),
+            fn_bodies: HashMap::new(),
             declared: graph.declared.clone(),
             unresolved: graph.modules.iter().map(|m| m.unresolved_ctxt).collect(),
+            dense_fields: graph
+                .types
+                .fields
+                .iter()
+                .map(|(c, fs)| (*c, fs.iter().filter(|(_, h)| matches!(h, crate::types::Hint::Dense(_))).map(|(n, _)| Atom::from(n.as_str())).collect()))
+                .collect(),
         };
         let mut decls: Vec<&ClassDecl> = Vec::new();
         for m in &graph.modules {
@@ -676,9 +1060,161 @@ impl Registry {
                 c.off.get_or_insert(why);
             }
         }
+        // The functions whose binding never changes.
+        for m in &graph.modules {
+            for item in &m.module.body {
+                match item_decl(item) {
+                    Some(Decl::Fn(f)) if !g.assigned.contains(&key(&f.ident)) => {
+                        let body = function_body(&f.function, &graph.declared, &r.any_class, true);
+                        r.fn_bodies.insert(key(&f.ident), (f.ident.sym.to_string(), body));
+                    }
+                    Some(Decl::Var(v)) => {
+                        for d in &v.decls {
+                            let (Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
+                            if v.kind == VarDeclKind::Var || g.assigned.contains(&key(&b.id)) {
+                                continue;
+                            }
+                            let body = match unparen(init) {
+                                Expr::Arrow(a) => arrow_body(a, &graph.declared, &r.any_class),
+                                // A named function expression's own name is a binding of its body.
+                                Expr::Fn(f) if f.ident.is_none() => function_body(&f.function, &graph.declared, &r.any_class, true),
+                                _ => continue,
+                            };
+                            r.fn_bodies.insert(key(&b.id), (b.id.sym.to_string(), body));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        r.settle_rets();
         r
     }
+
+    /// The bodies that return an instance they build through a call (`return this.clone()`,
+    /// `return fromArray([…])`): a fixpoint over the methods and the functions.
+    fn settle_rets(&mut self) {
+        #[derive(Clone)]
+        enum Loc {
+            Member(Key, u8, Atom),
+            Fn(Key),
+        }
+        let mut locs = Vec::new();
+        for (k, c) in &self.classes {
+            for (kind, map) in [(0u8, &c.methods), (1, &c.getters), (2, &c.statics), (3, &c.static_getters)] {
+                for name in map.keys() {
+                    locs.push(Loc::Member(k.clone(), kind, name.clone()));
+                }
+            }
+        }
+        for k in self.fn_bodies.keys() {
+            locs.push(Loc::Fn(k.clone()));
+        }
+        loop {
+            let mut updates = Vec::new();
+            for l in &locs {
+                let (body, this) = match l {
+                    Loc::Member(k, kind, n) => {
+                        let c = &self.classes[k];
+                        let map = match kind {
+                            0 => &c.methods,
+                            1 => &c.getters,
+                            2 => &c.statics,
+                            _ => &c.static_getters,
+                        };
+                        let this = (*kind < 2).then(|| self.any_class[k]);
+                        (&map[n], this)
+                    }
+                    Loc::Fn(k) => (&self.fn_bodies[k].1, None),
+                };
+                if matches!(body.ret, Ret::Class(_, true) | Ret::This) || !always_returns(&body.stmts) {
+                    continue;
+                }
+                let mut class = None;
+                let mut ok = true;
+                for r in returns(&body.stmts) {
+                    match r.as_ref().and_then(|e| self.built_by(e, this)) {
+                        Some(c) if class.is_none_or(|k| k == c) => class = Some(c),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if let (true, Some(c)) = (ok, class) {
+                    updates.push((l.clone(), c));
+                }
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for (l, c) in updates {
+                let body = match &l {
+                    Loc::Member(k, kind, n) => {
+                        let cls = self.classes.get_mut(k).unwrap();
+                        let map = match kind {
+                            0 => &mut cls.methods,
+                            1 => &mut cls.getters,
+                            2 => &mut cls.statics,
+                            _ => &mut cls.static_getters,
+                        };
+                        map.get_mut(n).unwrap()
+                    }
+                    Loc::Fn(k) => &mut self.fn_bodies.get_mut(k).unwrap().1,
+                };
+                body.ret = Ret::Class(c, true);
+            }
+        }
+    }
+
+    /// The class of the instance `e` builds (never null), `this` being an instance of `this`.
+    fn built_by(&self, e: &Expr, this: Option<BytePos>) -> Option<BytePos> {
+        let of = |b: &Body, recv: Option<BytePos>| match b.ret {
+            Ret::Class(c, true) => Some(c),
+            Ret::This => recv,
+            _ => None,
+        };
+        match unparen(e) {
+            Expr::This(_) => this,
+            Expr::New(_) => built_new(e, &self.any_class),
+            Expr::Cond(c) => {
+                let (a, b) = (self.built_by(&c.cons, this)?, self.built_by(&c.alt, this)?);
+                (a == b).then_some(a)
+            }
+            Expr::Seq(s) => self.built_by(s.exprs.last()?, this),
+            Expr::Call(c) => {
+                let Callee::Expr(callee) = &c.callee else { return None };
+                match unparen(callee) {
+                    Expr::Ident(f) => of(&self.fn_bodies.get(&key(f))?.1, None),
+                    Expr::Member(m) => {
+                        let MemberProp::Ident(n) = &m.prop else { return None };
+                        if let Expr::Ident(id) = unparen(&m.obj) {
+                            if let Some(cls) = self.classes.get(&key(id)) {
+                                return of(cls.statics.get(&n.sym)?, None);
+                            }
+                        }
+                        let recv = self.built_by(&m.obj, this)?;
+                        of(self.class_at(recv)?.methods.get(&n.sym)?, Some(recv))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Member(m) => {
+                let MemberProp::Ident(n) = &m.prop else { return None };
+                if let Expr::Ident(id) = unparen(&m.obj) {
+                    if let Some(cls) = self.classes.get(&key(id)) {
+                        return of(cls.static_getters.get(&n.sym)?, None);
+                    }
+                }
+                let recv = self.built_by(&m.obj, this)?;
+                of(self.class_at(recv)?.getters.get(&n.sym)?, Some(recv))
+            }
+            _ => None,
+        }
+    }
 }
+
+
 
 /// A schema-1 class's fields: its declared properties, or, without any, the fields its
 /// constructor stores at its top (`constructor(public x: number)` after TypeScript's strip).
@@ -743,7 +1279,7 @@ fn class_of(c: &ClassDecl, fields: Vec<Field>, declared: &Declared, classes: &Ha
                     })
                     .collect::<Option<Vec<_>>>();
                 match params {
-                    Some(ps) => cls.ctor = Some(body_of(Some(ps), None, b.stmts.clone(), k.span.lo, declared, classes)),
+                    Some(ps) => cls.ctor = Some(body_of(Some(ps), None, b.stmts.clone(), k.span.lo, declared, classes, false)),
                     None => cls.ctor_why = Some("a constructor parameter pattern"),
                 }
             }
@@ -757,7 +1293,7 @@ fn class_of(c: &ClassDecl, fields: Vec<Field>, declared: &Declared, classes: &Ha
             }
             ClassMember::Method(mm) => {
                 let PropName::Ident(n) = &mm.key else { continue };
-                let body = function_body(&mm.function, declared, classes);
+                let body = function_body(&mm.function, declared, classes, false);
                 let map = match (mm.is_static, mm.kind) {
                     (false, MethodKind::Method) => &mut cls.methods,
                     (false, MethodKind::Getter) => &mut cls.getters,
@@ -780,6 +1316,168 @@ fn class_of(c: &ClassDecl, fields: Vec<Field>, declared: &Declared, classes: &Ha
 #[derive(Default)]
 struct Global {
     closure_assigned: HashSet<Key>,
+    /// The bindings assigned anywhere (a function's binding that is one is never inlined).
+    assigned: HashSet<Key>,
+    /// The sealed tuples ([`Sealed`]), by binding.
+    sealed: HashMap<Key, Sealed>,
+    /// The property names the bundle spells (a struct class's method no code names is taken as
+    /// dropped by the linker, so a site in it does not count toward its callee's cap; a computed
+    /// call that reaches one is a site counted too few, never a wrong program).
+    used: HashSet<Atom>,
+}
+
+/// A module-level `const` array literal (no hole, no spread) every use of which is an element read
+/// or write by a constant index in range, `.length` or `.slice()`: its length never changes, so
+/// `X.slice()` is `[X[0], …, X[n - 1]]`, and its elements are the literal's when none is ever
+/// written (`frozen`).
+#[derive(Clone, Debug)]
+struct Sealed {
+    elems: Vec<Expr>,
+    frozen: bool,
+}
+
+/// Finds the sealed tuples among `cands` and the property names read.
+struct SealScan<'a> {
+    cands: &'a mut HashMap<Key, Sealed>,
+    out: HashSet<Key>,
+    names: HashSet<Atom>,
+}
+
+impl SealScan<'_> {
+    fn index_of(&self, k: &Key, p: &MemberProp) -> bool {
+        let Some(c) = self.cands.get(k) else { return false };
+        matches!(p, MemberProp::Computed(x) if matches!(unparen(&x.expr), Expr::Lit(Lit::Num(n)) if n.value >= 0.0 && n.value.fract() == 0.0 && (n.value as usize) < c.elems.len()))
+    }
+}
+
+impl Visit for SealScan<'_> {
+    // An element written by a destructuring pattern (an assignment's, a loop head's).
+    fn visit_pat(&mut self, p: &Pat) {
+        if let Pat::Expr(e) = p {
+            if let Expr::Member(m) = unparen(e) {
+                if let Expr::Ident(id) = unparen(&m.obj) {
+                    if self.cands.contains_key(&key(id)) {
+                        self.out.insert(key(id));
+                    }
+                }
+            }
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &Prop) {
+        if let Prop::Shorthand(id) = p {
+            if self.cands.contains_key(&key(id)) {
+                self.out.insert(key(id));
+            }
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_export_named_specifier(&mut self, s: &ExportNamedSpecifier) {
+        if let ModuleExportName::Ident(id) = &s.orig {
+            self.out.insert(key(id));
+        }
+    }
+    fn visit_member_prop(&mut self, p: &MemberProp) {
+        match p {
+            MemberProp::Ident(n) => {
+                self.names.insert(n.sym.clone());
+            }
+            MemberProp::Computed(c) => {
+                if let Expr::Lit(Lit::Str(s)) = unparen(&c.expr) {
+                    if let Some(v) = s.value.as_str() {
+                        self.names.insert(Atom::from(v));
+                    }
+                }
+                c.visit_children_with(self);
+            }
+            _ => {}
+        }
+    }
+    fn visit_object_pat_prop(&mut self, p: &ObjectPatProp) {
+        match p {
+            ObjectPatProp::KeyValue(kv) => {
+                if let PropName::Ident(n) = &kv.key {
+                    self.names.insert(n.sym.clone());
+                }
+            }
+            ObjectPatProp::Assign(a) => {
+                self.names.insert(a.key.sym.clone());
+            }
+            _ => {}
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Ident(id) if self.cands.contains_key(&key(id)) => {
+                self.out.insert(key(id));
+            }
+            Expr::Member(m) => {
+                if let Expr::Ident(id) = unparen(&m.obj) {
+                    let k = key(id);
+                    if self.cands.contains_key(&k) && (self.index_of(&k, &m.prop) || matches!(&m.prop, MemberProp::Ident(n) if &*n.sym == "length")) {
+                        m.prop.visit_with(self);
+                        return;
+                    }
+                }
+                e.visit_children_with(self);
+            }
+            Expr::Call(c) => {
+                if let Callee::Expr(callee) = &c.callee {
+                    if let Expr::Member(m) = unparen(callee) {
+                        if let (Expr::Ident(id), MemberProp::Ident(n)) = (unparen(&m.obj), &m.prop) {
+                            if self.cands.contains_key(&key(id)) && &*n.sym == "slice" && c.args.is_empty() {
+                                self.names.insert(n.sym.clone());
+                                return;
+                            }
+                        }
+                    }
+                }
+                e.visit_children_with(self);
+            }
+            Expr::Assign(a) => {
+                if let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left {
+                    if let Expr::Ident(id) = unparen(&m.obj) {
+                        let k = key(id);
+                        if self.index_of(&k, &m.prop) {
+                            if let Some(c) = self.cands.get_mut(&k) {
+                                c.frozen = false;
+                            }
+                            a.right.visit_with(self);
+                            return;
+                        }
+                    }
+                }
+                e.visit_children_with(self);
+            }
+            Expr::Update(u) => {
+                if let Expr::Member(m) = unparen(&u.arg) {
+                    if let Expr::Ident(id) = unparen(&m.obj) {
+                        let k = key(id);
+                        if self.index_of(&k, &m.prop) {
+                            if let Some(c) = self.cands.get_mut(&k) {
+                                c.frozen = false;
+                            }
+                            return;
+                        }
+                    }
+                }
+                e.visit_children_with(self);
+            }
+            // `delete X[i]` leaves a hole.
+            Expr::Unary(u) if u.op == UnaryOp::Delete => {
+                if let Expr::Member(m) = unparen(&u.arg) {
+                    if let Expr::Ident(id) = unparen(&m.obj) {
+                        if self.cands.contains_key(&key(id)) {
+                            self.out.insert(key(id));
+                        }
+                    }
+                }
+                e.visit_children_with(self);
+            }
+            _ => e.visit_children_with(self),
+        }
+    }
 }
 
 struct AssignScan {
@@ -886,7 +1584,33 @@ impl Global {
             m.module.visit_with(&mut s);
         }
         let closure_assigned = s.assigned.iter().filter(|(k, f)| s.decl_fn.get(k) != Some(f)).map(|(k, _)| k.clone()).collect();
-        Global { closure_assigned }
+        let assigned: HashSet<Key> = s.assigned.iter().map(|(k, _)| k.clone()).collect();
+        let mut cands: HashMap<Key, Sealed> = HashMap::new();
+        for m in &graph.modules {
+            for item in &m.module.body {
+                // An exported one is reached by name from outside the bundle.
+                let ModuleItem::Stmt(Stmt::Decl(Decl::Var(v))) = item else { continue };
+                if v.kind != VarDeclKind::Const {
+                    continue;
+                }
+                for d in &v.decls {
+                    if let (Pat::Ident(b), Some(Expr::Array(a))) = (&d.name, d.init.as_deref().map(unparen)) {
+                        if let Some(elems) = a.elems.iter().map(|x| x.as_ref().filter(|x| x.spread.is_none()).map(|x| (*x.expr).clone())).collect::<Option<Vec<_>>>() {
+                            if !elems.is_empty() && elems.len() <= 16 {
+                                cands.insert(key(&b.id), Sealed { elems, frozen: true });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut scan = SealScan { cands: &mut cands, out: HashSet::new(), names: HashSet::new() };
+        for m in &graph.modules {
+            m.module.visit_with(&mut scan);
+        }
+        let (out, names) = (scan.out, scan.names);
+        let sealed = cands.into_iter().filter(|(k, _)| !out.contains(k)).collect();
+        Global { closure_assigned, assigned, sealed, used: names }
     }
 }
 
@@ -895,12 +1619,22 @@ impl Global {
 struct Facts {
     inst: HashMap<Key, Inst>,
     nums: HashSet<Key>,
+    /// Bindings that hold an array declared `f64[]` (a field's, a variable's): its elements are
+    /// numbers, or undefined out of its range (TypeScript's word, as the predictions take it).
+    dense: HashSet<Key>,
+    /// Temps that hold such an element, or arithmetic on them: a number or undefined, so an
+    /// operator on it runs no code.
+    prims: HashSet<Key>,
     ints: HashSet<Key>,
     objects: HashSet<Key>,
     tuples: HashMap<Key, usize>,
     elements: HashMap<Key, BytePos>,
     /// chisel's own temps and locals: assigned before every use, never by anything else.
     temps: HashSet<Key>,
+    /// Those of them that hold a body's `const` (or a `let` it never assigns again) where an
+    /// inlined body is an expression: a `let` of the caller's assigned once, in a comma
+    /// expression, before every read.
+    once: HashSet<Key>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1104,6 +1838,9 @@ impl Facts {
                 f.nums.insert(d.key.clone());
                 typed.insert(d.key.clone());
             }
+            if matches!(types.hints.get(&d.pos), Some(crate::types::Hint::Dense(_))) {
+                f.dense.insert(d.key.clone());
+            }
             if types.bindings.get(&d.pos) == Some(&NumType::I32) {
                 f.ints.insert(d.key.clone());
             }
@@ -1275,6 +2012,11 @@ impl<'r> Know<'r, '_> {
                         self.ret(cls.methods.get(&n.sym)?, Some(i))
                     }
                     Expr::Ident(id) => {
+                        if let Some((_, b)) = self.reg.fn_bodies.get(&key(id)) {
+                            if let Some(i) = self.ret(b, None) {
+                                return Some(i);
+                            }
+                        }
                         let pos = self.reg.fns.get(&key(id))?;
                         self.reg.declared.results.get(pos).map(|c| Inst { class: *c, fresh: false })
                     }
@@ -1297,6 +2039,35 @@ impl<'r> Know<'r, '_> {
             Expr::Array(a) if a.elems.iter().all(|e| matches!(e, Some(ExprOrSpread { spread: None, .. }))) => Some(a.elems.len()),
             Expr::Ident(id) => self.facts.tuples.get(&key(id)).copied(),
             _ => None,
+        }
+    }
+
+    /// An array declared `f64[]`: a binding that holds one, a field declared so.
+    fn dense(&self, e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Ident(id) => self.facts.dense.contains(&key(id)),
+            Expr::Member(m) => match &m.prop {
+                MemberProp::Ident(f) => self.inst(&m.obj).is_some_and(|i| self.reg.dense_fields.get(&i.class).is_some_and(|s| s.contains(&f.sym))),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// A number, or undefined (an element of a dense array, arithmetic on those): what an
+    /// operator converts without running code.
+    fn prim(&self, e: &Expr) -> bool {
+        if self.num(e) {
+            return true;
+        }
+        match unparen(e) {
+            Expr::Ident(id) => self.facts.prims.contains(&key(id)) || self.reg.is_global(id, "undefined"),
+            Expr::Member(m) => matches!(m.prop, MemberProp::Computed(_)) && self.dense(&m.obj),
+            Expr::Unary(u) => matches!(u.op, UnaryOp::Minus | UnaryOp::Plus) && self.prim(&u.arg) || u.op == UnaryOp::Void,
+            Expr::Bin(b) => {
+                matches!(b.op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::Exp) && self.prim(&b.left) && self.prim(&b.right)
+            }
+            _ => false,
         }
     }
 
@@ -1333,7 +2104,7 @@ impl<'r> Know<'r, '_> {
                 if self.reg.is_global(id, "Number") || self.reg.is_global(id, "parseFloat") || self.reg.is_global(id, "parseInt") {
                     return true;
                 }
-                self.reg.fns.get(&key(id)).is_some_and(|pos| self.reg.declared.number_results.contains(pos))
+                self.reg.fn_bodies.get(&key(id)).is_some_and(|(_, b)| b.ret == Ret::Number) || self.reg.fns.get(&key(id)).is_some_and(|pos| self.reg.declared.number_results.contains(pos))
             }
             _ => false,
         }
@@ -1355,7 +2126,11 @@ impl<'r> Know<'r, '_> {
                 BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::Exp | BinaryOp::BitOr | BinaryOp::BitAnd | BinaryOp::BitXor | BinaryOp::LShift | BinaryOp::RShift | BinaryOp::ZeroFillRShift => {
                     self.num(&b.left) || self.num(&b.right)
                 }
-                BinaryOp::Add => self.num(&b.left) && self.num(&b.right),
+                // A number and a number or a BigInt (which throws there): a number.
+                BinaryOp::Add => {
+                    let (l, r) = (self.num(&b.left), self.num(&b.right));
+                    (l && r) || (l && numeric(&b.right)) || (numeric(&b.left) && r)
+                }
                 _ => false,
             },
             Expr::Cond(c) => self.num(&c.cons) && self.num(&c.alt),
@@ -1484,6 +2259,25 @@ impl<'r> Know<'r, '_> {
                     let is = if s == "number" { self.is_number(&arg)? } else { self.type_of(&arg)? == s };
                     return Some(is != neg);
                 }
+                // Two literals.
+                let lit = |x: &Expr| match x {
+                    Expr::Lit(Lit::Str(s)) => Some(LitVal::Str(s.value.as_str().map(|s| s.to_string()))),
+                    Expr::Lit(Lit::Num(n)) => Some(LitVal::Num(n.value)),
+                    Expr::Lit(Lit::Bool(b)) => Some(LitVal::Bool(b.value)),
+                    Expr::Lit(Lit::Null(_)) => Some(LitVal::Null),
+                    _ => None,
+                };
+                if let (Some(a), Some(b)) = (lit(l), lit(r)) {
+                    let eq = match (a, b) {
+                        (LitVal::Str(Some(a)), LitVal::Str(Some(b))) => a == b,
+                        (LitVal::Str(_), LitVal::Str(_)) => return None,
+                        (LitVal::Num(a), LitVal::Num(b)) => a == b,
+                        (LitVal::Bool(a), LitVal::Bool(b)) => a == b,
+                        (LitVal::Null, LitVal::Null) => true,
+                        _ => false,
+                    };
+                    return Some(eq != neg);
+                }
                 let undef_lit = |x: &Expr| matches!(x, Expr::Unary(u) if u.op == UnaryOp::Void && matches!(&*u.arg, Expr::Lit(_))) || matches!(x, Expr::Ident(id) if self.reg.is_global(id, "undefined"));
                 if undef_lit(r) {
                     return self.undef(l).map(|u| u != neg);
@@ -1496,6 +2290,112 @@ impl<'r> Know<'r, '_> {
             e => self.truthy(e),
         }
     }
+}
+
+/// Whether a body (`return E`) reads `p` once, as the first thing it evaluates (before it only
+/// literals, `this`, the other parameters and bindings nothing assigns), and not as a callee (a
+/// member there would be the call's `this`): its argument may be evaluated there instead of
+/// before the body.
+fn first_read(stmts: &[Stmt], p: &Key, params: &[Param], g: &Global) -> bool {
+    #[derive(PartialEq)]
+    enum At {
+        Found,
+        Clean,
+        Blocked,
+    }
+    fn walk(e: &Expr, p: &Key, params: &[Param], g: &Global) -> At {
+        let seq = |es: &mut dyn Iterator<Item = &Expr>| {
+            for x in es {
+                match walk(x, p, params, g) {
+                    At::Clean => {}
+                    other => return other,
+                }
+            }
+            At::Clean
+        };
+        match e {
+            Expr::Ident(id) if key(id) == *p => At::Found,
+            Expr::Ident(id) if params.iter().any(|q| q.id == key(id)) || !g.assigned.contains(&key(id)) => At::Clean,
+            Expr::Ident(_) => At::Blocked,
+            Expr::Lit(_) | Expr::This(_) => At::Clean,
+            Expr::Paren(x) => walk(&x.expr, p, params, g),
+            Expr::Array(a) => match a.elems.iter().map(|x| x.as_ref().filter(|x| x.spread.is_none()).map(|x| &*x.expr)).collect::<Option<Vec<_>>>() {
+                Some(xs) => seq(&mut xs.into_iter()),
+                None => At::Blocked,
+            },
+            Expr::New(n) => {
+                let args: Vec<&Expr> = n.args.iter().flatten().map(|a| &*a.expr).collect();
+                match seq(&mut std::iter::once(&*n.callee).chain(args)) {
+                    At::Clean => At::Blocked,
+                    other => other,
+                }
+            }
+            Expr::Call(c) => {
+                let Callee::Expr(callee) = &c.callee else { return At::Blocked };
+                // `o.m(…)` reads `o.m` before the arguments.
+                let head = match unparen(callee) {
+                    Expr::Member(m) => match walk(&m.obj, p, params, g) {
+                        At::Clean => return At::Blocked,
+                        other => return other,
+                    },
+                    Expr::Ident(id) if key(id) == *p => return At::Blocked,
+                    other => walk(other, p, params, g),
+                };
+                if head != At::Clean {
+                    return head;
+                }
+                match seq(&mut c.args.iter().map(|a| &*a.expr)) {
+                    At::Clean => At::Blocked,
+                    other => other,
+                }
+            }
+            Expr::Member(m) => match walk(&m.obj, p, params, g) {
+                At::Clean => match &m.prop {
+                    MemberProp::Computed(k) => match walk(&k.expr, p, params, g) {
+                        At::Clean => At::Blocked,
+                        other => other,
+                    },
+                    _ => At::Blocked,
+                },
+                other => other,
+            },
+            _ => At::Blocked,
+        }
+    }
+    let [Stmt::Return(ReturnStmt { arg: Some(e), .. })] = stmts else { return false };
+    let mut n = 0;
+    struct Count<'a>(&'a Key, &'a mut usize);
+    impl Visit for Count<'_> {
+        fn visit_ident(&mut self, id: &Ident) {
+            if key(id) == *self.0 {
+                *self.1 += 1;
+            }
+        }
+    }
+    e.visit_with(&mut Count(p, &mut n));
+    n == 1 && walk(e, p, params, g) == At::Found
+}
+
+/// A number or a BigInt, whatever its operands (or its evaluation throws): what arithmetic other
+/// than `+` yields.
+fn numeric(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Lit(Lit::Num(_)) | Expr::Update(_) => true,
+        Expr::Unary(u) => matches!(u.op, UnaryOp::Minus | UnaryOp::Tilde | UnaryOp::Plus),
+        Expr::Bin(b) => matches!(
+            b.op,
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::Exp | BinaryOp::BitOr | BinaryOp::BitAnd | BinaryOp::BitXor | BinaryOp::LShift | BinaryOp::RShift | BinaryOp::ZeroFillRShift
+        ),
+        _ => false,
+    }
+}
+
+/// A literal's value, for comparing two (`Know::test`).
+enum LitVal {
+    Str(Option<String>),
+    Num(f64),
+    Bool(bool),
+    Null,
 }
 
 /// `p.F ?? p[N]` written out, on a binding known to hold an instance or an array literal.
@@ -1696,13 +2596,15 @@ enum List {
 
 struct Plan<'r> {
     tag: String,
+    /// A receiver that may be null, read for the method's name where the call looked it up.
+    guard: Option<Atom>,
+    /// The receiver of a site of the same method, inlined: one site of the chain for the cap.
+    link: bool,
     stack: (Key, Atom),
     body: &'r Body,
     /// A static member: `this` is the class.
     class: Option<Key>,
     key: SiteKey,
-    /// A body past [`SMALL`]: inlined where it removes an object.
-    tentative: bool,
 }
 
 /// A call site by the places of the calls being expanded around it and of its own: the same in
@@ -1715,7 +2617,25 @@ type SiteKey = Vec<(BytePos, BytePos)>;
 struct Record {
     key: SiteKey,
     bindings: Vec<Key>,
-    field_read: bool,
+    /// How many objects reading its result once removes: its own (`a.rotate(q).y`), and an
+    /// array of a field read once by index (`p.mul(m).m[8]`).
+    field_read: usize,
+    /// The size of what the site became (its body with the calls in it inlined in turn).
+    expanded: usize,
+}
+
+/// What the trial learned of a site: the objects it removes, the size it expands to.
+#[derive(Clone, Copy, Default)]
+struct Trial {
+    removed: usize,
+    expanded: usize,
+}
+
+/// The size of a tree in nodes, as a body's cost counts them.
+fn size<N: VisitWith<Shape>>(n: &N) -> usize {
+    let mut s = Shape { why: None, cost: 0, function: false };
+    n.visit_with(&mut s);
+    s.cost
 }
 
 struct Inliner<'r, 'f> {
@@ -1732,7 +2652,7 @@ struct Inliner<'r, 'f> {
     assigned_here: Vec<HashSet<Key>>,
     /// `None`: the trial (every site past [`SMALL`] inlined and recorded); `Some`: the sites past
     /// it the trial found an object dissolved at.
-    useful: Option<&'r HashSet<SiteKey>>,
+    useful: Option<&'r HashMap<SiteKey, Trial>>,
     /// The sites being expanded (each one's call), outermost first: a site's identity.
     path: SiteKey,
     records: Vec<Record>,
@@ -1745,6 +2665,17 @@ struct Inliner<'r, 'f> {
     /// keys those by it), named `__chisel_<n>_…`.
     top: SyntaxContext,
     counter: usize,
+    /// The fresh names of the locals the bodies being expanded never assign again.
+    stable: Vec<HashSet<Key>>,
+    /// Visiting a struct class's method no code reads by name: the linker drops it, so its sites
+    /// do not count toward a callee's cap ([`BIG_SITES`]).
+    dead: bool,
+    /// The methods whose receiver is being visited (a chain: `a.mul(b).mul(c)`).
+    recv_of: Vec<String>,
+    /// The trial's record of the expansion whose result the member just visited read once.
+    field_of: Option<usize>,
+    /// chisel's temps an inlined body assigns (a parameter, a `let`): never inert.
+    mutable: HashSet<Key>,
 }
 
 impl<'r> Inliner<'r, '_> {
@@ -1764,7 +2695,14 @@ impl<'r> Inliner<'r, '_> {
                     return matches!(&*id.sym, "undefined" | "NaN" | "Infinity");
                 }
                 let k = key(id);
-                self.facts.temps.contains(&k) || (!self.g.closure_assigned.contains(&k) && !self.assigned_here.iter().any(|s| s.contains(&k)))
+                if self.assigned_here.iter().any(|s| s.contains(&k)) {
+                    return false;
+                }
+                if self.facts.temps.contains(&k) {
+                    // A parameter or a local an inlined body assigns is no snapshot.
+                    return !self.mutable.contains(&k);
+                }
+                !self.g.closure_assigned.contains(&k)
             }
             _ => false,
         }
@@ -1785,7 +2723,7 @@ impl<'r> Inliner<'r, '_> {
         self.facts.temps.insert(k.clone());
         let Some(v) = v.filter(|_| stable) else { return };
         let know = self.know();
-        let (inst, num, int, tuple) = (know.inst(v), know.num(v), know.int(v), know.tuple(v));
+        let (inst, num, int, tuple, dense, prim) = (know.inst(v), know.num(v), know.int(v), know.tuple(v), know.dense(v), know.prim(v));
         if let Some(i) = inst {
             self.facts.inst.insert(k.clone(), i);
         }
@@ -1795,6 +2733,12 @@ impl<'r> Inliner<'r, '_> {
         if int {
             self.facts.ints.insert(k.clone());
         }
+        if dense {
+            self.facts.dense.insert(k.clone());
+        }
+        if prim {
+            self.facts.prims.insert(k.clone());
+        }
         if let Some(n) = tuple {
             self.facts.tuples.insert(k, n);
         }
@@ -1802,6 +2746,11 @@ impl<'r> Inliner<'r, '_> {
 
     /// `v` in a temp: a `const` before the statement, or a `let` assigned in `parts`.
     fn bind(&mut self, v: Expr, hoist: bool, parts: &mut Vec<Expr>, name: &str) -> Expr {
+        self.bind_as(v, hoist, parts, name, false)
+    }
+
+    /// `v` in a temp the body assigns (`assigned`: a `let`, of which nothing is known).
+    fn bind_as(&mut self, v: Expr, hoist: bool, parts: &mut Vec<Expr>, name: &str, assigned: bool) -> Expr {
         let mut id = self.fresh(name);
         if self.know().inst(&v).is_some() {
             // The engine's prediction for an object that may stay one, by the place of its value.
@@ -1810,9 +2759,13 @@ impl<'r> Inliner<'r, '_> {
                 id.span = Span::new(lo, lo);
             }
         }
-        self.note(&id, Some(&v), true);
+        self.note(&id, Some(&v), !assigned);
+        if assigned {
+            self.mutable.insert(key(&id));
+        }
         if hoist {
-            self.pending.push(var_stmt(VarDeclKind::Const, BindingIdent { id: id.clone(), type_ann: None }, Some(v)));
+            let kind = if assigned { VarDeclKind::Let } else { VarDeclKind::Const };
+            self.pending.push(var_stmt(kind, BindingIdent { id: id.clone(), type_ann: None }, Some(v)));
         } else {
             self.lets.push(id.clone());
             parts.push(assign(&id, v));
@@ -1828,7 +2781,7 @@ impl<'r> Inliner<'r, '_> {
         }
     }
 
-    fn plan(&mut self, obj: &Expr, name: &Atom, args: &[ExprOrSpread], getter: bool, span: Span) -> Option<Plan<'r>> {
+    fn plan(&mut self, obj: &Expr, name: &Atom, args: &[ExprOrSpread], getter: bool, span: Span, hoist: bool) -> Option<Plan<'r>> {
         if self.list == List::None {
             return None;
         }
@@ -1845,31 +2798,92 @@ impl<'r> Inliner<'r, '_> {
         let tag = format!("{}.{}{}", cls.name, name, if is_static { " (static)" } else { "" });
         let stack = (cls.key.clone(), Atom::from(format!("{}{}", if is_static { "static " } else { "" }, name)));
         let args_pure = args.iter().all(|a| a.spread.is_none() && effect_free(&a.expr));
+        let off = cls.off.map(|off| format!("{}: {off}", cls.name));
+        // A receiver that may be null throws where the call looked the method up: at the body's
+        // first read of a field when nothing comes before it, else at a read of the method's
+        // name (a getter's would run it: a getter's site is then a call).
+        let maybe_null = inst.is_some_and(|i| !i.fresh);
+        let needs_guard = maybe_null && !(args_pure && body.this_first);
+        let nullish = needs_guard && getter;
+        let class = is_static.then(|| cls.key.clone());
+        let text = || format!("{}.{name}({})", show(obj), args.iter().map(|a| show(&a.expr)).collect::<Vec<_>>().join(", "));
+        let site = text();
+        let mut plan = self.settle(tag, stack, body, off, nullish, args, span, hoist, class, site)?;
+        plan.guard = needs_guard.then(|| name.clone());
+        Some(plan)
+    }
+
+    /// A call of a top-level function whose binding never changes (`Registry::fn_bodies`), where
+    /// it concerns a struct: the function returns an instance, or an argument is one.
+    fn plan_fn(&mut self, f: &Ident, args: &[ExprOrSpread], span: Span, hoist: bool) -> Option<Plan<'r>> {
+        if self.list == List::None {
+            return None;
+        }
+        // A `*Like` helper folds instead (`fold_helper`).
+        if self.reg.helpers.contains_key(&key(f)) || !on("fn") {
+            return None;
+        }
+        let (name, body) = self.reg.fn_bodies.get(&key(f))?;
+        let know = self.know();
+        let is_struct = |c: BytePos| self.reg.class_at(c).is_some();
+        let concerns = matches!(body.ret, Ret::Class(c, _) if is_struct(c)) || args.iter().any(|a| a.spread.is_none() && know.inst(&a.expr).is_some_and(|i| is_struct(i.class)));
+        if !concerns {
+            return None;
+        }
+        let tag = format!("{name} (function)");
+        let stack = (key(f), Atom::from(""));
+        let site = format!("{name}({})", args.iter().map(|a| show(&a.expr)).collect::<Vec<_>>().join(", "));
+        self.settle(tag, stack, body, None, false, args, span, hoist, None, site)
+    }
+
+    /// The rules every site meets (see the module comment), the reason it is kept as a call noted.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(&mut self, tag: String, stack: (Key, Atom), body: &'r Body, off: Option<String>, nullish: bool, args: &[ExprOrSpread], span: Span, hoist: bool, class: Option<Key>, site: String) -> Option<Plan<'r>> {
+        let link = self.recv_of.last() == Some(&tag);
         let mut key = self.path.clone();
         key.push((span.lo, span.hi));
-        let tentative = body.cost > SMALL;
-        let reason = if let Some(off) = cls.off {
-            Some(format!("{}: {off}", cls.name))
+        // A site is as big as what it expands to (the trial's count, all of it inlined).
+        let seen = self.useful.and_then(|u| u.get(&key)).copied();
+        let trial = seen.unwrap_or_default();
+        let cost = seen.map_or(body.cost, |t| t.expanded);
+        let tentative = cost > SMALL;
+        let reason = if let Some(off) = off {
+            Some(off)
         } else if let Some(why) = body.why_not {
             Some(format!("{tag}: {why}"))
+        } else if body.form == Form::Stmts && !hoist {
+            Some(format!("{tag}: statements, at a call that does not start its statement"))
         } else if self.stack.contains(&stack) {
             Some(format!("{tag}: recursion"))
         } else if args.iter().any(|a| a.spread.is_some()) {
             Some(format!("{tag}: a spread argument"))
-        } else if inst.is_some_and(|i| !i.fresh) && !args_pure {
-            Some(format!("{tag}: the receiver may be nullish and an argument has effects"))
-        } else if tentative && self.useful.is_some_and(|u| !u.contains(&key)) {
+        } else if nullish {
+            Some(format!("{tag}: a getter of a receiver that may be null, read first"))
+        } else if tentative && self.useful.is_some() && trial.removed == 0 {
             Some(format!("{tag}: too big for a site that removes no object"))
-        } else if body.cost > MEDIUM && self.useful.is_some() && self.stats.sites.get(&tag).copied().unwrap_or(0) >= BIG_SITES {
+        } else if cost > MEDIUM && !on("big") {
+            Some(format!("{tag}: too big (off)"))
+        } else if cost > MEDIUM && self.useful.is_some() && trial.removed < 2 {
+            Some(format!("{tag}: too big for a site that removes fewer than two objects"))
+        } else if cost > MEDIUM && !hoist {
+            // Inside an expression its own objects would stay objects (`let`s of the caller).
+            Some(format!("{tag}: too big for a call that does not start its statement"))
+        } else if cost > MEDIUM && self.useful.is_some() && !link && self.stats.sites.get(&tag).copied().unwrap_or(0) >= BIG_SITES {
             Some(format!("{tag}: too big, inlined at its first sites only"))
         } else {
             None
         };
+        if reason.is_none() && tentative && self.useful.is_some() {
+            sites_log(&format!("INLINED {tag} cost {} expands to {} removes {}: {site}", body.cost, trial.expanded, trial.removed));
+        }
         if let Some(r) = reason {
+            if self.useful.is_some() {
+                sites_log(&format!("KEPT {r}: {site}"));
+            }
             self.stats.kept.push((self.site.clone(), r));
             return None;
         }
-        Some(Plan { tag, stack, body, class: is_static.then(|| cls.key.clone()), key, tentative })
+        Some(Plan { tag, guard: None, link, stack, body, class, key })
     }
 
     /// The trial's note that `rec`'s site takes (or yields) the object a binding holds.
@@ -1884,9 +2898,9 @@ impl<'r> Inliner<'r, '_> {
 
     /// The body of `plan` in place of the call: `recv` and `args` as written (processed here).
     fn expand(&mut self, recv: Option<Expr>, args: Vec<Expr>, plan: Plan<'r>, hoist: bool) -> Expr {
-        let Plan { tag, stack, body, class, key: site_key, tentative } = plan;
-        let rec = (tentative && self.useful.is_none()).then(|| {
-            self.records.push(Record { key: site_key.clone(), bindings: Vec::new(), field_read: false });
+        let Plan { tag, guard, link, stack, body, class, key: site_key } = plan;
+        let rec = self.useful.is_none().then(|| {
+            self.records.push(Record { key: site_key.clone(), bindings: Vec::new(), field_read: 0, expanded: 0 });
             self.records.len() - 1
         });
         let mut targets = Targets::default();
@@ -1898,78 +2912,151 @@ impl<'r> Inliner<'r, '_> {
         }
         self.assigned_here.push(targets.0);
         let mut parts: Vec<Expr> = Vec::new();
+        // The size of the receiver and the arguments as processed (their own expansions in):
+        // what the site adds is the rest.
+        let mut inner = 0;
+        let pending_mark = self.pending.len();
         let this_val: Option<Expr> = match recv {
             Some(mut r) => {
+                let mark = self.pending.len();
+                self.recv_of.push(tag.clone());
                 self.ex(&mut r, hoist);
+                self.recv_of.pop();
+                inner += size(&r) + self.pending[mark..].iter().map(size).sum::<usize>();
                 let made = self.produced.take();
                 let v = if self.inert(&r) { r } else { self.bind(r, hoist, &mut parts, &format!("this_{}", stack.1.trim_start_matches("static "))) };
                 self.takes(made, &v);
                 self.takes(rec, &v);
+                if let Some(name) = &guard {
+                    let read = member(v.clone(), name);
+                    self.discard(read, hoist, &mut parts);
+                }
                 Some(v)
             }
             None => class.map(|k| Expr::Ident(Ident::new(k.0.clone(), DUMMY_SP, k.1))),
         };
         let mut vals = Vec::with_capacity(args.len());
         let mut made = Vec::with_capacity(args.len());
+        // An argument is no link of a chain the call is one of. One that is not inert is bound
+        // below, in order: an argument after it puts no temp before the statement.
+        self.recv_of.push(String::new());
+        let mut before_inert = true;
         for mut a in args {
-            self.ex(&mut a, hoist);
+            let mark = self.pending.len();
+            self.ex(&mut a, hoist && before_inert);
+            before_inert = before_inert && self.inert(&a);
+            inner += size(&a) + self.pending[mark..].iter().map(size).sum::<usize>();
             made.push(self.produced.take());
             vals.push(a);
         }
+        self.recv_of.pop();
         let mut made = made.into_iter();
         let mut env: HashMap<Key, Expr> = HashMap::new();
+        // The parameter that takes its argument in place: the last whose argument is not inert,
+        // read once, as the first thing the body evaluates (`fromArray([…])` is `new Mat4([…],
+        // true)`), nothing evaluated after its argument before that read.
+        let in_place = {
+            let n = vals.len().min(body.params.len());
+            let last = (0..n).rev().find(|&i| !self.inert(&vals[i]));
+            last.filter(|&i| {
+                vals.len() == n
+                    && body.params[i + 1..].iter().all(|p| p.default.is_none())
+                    && body.params[i].default.is_none()
+                    && !body.assigned.contains(&body.params[i].id)
+                    && first_read(&body.stmts, &body.params[i].id, &body.params, self.g)
+            })
+        };
+        // The arguments in order (bound where they are not inert), then the defaults in order:
+        // a default runs when the body is entered, after every argument.
+        enum Arg {
+            Value(Expr),
+            Default,
+            Maybe(Expr),
+        }
         let mut vals = vals.into_iter();
-        for p in &body.params {
+        let mut given = Vec::with_capacity(body.params.len());
+        for (pi, p) in body.params.iter().enumerate() {
             let name = p.id.0.to_string();
             let assigned = body.assigned.contains(&p.id);
-            let made = made.next().flatten();
-            let v = match (vals.next(), &p.default) {
-                (Some(v), None) => self.param_val(v, assigned, hoist, &mut parts, &name),
-                (Some(v), Some(d)) => match self.know().undef(&v) {
-                    Some(false) => self.param_val(v, assigned, hoist, &mut parts, &name),
+            given.push(match (vals.next(), &p.default) {
+                (Some(v), None) if in_place == Some(pi) => Arg::Value(v),
+                (Some(v), None) => Arg::Value(self.param_val(v, assigned, hoist, &mut parts, &name)),
+                (Some(v), Some(_)) => match self.know().undef(&v) {
+                    Some(false) => Arg::Value(self.param_val(v, assigned, hoist, &mut parts, &name)),
                     Some(true) => {
                         if !self.inert(&v) {
                             self.discard(v, hoist, &mut parts);
                         }
-                        self.default_val(d, &env, this_val.as_ref(), assigned, hoist, &mut parts, &name)
+                        Arg::Default
                     }
-                    None => {
-                        let t = if self.inert(&v) { v } else { self.bind(v, hoist, &mut parts, &name) };
-                        let mut d = (**d).clone();
-                        subst(&mut d, &env, &HashMap::new(), this_val.as_ref());
-                        let mut c = cond(bin(t.clone(), BinaryOp::EqEqEq, void0()), d, t);
-                        self.ex(&mut c, hoist);
-                        self.bind(c, hoist, &mut parts, &name)
-                    }
+                    None => Arg::Maybe(if self.inert(&v) { v } else { self.bind(v, hoist, &mut parts, &name) }),
                 },
-                (None, Some(d)) => self.default_val(d, &env, this_val.as_ref(), assigned, hoist, &mut parts, &name),
-                (None, None) => {
-                    if assigned {
-                        self.bind(void0(), hoist, &mut parts, &name)
-                    } else {
-                        void0()
-                    }
-                }
-            };
-            self.takes(made, &v);
-            self.takes(rec, &v);
-            env.insert(p.id.clone(), v);
+                (None, Some(_)) => Arg::Default,
+                (None, None) => Arg::Value(if assigned { self.bind_as(void0(), hoist, &mut parts, &name, true) } else { void0() }),
+            });
         }
         for v in vals {
             if !self.inert(&v) {
                 self.discard(v, hoist, &mut parts);
             }
         }
+        for (p, g) in body.params.iter().zip(given) {
+            let name = p.id.0.to_string();
+            let assigned = body.assigned.contains(&p.id);
+            let made = made.next().flatten();
+            let v = match (g, &p.default) {
+                (Arg::Value(v), _) => v,
+                (Arg::Default, Some(d)) => self.default_val(d, &env, this_val.as_ref(), assigned, hoist, &mut parts, &name),
+                (Arg::Maybe(t), Some(d)) => {
+                    let mut d = (**d).clone();
+                    subst(&mut d, &env, &HashMap::new(), this_val.as_ref());
+                    let mut c = cond(bin(t.clone(), BinaryOp::EqEqEq, void0()), d, t);
+                    self.ex(&mut c, hoist);
+                    self.bind_as(c, hoist, &mut parts, &name, assigned)
+                }
+                (_, None) => unreachable!("a parameter with no default takes its value"),
+            };
+            self.takes(made, &v);
+            self.takes(rec, &v);
+            env.insert(p.id.clone(), v);
+        }
         self.stack.push(stack);
         self.path.push(*site_key.last().unwrap());
         let renames: HashMap<Key, Ident> = body.locals.iter().map(|k| (k.clone(), self.fresh(&k.0))).collect();
+        for (k, r) in &renames {
+            if body.assigned.contains(k) {
+                self.mutable.insert(key(r));
+            }
+        }
         let mut stmts = body.stmts.clone();
         for s in &mut stmts {
             s.visit_mut_with(&mut Subst { env: &env, renames: &renames, this: this_val.as_ref() });
         }
-        let mut result = None;
-        for s in stmts {
-            match s {
+        self.stable.push(renames.iter().filter(|(k, _)| !body.assigned.contains(*k)).map(|(_, r)| key(r)).collect());
+        let result = self.body_value(stmts, hoist, &mut parts, &renames, body);
+        self.stable.pop();
+        self.stack.pop();
+        self.path.pop();
+        self.assigned_here.pop();
+        if !self.dead && !link {
+            *self.stats.sites.entry(tag.clone()).or_default() += 1;
+        }
+        self.stats.inlined.push((self.site.clone(), format!("{tag} ({} nodes)", body.cost)));
+        let out = seq(parts, result);
+        if let Some(r) = rec {
+            self.records[r].expanded = (size(&out) + self.pending[pending_mark..].iter().map(size).sum::<usize>()).saturating_sub(inner);
+        }
+        self.produced = rec;
+        out
+    }
+
+    /// An inlined body's statements (substituted): those before the first that holds a `return`
+    /// as statements (before the caller's statement where `hoist`, else parts of the comma
+    /// expression at the call), the rest one expression ([`Self::conv`]), the body's value.
+    fn body_value(&mut self, stmts: Vec<Stmt>, hoist: bool, parts: &mut Vec<Expr>, renames: &HashMap<Key, Ident>, body: &Body) -> Expr {
+        let mut list: std::collections::VecDeque<Stmt> = stmts.into();
+        while list.front().is_some_and(|s| !has_return(s)) {
+            match list.pop_front().unwrap() {
                 Stmt::Decl(Decl::Var(v)) => {
                     let kind = v.kind;
                     for d in v.decls {
@@ -1986,6 +3073,9 @@ impl<'r> Inliner<'r, '_> {
                         if hoist {
                             self.pending.push(var_stmt(kind, b, init));
                         } else {
+                            if stable {
+                                self.facts.once.insert(key(&b.id));
+                            }
                             self.lets.push(b.id.clone());
                             parts.push(assign(&b.id, init.unwrap_or_else(void0)));
                         }
@@ -2000,30 +3090,235 @@ impl<'r> Inliner<'r, '_> {
                         parts.push(x);
                     }
                 }
-                Stmt::Return(r) => {
-                    result = r.arg.map(|mut x| {
-                        self.ex(&mut x, hoist);
-                        *x
-                    })
+                Stmt::Empty(_) => {}
+                // A statement of the caller's, before its statement.
+                mut s if hoist => {
+                    self.stmt(&mut s);
+                    self.pending.push(s);
                 }
-                _ => {}
+                s => {
+                    if let Some(x) = self.conv_unit(s) {
+                        parts.push(x);
+                    }
+                }
             }
         }
-        self.stack.pop();
-        self.path.pop();
-        self.assigned_here.pop();
-        *self.stats.sites.entry(tag.clone()).or_default() += 1;
-        self.stats.inlined.push((self.site.clone(), format!("{tag} ({} nodes)", body.cost)));
-        let out = seq(parts, result.unwrap_or_else(void0));
-        self.produced = rec;
-        out
+        match list.len() {
+            0 => void0(),
+            1 if matches!(list[0], Stmt::Return(_)) => {
+                let Some(Stmt::Return(r)) = list.pop_front() else { unreachable!() };
+                r.arg.map_or_else(void0, |mut x| {
+                    self.ex(&mut x, hoist);
+                    *x
+                })
+            }
+            _ => self.conv(list.into(), hoist && parts.is_empty()),
+        }
+    }
+
+    /// A statement list whose returns [`expr_flow`] accepts, as one expression of `?:` and `,`
+    /// whose value is what the list returns (`void 0` where it falls off its end): a declaration
+    /// is a `let` of the caller's assigned there, an `if` that returns on one side takes the rest
+    /// of the list on the other, one that returns on no side is an operand (`t && (…)`), a
+    /// `switch` a chain of `===` tests. A test the arguments' kinds decide, or literals compared,
+    /// takes its branch only. `hoist`: the first thing the list evaluates may put a temp before
+    /// the caller's statement.
+    fn conv(&mut self, list: Vec<Stmt>, hoist: bool) -> Expr {
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut list: std::collections::VecDeque<Stmt> = list.into();
+        let mut first = hoist;
+        while let Some(s) = list.pop_front() {
+            match s {
+                Stmt::Empty(_) => {}
+                Stmt::Decl(Decl::Var(v)) => {
+                    for d in v.decls {
+                        let Pat::Ident(b) = d.name else { continue };
+                        let init = match d.init {
+                            Some(mut x) => {
+                                self.ex(&mut x, first);
+                                *x
+                            }
+                            None => void0(),
+                        };
+                        self.produced = None;
+                        first = false;
+                        let stable = self.stable.last().is_some_and(|s| s.contains(&key(&b.id)));
+                        self.note(&b.id, Some(&init), stable);
+                        if stable {
+                            self.facts.once.insert(key(&b.id));
+                        }
+                        self.lets.push(b.id.clone());
+                        parts.push(assign(&b.id, init));
+                    }
+                }
+                Stmt::Expr(es) => {
+                    let mut x = *es.expr;
+                    self.ex(&mut x, first);
+                    first = false;
+                    parts.push(x);
+                }
+                Stmt::Block(b) => {
+                    for s in b.stmts.into_iter().rev() {
+                        list.push_front(s);
+                    }
+                }
+                Stmt::Return(r) => {
+                    let v = r.arg.map_or_else(void0, |mut x| {
+                        self.ex(&mut x, first);
+                        *x
+                    });
+                    return seq(parts, v);
+                }
+                Stmt::If(i) => {
+                    let mut test = *i.test;
+                    self.ex(&mut test, first);
+                    let cons = vec![*i.cons];
+                    let alt: Vec<Stmt> = i.alt.map(|a| vec![*a]).unwrap_or_default();
+                    let flow = |l: &[Stmt]| expr_flow(&l.iter().collect::<Vec<_>>()).unwrap_or(Ends::Some);
+                    let (c, a) = (flow(&cons), flow(&alt));
+                    let rest: Vec<Stmt> = list.drain(..).collect();
+                    let decided = self.decide(&test);
+                    if c == Ends::Never && a == Ends::Never {
+                        let x = match decided {
+                            Some(true) => self.conv_unit_list(cons),
+                            Some(false) => self.conv_unit_list(alt),
+                            None => {
+                                let (x, y) = (self.conv_unit_list(cons), self.conv_unit_list(alt));
+                                Some(match (x, y) {
+                                    (Some(x), Some(y)) => cond(test, x, y),
+                                    (Some(x), None) => bin(test, BinaryOp::LogicalAnd, x),
+                                    (None, Some(y)) => bin(test, BinaryOp::LogicalOr, y),
+                                    (None, None) => test,
+                                })
+                            }
+                        };
+                        parts.extend(x);
+                        first = false;
+                        list = rest.into();
+                        continue;
+                    }
+                    let joined = |side: Vec<Stmt>, rest: &[Stmt]| -> Vec<Stmt> {
+                        let mut l = side;
+                        l.extend(rest.iter().cloned());
+                        l
+                    };
+                    let (cons, alt) = match (c, a) {
+                        (Ends::Always, Ends::Always) => (cons, alt),
+                        _ if rest.is_empty() => (cons, alt),
+                        (Ends::Always, _) => (cons, joined(alt, &rest)),
+                        _ => (joined(cons, &rest), alt),
+                    };
+                    let v = match decided {
+                        Some(true) => self.conv(cons, false),
+                        Some(false) => self.conv(alt, false),
+                        None => {
+                            let x = self.conv(cons, false);
+                            let y = self.conv(alt, false);
+                            cond(test, x, y)
+                        }
+                    };
+                    return seq(parts, v);
+                }
+                Stmt::Switch(sw) => {
+                    let mut d = *sw.discriminant;
+                    self.ex(&mut d, first);
+                    let d = if self.inert(&d) { d } else { self.bind(d, false, &mut parts, "k") };
+                    let rest: Vec<Stmt> = list.drain(..).collect();
+                    // The cases in order, each group of tests with the statements it leads to; a
+                    // test known to match ends the chain (the tests before it in its group are
+                    // still evaluated, in order, as the switch evaluates them).
+                    let mut chain: Vec<(Expr, Vec<Stmt>)> = Vec::new();
+                    let mut tests: Vec<Expr> = Vec::new();
+                    let mut last: Option<(Option<Expr>, Vec<Stmt>)> = None;
+                    let mut matched = false;
+                    for c in sw.cases {
+                        let Some(t) = c.test else {
+                            // The tests of the empty cases before it are still evaluated.
+                            let group = tests.drain(..).reduce(|a, b| bin(a, BinaryOp::LogicalOr, b));
+                            last = Some((group, c.cons));
+                            break;
+                        };
+                        if !matched {
+                            let mut t = *t;
+                            self.ex(&mut t, false);
+                            let eq = bin(d.clone(), BinaryOp::EqEqEq, t);
+                            match self.decide(&eq) {
+                                Some(false) => {}
+                                Some(true) => matched = true,
+                                None => tests.push(eq),
+                            }
+                        }
+                        if c.cons.is_empty() {
+                            continue;
+                        }
+                        let group = tests.drain(..).reduce(|a, b| bin(a, BinaryOp::LogicalOr, b));
+                        if matched {
+                            last = Some((group, c.cons));
+                            break;
+                        }
+                        if let Some(g) = group {
+                            chain.push((g, c.cons));
+                        }
+                    }
+                    let mut v = match last {
+                        Some((prefix, cons)) => {
+                            let x = self.conv(cons, false);
+                            match prefix {
+                                Some(p) => seq(vec![p], x),
+                                None => x,
+                            }
+                        }
+                        None => self.conv(rest, false),
+                    };
+                    for (test, cons) in chain.into_iter().rev() {
+                        let x = self.conv(cons, false);
+                        v = cond(test, x, v);
+                    }
+                    return seq(parts, v);
+                }
+                _ => unreachable!("a statement `expr_flow` refuses"),
+            }
+        }
+        seq(parts, void0())
+    }
+
+    /// A statement no path of which returns, as an expression evaluated for its effects (`None`:
+    /// it has none).
+    fn conv_unit(&mut self, s: Stmt) -> Option<Expr> {
+        self.conv_unit_list(vec![s])
+    }
+
+    fn conv_unit_list(&mut self, list: Vec<Stmt>) -> Option<Expr> {
+        let mut x = unparen_owned(self.conv(list, false));
+        if let Expr::Seq(q) = &mut x {
+            if q.exprs.last().is_some_and(|l| is_void0(l)) {
+                q.exprs.pop();
+            }
+            if q.exprs.len() == 1 {
+                return Some(*q.exprs.pop().unwrap());
+            }
+        }
+        if is_void0(&x) {
+            None
+        } else {
+            Some(paren(x))
+        }
+    }
+
+    /// A test of an inlined body the arguments decide (their kinds, literals compared): it runs no
+    /// code, so it is not evaluated.
+    fn decide(&self, t: &Expr) -> Option<bool> {
+        if !effect_free(t) {
+            return None;
+        }
+        self.know().test(t)
     }
 
     fn param_val(&mut self, v: Expr, assigned: bool, hoist: bool, parts: &mut Vec<Expr>, name: &str) -> Expr {
         if self.inert(&v) && !assigned {
             v
         } else {
-            self.bind(v, hoist, parts, name)
+            self.bind_as(v, hoist, parts, name, assigned)
         }
     }
 
@@ -2076,6 +3371,20 @@ impl<'r> Inliner<'r, '_> {
             Stmt::Throw(t) => self.ex(&mut t.arg, root),
             Stmt::If(i) => {
                 self.ex(&mut i.test, root);
+                if !self.stack.is_empty() {
+                    if let Some(taken) = self.decide(&i.test) {
+                        let branch = if taken { Some(i.cons.take()) } else { i.alt.take() };
+                        *s = match branch {
+                            Some(mut b) => {
+                                ensure_block(&mut b);
+                                self.stmt(&mut b);
+                                *b
+                            }
+                            None => Stmt::Empty(EmptyStmt { span: DUMMY_SP }),
+                        };
+                        return;
+                    }
+                }
                 self.child(&mut i.cons);
                 if let Some(a) = &mut i.alt {
                     self.child(a);
@@ -2144,6 +3453,7 @@ impl<'r> Inliner<'r, '_> {
     /// Visits `e`; `hoist`: everything the statement evaluates before `e` is inert, so a temp of
     /// `e` may be a `const` before the statement.
     fn ex(&mut self, e: &mut Expr, hoist: bool) {
+        let is_member = matches!(e, Expr::Member(_));
         let expanded = match e {
             Expr::Paren(p) => {
                 self.ex(&mut p.expr, hoist);
@@ -2158,6 +3468,9 @@ impl<'r> Inliner<'r, '_> {
         };
         if !expanded {
             self.produced = None;
+        }
+        if !is_member || expanded {
+            self.field_of = None;
         }
     }
 
@@ -2189,6 +3502,15 @@ impl<'r> Inliner<'r, '_> {
             }
             Expr::Cond(c) => {
                 self.ex(&mut c.test, hoist);
+                // In an inlined body, a test its arguments decide takes its branch only.
+                if !self.stack.is_empty() {
+                    if let Some(taken) = self.decide(&c.test) {
+                        let mut x = if taken { c.cons.take() } else { c.alt.take() };
+                        self.ex(&mut x, hoist);
+                        *e = paren(*x);
+                        return;
+                    }
+                }
                 self.ex(&mut c.cons, false);
                 self.ex(&mut c.alt, false);
             }
@@ -2237,10 +3559,12 @@ impl<'r> Inliner<'r, '_> {
                 }
             }
             Expr::Tpl(t) => {
+                // Each substitution is converted to a string before the next is evaluated: a
+                // temp of the next goes before the statement only after a number.
                 let mut h = hoist;
                 for x in &mut t.exprs {
                     self.ex(x, h);
-                    h = h && self.inert(x);
+                    h = h && self.inert(x) && self.know().num(x);
                 }
             }
             // A member called (`o.f?.()`, `o.f` as a template's tag) keeps `o` as its receiver: no
@@ -2292,7 +3616,7 @@ impl<'r> Inliner<'r, '_> {
         let plan = {
             let Expr::Member(m) = &*e else { return false };
             match &m.prop {
-                MemberProp::Ident(n) => self.plan(&m.obj, &n.sym, &[], true, m.span),
+                MemberProp::Ident(n) => self.plan(&m.obj, &n.sym, &[], true, m.span, hoist),
                 _ => None,
             }
         };
@@ -2305,16 +3629,26 @@ impl<'r> Inliner<'r, '_> {
         let Expr::Member(m) = e else { return false };
         self.ex(&mut m.obj, hoist);
         // An expansion's object read once for a field (`a.rotate(q).y`): the field's value, there,
-        // where it is built right there (`new C(…)`, a `?:` of two).
+        // where it is built right there (`new C(…)`, a `?:` of two); that value read once by
+        // index (`p.mul(m).m[8]`), its element.
+        let inner = self.field_of.take();
+        let mut field_of = None;
         if let (Some(r), MemberProp::Ident(_)) = (self.produced.take(), &m.prop) {
             if built_here(self.reg, &m.obj) {
-                self.records[r].field_read = true;
+                self.records[r].field_read += 1;
+                field_of = Some(r);
+            }
+        }
+        if let (Some(r), MemberProp::Computed(c)) = (inner, &m.prop) {
+            if matches!(unparen(&c.expr), Expr::Lit(Lit::Num(_))) {
+                self.records[r].field_read += 1;
             }
         }
         if let MemberProp::Computed(c) = &mut m.prop {
             let h = hoist && self.inert(&m.obj);
             self.ex(&mut c.expr, h);
         }
+        self.field_of = field_of;
         false
     }
 
@@ -2324,9 +3658,13 @@ impl<'r> Inliner<'r, '_> {
             match &c.callee {
                 Callee::Expr(callee) => match unparen(callee) {
                     Expr::Member(m) => match &m.prop {
-                        MemberProp::Ident(n) => self.plan(&m.obj, &n.sym, &c.args, false, c.span),
+                        MemberProp::Ident(n) => self.plan(&m.obj, &n.sym, &c.args, false, c.span, hoist),
                         _ => None,
                     },
+                    Expr::Ident(f) => {
+                        let f = f.clone();
+                        self.plan_fn(&f, &c.args, c.span, hoist)
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -2335,8 +3673,10 @@ impl<'r> Inliner<'r, '_> {
         if let Some(plan) = plan {
             let Expr::Call(c) = e.take() else { unreachable!() };
             let Callee::Expr(callee) = c.callee else { unreachable!() };
-            let Expr::Member(m) = unparen_owned(*callee) else { unreachable!() };
-            let recv = plan.class.is_none().then(|| *m.obj);
+            let recv = match unparen_owned(*callee) {
+                Expr::Member(m) => plan.class.is_none().then_some(*m.obj),
+                _ => None,
+            };
             let args = c.args.into_iter().map(|a| *a.expr).collect();
             *e = self.expand(recv, args, plan, hoist);
             return true;
@@ -2389,7 +3729,18 @@ impl VisitMut for Inliner<'_, '_> {
         let saved_pending = std::mem::take(&mut self.pending);
         let saved_lets = std::mem::take(&mut self.lets);
         let mut out = Vec::with_capacity(stmts.len());
-        for mut s in stmts.drain(..) {
+        // `const a = …, b = …` as one declaration each: each one's call starts its statement.
+        let split: Vec<Stmt> = stmts
+            .drain(..)
+            .flat_map(|s| match s {
+                Stmt::Decl(Decl::Var(v)) if v.decls.len() > 1 && v.kind != VarDeclKind::Var => {
+                    let VarDecl { span, ctxt, kind, decls, .. } = *v;
+                    decls.into_iter().map(|d| Stmt::Decl(Decl::Var(Box::new(VarDecl { span, ctxt, kind, declare: false, decls: vec![d] })))).collect::<Vec<_>>()
+                }
+                s => vec![s],
+            })
+            .collect();
+        for mut s in split {
             self.stmt(&mut s);
             if !self.lets.is_empty() {
                 out.push(lets_stmt(std::mem::take(&mut self.lets)));
@@ -2487,10 +3838,15 @@ impl VisitMut for Inliner<'_, '_> {
         if let Some(sc) = &mut c.super_class {
             sc.visit_mut_with(self);
         }
+        let is_struct = self.reg.class_at(pos).is_some();
+        let saved_dead = self.dead;
         for m in &mut c.body {
             if top {
                 self.site.member = member_site(m);
             }
+            self.dead = saved_dead
+                || (is_struct
+                    && matches!(m, ClassMember::Method(mm) if matches!(&mm.key, PropName::Ident(n) if !self.g.used.contains(&n.sym))));
             match m {
                 ClassMember::Constructor(k) => {
                     self.this = Some(pos);
@@ -2531,6 +3887,7 @@ impl VisitMut for Inliner<'_, '_> {
         if top {
             self.site.member = None;
         }
+        self.dead = saved_dead;
         self.this = saved_this;
         self.list = saved_list;
     }
@@ -2611,10 +3968,91 @@ enum ObjShape {
     Tuple(usize),
 }
 
+/// What the scalar replacement did, for the trial's count of the objects a site removes.
+#[derive(Default)]
+struct Gone {
+    /// The bindings whose objects it replaced (an alias is one too).
+    keys: HashSet<Key>,
+    /// Each one's field locals (a Mat4's array, a tuple itself when it dissolves).
+    parts: HashMap<Key, Vec<Key>>,
+    /// Those that dissolved only as two paths of their constructor (`new Vec3(v)`, `v` of no
+    /// known kind): they do not make a site past [`SMALL`] worth its size.
+    branchy: HashSet<Key>,
+}
+
+impl Gone {
+    /// The objects of `bindings` replaced, with those their fields held.
+    fn count(&self, bindings: &[Key]) -> usize {
+        let mut seen: HashSet<&Key> = HashSet::new();
+        let mut todo: Vec<&Key> = bindings.iter().filter(|b| self.keys.contains(*b) && !self.branchy.contains(*b)).collect();
+        while let Some(k) = todo.pop() {
+            if seen.insert(k) {
+                todo.extend(self.parts.get(k).into_iter().flatten().filter(|p| self.keys.contains(*p)));
+            }
+        }
+        seen.len()
+    }
+}
+
+#[derive(Clone)]
 enum Step {
     Temp(Ident, Expr),
     Eval(Expr),
     Store(usize, Expr),
+    /// Two paths on a test (a `?:` whose sides build the object unlike each other, a
+    /// constructor's `if` the arguments do not decide): each stores every field once.
+    Branch(Expr, Vec<Step>, Vec<Step>),
+}
+
+/// Every value the steps compute, branches included.
+fn step_values(steps: &[Step]) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    for s in steps {
+        match s {
+            Step::Temp(_, x) | Step::Eval(x) | Step::Store(_, x) => out.push(x),
+            Step::Branch(t, a, b) => {
+                out.push(t);
+                out.extend(step_values(a));
+                out.extend(step_values(b));
+            }
+        }
+    }
+    out
+}
+
+/// Every store of the steps, branches included.
+fn step_stores(steps: &[Step]) -> Vec<(usize, &Expr)> {
+    let mut out = Vec::new();
+    for s in steps {
+        match s {
+            Step::Store(fi, x) => out.push((*fi, x)),
+            Step::Branch(_, a, b) => {
+                out.extend(step_stores(a));
+                out.extend(step_stores(b));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn has_branch(steps: &[Step]) -> bool {
+    steps.iter().any(|s| matches!(s, Step::Branch(..)))
+}
+
+/// The steps as statements: a store the assignment of its local (`let`s declared before them),
+/// a branch an `if`.
+fn step_stmts(steps: Vec<Step>, locals: &[Ident]) -> Vec<Stmt> {
+    let block = |stmts: Vec<Stmt>| Box::new(Stmt::Block(BlockStmt { span: DUMMY_SP, ctxt: SyntaxContext::empty(), stmts }));
+    steps
+        .into_iter()
+        .map(|s| match s {
+            Step::Temp(id, x) => var_stmt(VarDeclKind::Const, BindingIdent { id, type_ann: None }, Some(x)),
+            Step::Eval(x) => expr_stmt(x),
+            Step::Store(fi, x) => expr_stmt(assign(&locals[fi], x)),
+            Step::Branch(t, a, b) => Stmt::If(IfStmt { span: DUMMY_SP, test: Box::new(t), cons: block(step_stmts(a, locals)), alt: Some(block(step_stmts(b, locals))) }),
+        })
+        .collect()
 }
 
 struct Dissolver<'r, 'f> {
@@ -2629,7 +4067,13 @@ struct Dissolver<'r, 'f> {
     site: Site,
     class_top: bool,
     /// The bindings whose objects it replaced (for the trial: `Record`).
-    gone: HashSet<Key>,
+    gone: Gone,
+    /// The model just made two paths of a constructor's `if`.
+    ctor_branched: bool,
+    /// A pass over a list that may be followed by another: what stays is noted by the last.
+    quiet: bool,
+    /// The bindings of a switch case's list another case reads.
+    shared: HashSet<Key>,
 }
 
 impl<'r> Dissolver<'r, '_> {
@@ -2671,7 +4115,13 @@ impl<'r> Dissolver<'r, '_> {
         let k = key(id);
         self.facts.temps.insert(k.clone());
         let know = self.know();
-        let (inst, num, int, tuple) = (know.inst(v), know.num(v), know.int(v), know.tuple(v));
+        let (inst, num, int, tuple, dense, prim) = (know.inst(v), know.num(v), know.int(v), know.tuple(v), know.dense(v), know.prim(v));
+        if dense {
+            self.facts.dense.insert(k.clone());
+        }
+        if prim {
+            self.facts.prims.insert(k.clone());
+        }
         if let Some(i) = inst {
             self.facts.inst.insert(k.clone(), i);
         }
@@ -2699,11 +4149,28 @@ impl<'r> Dissolver<'r, '_> {
                 (ObjShape::Struct(a), ObjShape::Struct(b)) if a == b => Some(ObjShape::Struct(a)),
                 _ => None,
             },
+            // What an inlined body with branches leaves (`(l = 1 / l, new C(…))`).
+            Expr::Seq(q) => match self.shape(q.exprs.last()?)? {
+                ObjShape::Struct(k) => Some(ObjShape::Struct(k)),
+                _ => None,
+            },
             Expr::Array(a) if !a.elems.is_empty() && a.elems.len() <= 16 && a.elems.iter().all(|e| matches!(e, Some(ExprOrSpread { spread: None, .. }))) => {
                 Some(ObjShape::Tuple(a.elems.len()))
             }
-            _ => None,
+            e => self.sealed_slice(e).map(|(_, t)| ObjShape::Tuple(t.elems.len())),
         }
+    }
+
+    /// `X.slice()` of a sealed tuple ([`Sealed`]): a copy of its elements.
+    fn sealed_slice(&self, e: &Expr) -> Option<(Ident, &'r Sealed)> {
+        let Expr::Call(c) = unparen(e) else { return None };
+        let Callee::Expr(callee) = &c.callee else { return None };
+        let Expr::Member(m) = unparen(callee) else { return None };
+        let (Expr::Ident(x), MemberProp::Ident(n)) = (unparen(&m.obj), &m.prop) else { return None };
+        if &*n.sym != "slice" || !c.args.is_empty() {
+            return None;
+        }
+        self.g.sealed.get(&key(x)).map(|t| (x.clone(), t))
     }
 
     fn label(&self, s: &ObjShape) -> String {
@@ -2744,13 +4211,20 @@ impl<'r> Dissolver<'r, '_> {
                 let cls = self.reg.classes.get(k)?;
                 self.run_ctor(cls, args, locals)
             }
+            (Expr::Seq(q), ObjShape::Struct(_)) => {
+                let (last, prefix) = q.exprs.split_last()?;
+                let mut steps: Vec<Step> = prefix.iter().filter(|x| !self.inert(x)).map(|x| Step::Eval((**x).clone())).collect();
+                steps.extend(self.model(last, shape, locals)?);
+                Some(steps)
+            }
             (Expr::Cond(c), ObjShape::Struct(_)) => {
                 let a = self.model(&c.cons, shape, locals)?;
                 let b = self.model(&c.alt, shape, locals)?;
                 let order = |s: &[Step]| s.iter().map(|x| if let Step::Store(i, _) = x { Some(*i) } else { None }).collect::<Option<Vec<_>>>();
-                let (oa, ob) = (order(&a)?, order(&b)?);
-                if oa != ob {
-                    return None;
+                match (order(&a), order(&b)) {
+                    (Some(oa), Some(ob)) if oa == ob => {}
+                    // Sides that build it unlike each other: two paths.
+                    _ => return Some(vec![Step::Branch((*c.test).clone(), a, b)]),
                 }
                 let mut steps = Vec::new();
                 let test = if self.stable(&c.test) {
@@ -2770,6 +4244,24 @@ impl<'r> Dissolver<'r, '_> {
             }
             (Expr::Array(a), ObjShape::Tuple(n)) if a.elems.len() == *n => {
                 a.elems.iter().enumerate().map(|(i, e)| Some(Step::Store(i, (*e.as_ref()?.expr).clone()))).collect()
+            }
+            (e, ObjShape::Tuple(n)) => {
+                let (x, t) = self.sealed_slice(e)?;
+                if t.elems.len() != *n {
+                    return None;
+                }
+                // Its elements as they are when it is copied: the literal's where none is written.
+                Some(
+                    t.elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let lit = matches!(v, Expr::Lit(Lit::Num(_)) | Expr::Lit(Lit::Bool(_)) | Expr::Lit(Lit::Null(_)) | Expr::Lit(Lit::Str(_)))
+                                || matches!(v, Expr::Unary(u) if u.op == UnaryOp::Minus && matches!(&*u.arg, Expr::Lit(Lit::Num(_))));
+                            Step::Store(i, if t.frozen && lit { v.clone() } else { index(Expr::Ident(x.clone()), i as u32) })
+                        })
+                        .collect(),
+                )
             }
             _ => None,
         }
@@ -2812,7 +4304,7 @@ impl<'r> Dissolver<'r, '_> {
             }
         }
         // The fields' initialisers, before the parameters' defaults (a base class's order).
-        let mut stored = vec![false; cls.fields.len()];
+        let mut stored: Vec<bool> = vec![false; cls.fields.len()];
         for (fi, x) in &cls.field_inits {
             if has_this(x) || stored[*fi] {
                 return None;
@@ -2843,8 +4335,8 @@ impl<'r> Dissolver<'r, '_> {
             };
             env.insert(p.id.clone(), val);
         }
-        self.walk(stmts, &mut env, &mut steps, &mut stored, cls, locals)?;
-        stored.iter().all(|s| *s).then(|| self.defer_args(steps, &arg_temps))
+        let returned = self.walk(stmts, &mut env, &mut steps, &mut stored, cls, locals, true)?;
+        (returned || stored.iter().all(|s| *s)).then(|| self.defer_args(steps, &arg_temps))
     }
 
     /// An argument's temp read once, as the whole value of a field, stores the argument itself
@@ -2858,10 +4350,8 @@ impl<'r> Dissolver<'r, '_> {
                 *self.0.entry(key(id)).or_default() += 1;
             }
         }
-        for s in &steps {
-            match s {
-                Step::Temp(_, x) | Step::Eval(x) | Step::Store(_, x) => x.visit_with(&mut Count(&mut uses)),
-            }
+        for x in step_values(&steps) {
+            x.visit_with(&mut Count(&mut uses));
         }
         let mut out = Vec::with_capacity(steps.len());
         let mut queue: std::collections::VecDeque<(Ident, Expr)> = Default::default();
@@ -2940,9 +4430,13 @@ impl<'r> Dissolver<'r, '_> {
         Some(x)
     }
 
-    /// `Some(true)` when the path returned.
-    fn walk(&mut self, stmts: &[Stmt], env: &mut HashMap<Key, Expr>, steps: &mut Vec<Step>, stored: &mut [bool], cls: &'r Class, locals: &[Ident]) -> Option<bool> {
-        for s in stmts {
+    /// Runs the constructor's statements; `Some(true)` when the path returned (every field stored
+    /// on it, checked there). An `if` the arguments decide takes its branch; another is two paths
+    /// ([`Step::Branch`]) that either both go on, having stored the same fields, or, in the body's
+    /// own list (`top`), one returns and the statements after the `if` are the other's.
+    #[allow(clippy::too_many_arguments)]
+    fn walk(&mut self, stmts: &[Stmt], env: &mut HashMap<Key, Expr>, steps: &mut Vec<Step>, stored: &mut Vec<bool>, cls: &'r Class, locals: &[Ident], top: bool) -> Option<bool> {
+        for (i, s) in stmts.iter().enumerate() {
             match s {
                 Stmt::Empty(_) => {}
                 Stmt::Expr(es) => {
@@ -2969,22 +4463,69 @@ impl<'r> Dissolver<'r, '_> {
                     let v = self.ctor_value(&es.expr, env, stored, cls, locals)?;
                     steps.push(Step::Eval(v));
                 }
-                Stmt::If(i) => {
-                    let t = self.ctor_value(&i.test, env, stored, cls, locals)?;
-                    let taken = self.know().test(&t)?;
-                    let branch = if taken { Some(&*i.cons) } else { i.alt.as_deref() };
-                    if let Some(b) = branch {
-                        if self.walk(std::slice::from_ref(b), env, steps, stored, cls, locals)? {
+                Stmt::If(f) => {
+                    let t = self.ctor_value(&f.test, env, stored, cls, locals)?;
+                    if let Some(taken) = self.know().test(&t) {
+                        let branch = if taken { Some(&*f.cons) } else { f.alt.as_deref() };
+                        if let Some(b) = branch {
+                            if self.walk(std::slice::from_ref(b), env, steps, stored, cls, locals, false)? {
+                                return Some(true);
+                            }
+                        }
+                        continue;
+                    }
+                    if !on("ctor-branch") {
+                        return None;
+                    }
+                    self.ctor_branched = true;
+                    let rest = &stmts[i + 1..];
+                    let path = |me: &mut Self, s: Option<&Stmt>| -> Option<(Vec<Step>, Vec<bool>, bool)> {
+                        let (mut st, mut sd, mut en) = (Vec::new(), stored.clone(), env.clone());
+                        let returned = match s {
+                            Some(s) => me.walk(std::slice::from_ref(s), &mut en, &mut st, &mut sd, cls, locals, false)?,
+                            None => false,
+                        };
+                        Some((st, sd, returned))
+                    };
+                    let (mut sa, mut da, ra) = path(self, Some(&f.cons))?;
+                    let (mut sb, mut db, rb) = path(self, f.alt.as_deref())?;
+                    match (ra, rb) {
+                        (false, false) => {
+                            if da != db {
+                                return None;
+                            }
+                            *stored = da;
+                            steps.push(Step::Branch(t, sa, sb));
+                        }
+                        (true, true) => {
+                            steps.push(Step::Branch(t, sa, sb));
+                            return Some(true);
+                        }
+                        _ if !top => return None,
+                        (true, false) => {
+                            let mut en = env.clone();
+                            if !self.walk(rest, &mut en, &mut sb, &mut db, cls, locals, true)? && !db.iter().all(|s| *s) {
+                                return None;
+                            }
+                            steps.push(Step::Branch(t, sa, sb));
+                            return Some(true);
+                        }
+                        (false, true) => {
+                            let mut en = env.clone();
+                            if !self.walk(rest, &mut en, &mut sa, &mut da, cls, locals, true)? && !da.iter().all(|s| *s) {
+                                return None;
+                            }
+                            steps.push(Step::Branch(t, sa, sb));
                             return Some(true);
                         }
                     }
                 }
                 Stmt::Block(b) => {
-                    if self.walk(&b.stmts, env, steps, stored, cls, locals)? {
+                    if self.walk(&b.stmts, env, steps, stored, cls, locals, false)? {
                         return Some(true);
                     }
                 }
-                Stmt::Return(r) if r.arg.is_none() => return Some(true),
+                Stmt::Return(r) if r.arg.is_none() => return stored.iter().all(|s| *s).then_some(true),
                 Stmt::Decl(Decl::Var(v)) if v.kind == VarDeclKind::Const => {
                     for d in &v.decls {
                         let Pat::Ident(b) = &d.name else { return None };
@@ -3012,24 +4553,36 @@ impl<'r> Dissolver<'r, '_> {
         let placeholders: Vec<Ident> = locals.iter().map(|l| fresh(&l.sym)).collect();
         let steps = self.model(init, shape, &placeholders)?;
         let reads = |e: &Expr, ls: &[Ident]| ls.iter().any(|l| refers(e, &key(l)));
-        let value = |s: &Step| match s {
-            Step::Temp(_, x) | Step::Eval(x) | Step::Store(_, x) => x.clone(),
-        };
-        if steps.iter().any(|s| reads(&value(s), &placeholders)) {
+        if step_values(&steps).iter().any(|x| reads(x, &placeholders)) {
             return None;
         }
-        if !steps.iter().any(|s| reads(&value(s), locals)) {
+        if !step_values(&steps).iter().any(|x| reads(x, locals)) {
             return Some(steps);
         }
+        self.defer_stores(steps, locals)
+    }
+
+    /// The steps with every value computed into a temp before the locals are assigned (in each
+    /// branch, at its end); `None` where a step follows a branch (it could read a local the branch
+    /// assigned).
+    fn defer_stores(&mut self, steps: Vec<Step>, locals: &[Ident]) -> Option<Vec<Step>> {
         let mut out = Vec::new();
         let mut stores = Vec::new();
-        for s in steps {
+        let n = steps.len();
+        for (i, s) in steps.into_iter().enumerate() {
             match s {
                 Step::Store(fi, x) => {
                     let t = fresh(&format!("{}_new", locals[fi].sym));
                     self.note(&t, &x);
                     out.push(Step::Temp(t.clone(), x));
                     stores.push(Step::Store(fi, Expr::Ident(t)));
+                }
+                Step::Branch(t, a, b) => {
+                    if i + 1 != n {
+                        return None;
+                    }
+                    let (a, b) = (self.defer_stores(a, locals)?, self.defer_stores(b, locals)?);
+                    out.push(Step::Branch(t, a, b));
                 }
                 other => out.push(other),
             }
@@ -3066,7 +4619,16 @@ impl<'r> Dissolver<'r, '_> {
     }
 
     fn stayed(&mut self, label: &str, why: &str) {
-        self.stats.stayed.push((self.site.clone(), format!("{label}: {why}")));
+        if !self.quiet {
+            self.stats.stayed.push((self.site.clone(), format!("{label}: {why}")));
+        }
+    }
+
+    fn stayed_at(&mut self, label: &str, why: &str, e: &Expr) {
+        if !self.quiet {
+            sites_log(&format!("STAYED {label}: {why}: {}", show(e)));
+        }
+        self.stayed(label, why);
     }
 
     fn list(&mut self, stmts: &mut Vec<Stmt>) {
@@ -3086,11 +4648,27 @@ impl<'r> Dissolver<'r, '_> {
             }
             i += 1;
         }
+        // Until nothing more dissolves (an object passed to a constructor that dissolved after it
+        // is a field read now), then once more to note why the others stay.
+        self.quiet = true;
+        loop {
+            let mut changed = false;
+            let mut i = 0;
+            while i < stmts.len() {
+                match self.try_dissolve(stmts, i) {
+                    Some(()) => changed = true,
+                    None => i += 1,
+                }
+            }
+            if !changed || !on("retry") {
+                break;
+            }
+        }
+        self.quiet = false;
         let mut i = 0;
         while i < stmts.len() {
-            match self.try_dissolve(stmts, i) {
-                Some(()) => {}
-                None => i += 1,
+            if self.try_dissolve(stmts, i).is_none() {
+                i += 1;
             }
         }
     }
@@ -3108,9 +4686,8 @@ impl<'r> Dissolver<'r, '_> {
         let k = key(&b.id);
         let shape = self.shape(&init)?;
         let label = self.label(&shape);
-        // A function declaration of the block that reads it may run before anything of it.
-        if stmts[i + 1..].iter().any(|s| matches!(s, Stmt::Decl(Decl::Fn(f)) if refers(f, &k))) {
-            self.stayed(&label, "read by a function declaration of its block");
+        if self.shared.contains(&k) {
+            self.stayed_at(&label, "read by another case of its switch", &init);
             return None;
         }
         let fields: Vec<Field> = match &shape {
@@ -3127,57 +4704,91 @@ impl<'r> Dissolver<'r, '_> {
                 self.facts.ints.insert(key(l));
             }
         }
-        let mut uses = Uses::new(&k, &shape, self.reg);
+        let mut assigned = Targets::default();
+        for s in &stmts[i + 1..] {
+            s.visit_with(&mut assigned);
+        }
+        let once = std::mem::take(&mut self.facts.once);
+        let mut uses = Uses::new(&k, &shape, self.reg, &assigned.0, &once);
         let mut p = None;
+        // The uses before the statement it escapes in (what dissolving it there gains).
+        let mut gain = 0;
         for (j, s) in stmts.iter().enumerate().skip(i + 1) {
+            let before = uses.reads + uses.writes.len() + uses.reassigns.len();
             s.visit_with(&mut uses);
             if uses.escape.is_some() {
                 p = Some(j);
+                gain = before;
                 break;
             }
         }
-        let Some(steps) = self.model(&init, &shape, &locals) else {
-            self.stayed(&label, "its constructor is not modelled at this site");
+        let Uses { keys, escape, writes, reassigns, aliases, .. } = uses;
+        self.facts.once = once;
+        // A function declaration of the block that reads it (or another name of it) may run
+        // before anything of it, or after.
+        if stmts.iter().any(|s| matches!(s, Stmt::Decl(Decl::Fn(f)) if keys.iter().any(|k| refers(f, k)))) {
+            self.stayed_at(&label, "read by a function declaration of its block", &init);
+            return None;
+        }
+        // A `let` of chisel's that held it is read no more where it escapes.
+        if let Some(p) = p {
+            if aliases.iter().any(|a| a.once && stmts[p..].iter().any(|s| refers(s, &key(&a.id)))) {
+                self.stayed_at(&label, "another name of it is used where it escapes", &init);
+                return None;
+            }
+        }
+        self.ctor_branched = false;
+        let model = self.model(&init, &shape, &locals);
+        let branched = self.ctor_branched;
+        let Some(steps) = model else {
+            self.stayed_at(&label, "its constructor is not modelled at this site", &init);
             return None;
         };
+        // Two paths of a constructor are code the call did not have: a small constructor's only.
+        if branched && step_values(&steps).iter().map(|x| size(*x)).sum::<usize>() > PATHS {
+            self.stayed_at(&label, "its constructor takes two paths here, too big to write out", &init);
+            return None;
+        }
         // An i32 field keeps a value the engine would not change (`x | 0`).
         let int_ok = |know: &Know, fi: usize, v: &Expr| !fields[fi].int || know.int(v);
         {
             let know = self.know();
-            let stores_ok = steps.iter().all(|s| !matches!(s, Step::Store(fi, v) if !int_ok(&know, *fi, v)));
-            let writes_ok = uses.writes.iter().all(|(fi, op, v)| !fields[*fi].int || (*op == Some(AssignOp::Assign) && v.as_ref().is_some_and(|v| know.int(v))));
+            let stores_ok = step_stores(&steps).iter().all(|(fi, v)| int_ok(&know, *fi, v));
+            let writes_ok = writes.iter().all(|(fi, op, v)| !fields[*fi].int || (*op == Some(AssignOp::Assign) && v.as_ref().is_some_and(|v| know.int(v))));
             if !stores_ok || !writes_ok {
                 drop(know);
-                self.stayed(&label, "an i32 field gets a value not proved an int32");
+                self.stayed_at(&label, "an i32 field gets a value not proved an int32", &init);
                 return None;
             }
         }
-        for r in &uses.reassigns {
+        for r in &reassigns {
             let mut r = r.clone();
-            r.visit_mut_with(&mut FieldSub { key: &k, shape: &shape, reg: self.reg, locals: &locals });
+            r.visit_mut_with(&mut FieldSub { keys: &keys, shape: &shape, reg: self.reg, locals: &locals });
             let ok = match self.reassign(&r, &shape, &locals) {
                 Some(st) => {
                     let know = self.know();
-                    st.iter().all(|s| !matches!(s, Step::Store(fi, v) if !int_ok(&know, *fi, v)))
+                    step_stores(&st).iter().all(|(fi, v)| int_ok(&know, *fi, v))
                 }
                 None => false,
             };
             if !ok {
-                self.stayed(&label, "reassigned with a value not modelled");
+                self.stayed_at(&label, "reassigned with a value not modelled", &init);
                 return None;
             }
         }
         let mat = match p {
             Some(p) => {
-                if p == i + 1 || uses.reads + uses.writes.len() + uses.reassigns.len() == 0 {
-                    let why = uses.escape.unwrap_or("used as a value");
-                    self.stayed(&label, why);
+                // Built at once where nothing but other names of it comes first: no gain (and
+                // the declaration it leaves would be the same candidate again).
+                if p == i + 1 || gain == 0 {
+                    let why = escape.unwrap_or("used as a value");
+                    self.stayed_at(&label, why, &init);
                     return None;
                 }
                 match self.materialize(&shape, &locals) {
                     Some(m) => Some(m),
                     None => {
-                        self.stayed(&label, "no call of its constructor rebuilds it where it escapes");
+                        self.stayed_at(&label, "no call of its constructor rebuilds it where it escapes", &init);
                         return None;
                     }
                 }
@@ -3186,34 +4797,53 @@ impl<'r> Dissolver<'r, '_> {
         };
         // Commit.
         let end = p.unwrap_or(stmts.len());
-        let reassigned = !uses.reassigns.is_empty();
-        let written: HashSet<usize> = uses.writes.iter().map(|(fi, _, _)| *fi).collect();
+        let reassigned = !reassigns.is_empty();
+        let written: HashSet<usize> = writes.iter().map(|(fi, _, _)| *fi).collect();
         let mut decl = Vec::new();
-        for s in steps {
-            match s {
-                Step::Temp(id, x) => decl.push(var_stmt(VarDeclKind::Const, BindingIdent { id, type_ann: None }, Some(x))),
-                Step::Eval(x) => decl.push(expr_stmt(x)),
-                Step::Store(fi, x) => {
-                    if matches!(shape, ObjShape::Tuple(_)) && self.know().num(&x) {
-                        self.facts.nums.insert(key(&locals[fi]));
+        if has_branch(&steps) {
+            // The fields are assigned on each path: `let`s first.
+            decl.push(lets_stmt(locals.clone()));
+            decl.extend(step_stmts(steps, &locals));
+        } else {
+            for s in steps {
+                match s {
+                    Step::Temp(id, x) => decl.push(var_stmt(VarDeclKind::Const, BindingIdent { id, type_ann: None }, Some(x))),
+                    Step::Eval(x) => decl.push(expr_stmt(x)),
+                    Step::Store(fi, x) => {
+                        if matches!(shape, ObjShape::Tuple(_)) && !reassigned && !written.contains(&fi) && self.know().num(&x) {
+                            self.facts.nums.insert(key(&locals[fi]));
+                        }
+                        let k = if reassigned || written.contains(&fi) { VarDeclKind::Let } else { VarDeclKind::Const };
+                        decl.push(var_stmt(k, BindingIdent { id: locals[fi].clone(), type_ann: None }, Some(x)));
                     }
-                    let k = if reassigned || written.contains(&fi) { VarDeclKind::Let } else { VarDeclKind::Const };
-                    decl.push(var_stmt(k, BindingIdent { id: locals[fi].clone(), type_ann: None }, Some(x)));
+                    Step::Branch(..) => unreachable!(),
                 }
             }
         }
         let mut mid: Vec<Stmt> = stmts.drain(i + 1..end).collect();
+        let alias_keys: HashSet<Key> = aliases.iter().map(|a| key(&a.id)).collect();
         {
-            let mut rw = Rewrite { d: self, key: &k, shape: &shape, locals: &locals };
+            let mut rw = Rewrite { d: self, key: &k, keys: &keys, aliases: &alias_keys, shape: &shape, locals: &locals };
             rw.visit_mut_stmts(&mut mid);
         }
         let tail: Vec<Stmt> = stmts.drain(i + 1..).collect();
         stmts.truncate(i);
         stmts.extend(decl);
         stmts.extend(mid);
-        self.gone.insert(k.clone());
+        self.gone.keys.extend(keys.iter().cloned());
+        self.gone.parts.insert(k.clone(), locals.iter().map(key).collect());
+        if branched {
+            self.gone.branchy.extend(keys.iter().cloned());
+        }
         if let Some(m) = mat {
+            let name = b.id.clone();
             stmts.push(var_stmt(kind, b, Some(m)));
+            // Its other names of the list, the same object again.
+            for a in aliases.iter() {
+                if let Some(k) = a.top {
+                    stmts.push(var_stmt(k, BindingIdent { id: a.id.clone(), type_ann: None }, Some(Expr::Ident(name.clone()))));
+                }
+            }
             self.stats.materialized.push((self.site.clone(), label));
         } else {
             self.stats.dissolved.push((self.site.clone(), label));
@@ -3237,49 +4867,68 @@ impl Dissolver<'_, '_> {
                 self.facts.nums.contains(&k) || self.facts.temps.contains(&k) || self.reg.is_global(id, "NaN") || self.reg.is_global(id, "Infinity") || self.reg.is_global(id, "undefined")
             }
             Expr::Unary(u) => match u.op {
-                UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Tilde => know.num(&u.arg) && self.pure_value(&u.arg),
+                UnaryOp::Minus | UnaryOp::Plus | UnaryOp::Tilde => know.prim(&u.arg) && self.pure_value(&u.arg),
                 UnaryOp::Bang | UnaryOp::TypeOf | UnaryOp::Void => self.pure_value(&u.arg),
                 UnaryOp::Delete => false,
             },
             Expr::Bin(b) => match b.op {
                 BinaryOp::In | BinaryOp::InstanceOf => false,
                 BinaryOp::EqEqEq | BinaryOp::NotEqEq | BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::NullishCoalescing => self.pure_value(&b.left) && self.pure_value(&b.right),
-                _ => know.num(&b.left) && know.num(&b.right) && self.pure_value(&b.left) && self.pure_value(&b.right),
+                _ => know.prim(&b.left) && know.prim(&b.right) && self.pure_value(&b.left) && self.pure_value(&b.right),
             },
             Expr::Cond(c) => self.pure_value(&c.test) && self.pure_value(&c.cons) && self.pure_value(&c.alt),
+            // An element of an array declared `f64[]` held in a temp (TypeScript's word that it is
+            // an array): a number or undefined.
+            Expr::Member(m) if matches!(m.prop, MemberProp::Computed(_)) => {
+                matches!(unparen(&m.obj), Expr::Ident(id) if self.facts.temps.contains(&key(id))) && know.dense(&m.obj) && matches!(&m.prop, MemberProp::Computed(c) if matches!(unparen(&c.expr), Expr::Lit(Lit::Num(_))))
+            }
             Expr::Member(m) => matches!(&m.prop, MemberProp::Ident(_)) && matches!(unparen(&m.obj), Expr::Ident(_)) && know.inst(&m.obj).is_some_and(|i| i.fresh),
             _ => false,
         }
     }
 
     /// `new C(…).f`, the object read once for a field: the field's value, where the other fields'
-    /// values run no code (`(…, new C(…)).f` keeps what comes before).
+    /// values run no code (`(…, new C(…)).f` keeps what comes before, `(t ? new C(…) : new
+    /// C(…)).f` is `t ? … : …`).
     fn field_of_new(&mut self, e: &Expr) -> Option<Expr> {
         let Expr::Member(m) = e else { return None };
-        let (prefix, obj): (Vec<Expr>, &Expr) = match unparen(&m.obj) {
-            Expr::Seq(q) => (q.exprs[..q.exprs.len() - 1].iter().map(|x| (**x).clone()).collect(), q.exprs.last()?),
-            other => (Vec::new(), other),
-        };
-        let shape = self.shape(obj)?;
-        let fi = field_index(&shape, self.reg, &m.prop)?;
-        let locals: Vec<Ident> = self.names(&shape).iter().map(|n| fresh(n)).collect();
-        let steps = self.model(obj, &shape, &locals)?;
-        let mut value = None;
-        for st in steps {
-            let Step::Store(i, v) = st else { return None };
-            if locals.iter().any(|l| refers(&v, &key(l))) {
-                return None;
+        let (v, label) = self.field_value(&m.obj, &m.prop)?;
+        self.stats.dissolved.push((self.site.clone(), format!("{label} (read once for a field)")));
+        Some(v)
+    }
+
+    fn field_value(&mut self, obj: &Expr, prop: &MemberProp) -> Option<(Expr, String)> {
+        match unparen(obj) {
+            Expr::Seq(q) => {
+                let (last, prefix) = q.exprs.split_last()?;
+                let (v, label) = self.field_value(last, prop)?;
+                Some((seq(prefix.iter().map(|x| (**x).clone()).collect(), v), label))
             }
-            if i == fi {
-                value = Some(v);
-            } else if !self.pure_value(&v) {
-                return None;
+            Expr::Cond(c) => {
+                let (a, label) = self.field_value(&c.cons, prop)?;
+                let (b, _) = self.field_value(&c.alt, prop)?;
+                Some((cond((*c.test).clone(), a, b), label))
+            }
+            obj => {
+                let shape = self.shape(obj)?;
+                let fi = field_index(&shape, self.reg, prop)?;
+                let locals: Vec<Ident> = self.names(&shape).iter().map(|n| fresh(n)).collect();
+                let steps = self.model(obj, &shape, &locals)?;
+                let mut value = None;
+                for st in steps {
+                    let Step::Store(i, v) = st else { return None };
+                    if locals.iter().any(|l| refers(&v, &key(l))) {
+                        return None;
+                    }
+                    if i == fi {
+                        value = Some(v);
+                    } else if !self.pure_value(&v) {
+                        return None;
+                    }
+                }
+                Some((value?, self.label(&shape)))
             }
         }
-        let v = value?;
-        let label = self.label(&shape);
-        self.stats.dissolved.push((self.site.clone(), format!("{label} (read once for a field)")));
-        Some(seq(prefix, v))
     }
 }
 
@@ -3306,10 +4955,33 @@ impl VisitMut for Dissolver<'_, '_> {
         }
     }
 
-    fn visit_mut_switch_case(&mut self, c: &mut SwitchCase) {
-        c.test.visit_mut_with(self);
-        for s in c.cons.iter_mut() {
-            s.visit_mut_with(self);
+    fn visit_mut_switch_stmt(&mut self, sw: &mut SwitchStmt) {
+        sw.discriminant.visit_mut_with(self);
+        for c in &mut sw.cases {
+            c.test.visit_mut_with(self);
+            for s in c.cons.iter_mut() {
+                s.visit_mut_with(self);
+            }
+        }
+        // Each case's statements are a list of their own, but its declarations are the switch
+        // block's: one another case reads stays.
+        let seen: Vec<HashSet<Key>> = (0..sw.cases.len())
+            .map(|i| {
+                let mut declared = HashSet::new();
+                for s in &sw.cases[i].cons {
+                    if let Stmt::Decl(Decl::Var(v)) = s {
+                        for d in &v.decls {
+                            d.name.visit_with(&mut PatIds(&mut declared));
+                        }
+                    }
+                }
+                declared.into_iter().filter(|k| sw.cases.iter().enumerate().any(|(j, c)| j != i && c.cons.iter().any(|s| refers(s, k)))).collect()
+            })
+            .collect();
+        for (c, seen) in sw.cases.iter_mut().zip(seen) {
+            let saved = std::mem::replace(&mut self.shared, seen);
+            self.list(&mut c.cons);
+            self.shared = saved;
         }
     }
 
@@ -3355,27 +5027,69 @@ impl VisitMut for Dissolver<'_, '_> {
     }
 }
 
+/// A binding that is the candidate's object under another name: `const e = d` (or a `let` nothing
+/// assigns again), or a `let` of chisel's that holds an inlined body's `const` assigned once in a
+/// comma expression (`(a = d, a[0])`).
+struct Alias {
+    id: Ident,
+    /// Declared by a statement of the candidate's own list: declared again after the object
+    /// where it is built.
+    top: Option<VarDeclKind>,
+    once: bool,
+}
+
 /// The uses of a candidate in the statements after it, up to its first escape.
 struct Uses<'a> {
-    key: &'a Key,
+    /// The candidate's binding and its aliases.
+    keys: HashSet<Key>,
+    main: Key,
     shape: &'a ObjShape,
     reg: &'a Registry,
+    /// The bindings assigned after the candidate (a `let` that is one is no alias).
+    assigned: &'a HashSet<Key>,
+    once: &'a HashSet<Key>,
     depth: usize,
+    /// Statements entered: 0 at the candidate's own list.
+    nest: usize,
+    kinds: Vec<VarDeclKind>,
+    /// Visiting a declaration that is a statement of the candidate's own list.
+    top_decl: bool,
+    /// Visiting a declaration that is a statement (not a loop's head).
+    decl_stmt: bool,
     reason: &'static str,
     escape: Option<&'static str>,
     reads: usize,
     /// Field, operator (`None`: `++` / `--`), value.
     writes: Vec<(usize, Option<AssignOp>, Option<Expr>)>,
     reassigns: Vec<Expr>,
+    aliases: Vec<Alias>,
 }
 
 impl<'a> Uses<'a> {
-    fn new(key: &'a Key, shape: &'a ObjShape, reg: &'a Registry) -> Uses<'a> {
-        Uses { key, shape, reg, depth: 0, reason: "used as a value", escape: None, reads: 0, writes: Vec::new(), reassigns: Vec::new() }
+    fn new(key: &Key, shape: &'a ObjShape, reg: &'a Registry, assigned: &'a HashSet<Key>, once: &'a HashSet<Key>) -> Uses<'a> {
+        Uses {
+            keys: [key.clone()].into_iter().collect(),
+            main: key.clone(),
+            shape,
+            reg,
+            assigned,
+            once,
+            depth: 0,
+            nest: 0,
+            kinds: Vec::new(),
+            top_decl: false,
+            decl_stmt: false,
+            reason: "used as a value",
+            escape: None,
+            reads: 0,
+            writes: Vec::new(),
+            reassigns: Vec::new(),
+            aliases: Vec::new(),
+        }
     }
 
     fn is_b(&self, e: &Expr) -> bool {
-        is_ident(e, self.key)
+        matches!(unparen(e), Expr::Ident(id) if self.keys.contains(&key(id)))
     }
 
     fn field_of(&self, p: &MemberProp) -> Option<usize> {
@@ -3386,6 +5100,18 @@ impl<'a> Uses<'a> {
         let saved = std::mem::replace(&mut self.reason, reason);
         f(self);
         self.reason = saved;
+    }
+
+    /// `a = d`, `a` a `let` of chisel's assigned once: an alias.
+    fn once_alias(&mut self, e: &Expr) -> bool {
+        let Expr::Assign(a) = unparen(e) else { return false };
+        let AssignTarget::Simple(SimpleAssignTarget::Ident(b)) = &a.left else { return false };
+        if a.op != AssignOp::Assign || self.depth > 0 || !self.once.contains(&key(&b.id)) || !self.is_b(&a.right) || !on("alias") {
+            return false;
+        }
+        self.keys.insert(key(&b.id));
+        self.aliases.push(Alias { id: b.id.clone(), top: None, once: true });
+        true
     }
 }
 
@@ -3423,23 +5149,55 @@ impl Visit for Uses<'_> {
         if self.depth == 0 {
             if let Stmt::Expr(es) = s {
                 match unparen(&es.expr) {
-                    Expr::Assign(a) if a.op == AssignOp::Assign && matches!(&a.left, AssignTarget::Simple(SimpleAssignTarget::Ident(b)) if key(&b.id) == *self.key) => {
+                    Expr::Assign(a) if a.op == AssignOp::Assign && matches!(&a.left, AssignTarget::Simple(SimpleAssignTarget::Ident(b)) if key(&b.id) == self.main) => {
+                        // Another object in it while a name still holds the old one: not one object.
+                        if !self.aliases.is_empty() {
+                            self.escape = Some("reassigned while another name holds it");
+                            return;
+                        }
                         self.reassigns.push((*a.right).clone());
                         a.right.visit_with(self);
                         return;
                     }
                     e if self.is_b(e) => return,
+                    e if self.once_alias(e) => return,
                     _ => {}
                 }
             }
         }
+        let saved = std::mem::replace(&mut self.top_decl, self.nest == 0 && matches!(s, Stmt::Decl(_)));
+        let saved_decl = std::mem::replace(&mut self.decl_stmt, matches!(s, Stmt::Decl(_)));
+        self.nest += 1;
         match s {
             Stmt::Return(r) => self.with("returned", |u| r.visit_children_with(u)),
             Stmt::Throw(t) => self.with("thrown", |u| t.visit_children_with(u)),
             _ => self.with("used as a value", |u| s.visit_children_with(u)),
         }
+        self.nest -= 1;
+        self.top_decl = saved;
+        self.decl_stmt = saved_decl;
+    }
+    fn visit_var_decl(&mut self, v: &VarDecl) {
+        self.kinds.push(v.kind);
+        v.visit_children_with(self);
+        self.kinds.pop();
     }
     fn visit_var_declarator(&mut self, d: &VarDeclarator) {
+        if self.depth == 0 && self.escape.is_none() {
+            if let (Pat::Ident(b), Some(init)) = (&d.name, &d.init) {
+                let kind = self.kinds.last().copied();
+                let fixed = match kind {
+                    Some(VarDeclKind::Const) => true,
+                    Some(VarDeclKind::Let) => !self.assigned.contains(&key(&b.id)),
+                    _ => false,
+                };
+                if fixed && self.decl_stmt && self.is_b(init) && on("alias") {
+                    self.keys.insert(key(&b.id));
+                    self.aliases.push(Alias { id: b.id.clone(), top: self.top_decl.then(|| kind.unwrap()), once: false });
+                    return;
+                }
+            }
+        }
         self.with("aliased", |u| d.visit_children_with(u));
     }
     fn visit_expr(&mut self, e: &Expr) {
@@ -3447,8 +5205,17 @@ impl Visit for Uses<'_> {
             return;
         }
         match e {
-            Expr::Ident(id) if key(id) == *self.key => {
+            Expr::Ident(id) if self.keys.contains(&key(id)) => {
                 self.escape = Some(if self.depth > 0 { "captured by a closure" } else { self.reason });
+            }
+            Expr::Seq(q) => {
+                let n = q.exprs.len();
+                for (i, x) in q.exprs.iter().enumerate() {
+                    if i + 1 < n && self.once_alias(x) {
+                        continue;
+                    }
+                    x.visit_with(self);
+                }
             }
             Expr::Member(m) if self.is_b(&m.obj) => {
                 if self.depth > 0 {
@@ -3472,16 +5239,16 @@ impl Visit for Uses<'_> {
                         self.escape = Some("captured by a closure");
                         return;
                     }
-                    match (self.field_of(&m.prop), self.shape) {
-                        (Some(fi), ObjShape::Struct(_)) => self.writes.push((fi, Some(a.op), Some((*a.right).clone()))),
-                        _ => {
+                    match self.field_of(&m.prop) {
+                        Some(fi) => self.writes.push((fi, Some(a.op), Some((*a.right).clone()))),
+                        None => {
                             self.escape = Some("an element or a member written");
                             return;
                         }
                     }
                     a.right.visit_with(self);
                 }
-                AssignTarget::Simple(SimpleAssignTarget::Ident(b)) if key(&b.id) == *self.key => {
+                AssignTarget::Simple(SimpleAssignTarget::Ident(b)) if self.keys.contains(&key(&b.id)) => {
                     self.escape = Some("reassigned inside an expression");
                 }
                 _ => self.with("stored into a field, an element or a variable", |u| a.visit_children_with(u)),
@@ -3492,9 +5259,9 @@ impl Visit for Uses<'_> {
                         self.escape = Some("captured by a closure");
                         return;
                     }
-                    match (self.field_of(&m.prop), self.shape) {
-                        (Some(fi), ObjShape::Struct(_)) => self.writes.push((fi, None, None)),
-                        _ => self.escape = Some("an element or a member written"),
+                    match self.field_of(&m.prop) {
+                        Some(fi) => self.writes.push((fi, None, None)),
+                        None => self.escape = Some("an element or a member written"),
                     }
                 }
                 _ => up.visit_children_with(self),
@@ -3504,6 +5271,9 @@ impl Visit for Uses<'_> {
                 self.with("used as a value", |u| c.callee.visit_with(u));
             }
             Expr::New(n) => self.with("passed to a constructor", |u| n.visit_children_with(u)),
+            Expr::Unary(u) if u.op == UnaryOp::Delete && matches!(unparen(&u.arg), Expr::Member(m) if self.is_b(&m.obj)) => {
+                self.escape = Some("a member deleted");
+            }
             Expr::Array(_) | Expr::Object(_) => self.with("stored into an array or an object literal", |u| e.visit_children_with(u)),
             Expr::Bin(_) | Expr::Unary(_) | Expr::Tpl(_) => self.with("an operation on the object itself", |u| e.visit_children_with(u)),
             _ => e.visit_children_with(self),
@@ -3511,8 +5281,21 @@ impl Visit for Uses<'_> {
     }
     fn visit_prop(&mut self, p: &Prop) {
         if let Prop::Shorthand(id) = p {
-            if key(id) == *self.key {
+            if self.keys.contains(&key(id)) {
                 self.escape = Some("stored into an array or an object literal");
+                return;
+            }
+        }
+        p.visit_children_with(self);
+    }
+    // A field or an element written by a destructuring pattern.
+    fn visit_pat(&mut self, p: &Pat) {
+        if self.escape.is_some() {
+            return;
+        }
+        if let Pat::Expr(e) = p {
+            if matches!(unparen(e), Expr::Member(m) if self.is_b(&m.obj)) {
+                self.escape = Some("written by a destructuring pattern");
                 return;
             }
         }
@@ -3520,19 +5303,25 @@ impl Visit for Uses<'_> {
     }
 }
 
-/// A dissolved object's members as its locals.
+/// A dissolved object's members as its locals, under any of its names.
 struct FieldSub<'a> {
-    key: &'a Key,
+    keys: &'a HashSet<Key>,
     shape: &'a ObjShape,
     reg: &'a Registry,
     locals: &'a [Ident],
+}
+
+impl FieldSub<'_> {
+    fn is_b(&self, e: &Expr) -> bool {
+        matches!(unparen(e), Expr::Ident(id) if self.keys.contains(&key(id)))
+    }
 }
 
 impl VisitMut for FieldSub<'_> {
     fn visit_mut_expr(&mut self, e: &mut Expr) {
         e.visit_mut_children_with(self);
         if let Expr::Member(m) = e {
-            if is_ident(&m.obj, self.key) {
+            if self.is_b(&m.obj) {
                 if let Some(fi) = field_index(self.shape, self.reg, &m.prop) {
                     let mut id = self.locals[fi].clone();
                     id.span = m.span;
@@ -3544,7 +5333,7 @@ impl VisitMut for FieldSub<'_> {
     fn visit_mut_simple_assign_target(&mut self, t: &mut SimpleAssignTarget) {
         t.visit_mut_children_with(self);
         if let SimpleAssignTarget::Member(m) = t {
-            if is_ident(&m.obj, self.key) {
+            if self.is_b(&m.obj) {
                 if let Some(fi) = field_index(self.shape, self.reg, &m.prop) {
                     *t = SimpleAssignTarget::Ident(BindingIdent { id: self.locals[fi].clone(), type_ann: None });
                 }
@@ -3553,17 +5342,27 @@ impl VisitMut for FieldSub<'_> {
     }
 }
 
-/// The statements between a dissolved object's declaration and its escape, made its locals'.
+/// The statements between a dissolved object's declaration and its escape, made its locals'
+/// (its aliases' declarations and assignments gone).
 struct Rewrite<'a, 'r, 'f> {
     d: &'a mut Dissolver<'r, 'f>,
     key: &'a Key,
+    keys: &'a HashSet<Key>,
+    aliases: &'a HashSet<Key>,
     shape: &'a ObjShape,
     locals: &'a [Ident],
 }
 
 impl Rewrite<'_, '_, '_> {
     fn sub(&self) -> FieldSub<'_> {
-        FieldSub { key: self.key, shape: self.shape, reg: self.d.reg, locals: self.locals }
+        FieldSub { keys: self.keys, shape: self.shape, reg: self.d.reg, locals: self.locals }
+    }
+
+    /// `a = d` of an alias.
+    fn alias_assign(&self, e: &Expr) -> bool {
+        matches!(unparen(e), Expr::Assign(a) if a.op == AssignOp::Assign
+            && matches!(&a.left, AssignTarget::Simple(SimpleAssignTarget::Ident(b)) if self.aliases.contains(&key(&b.id)))
+            && matches!(unparen(&a.right), Expr::Ident(id) if self.keys.contains(&key(id))))
     }
 }
 
@@ -3572,7 +5371,7 @@ impl VisitMut for Rewrite<'_, '_, '_> {
         let mut out = Vec::with_capacity(stmts.len());
         for mut s in stmts.drain(..) {
             if let Stmt::Expr(es) = &mut s {
-                if is_ident(&es.expr, self.key) {
+                if matches!(unparen(&es.expr), Expr::Ident(id) if self.keys.contains(&key(id))) || self.alias_assign(&es.expr) {
                     continue;
                 }
                 if let Expr::Assign(a) = unparen_mut(&mut es.expr) {
@@ -3580,15 +5379,17 @@ impl VisitMut for Rewrite<'_, '_, '_> {
                         let mut r = (*a.right).clone();
                         r.visit_mut_with(&mut self.sub());
                         let steps = self.d.reassign(&r, self.shape, self.locals).expect("a reassignment modelled before");
-                        for st in steps {
-                            match st {
-                                Step::Temp(id, x) => out.push(var_stmt(VarDeclKind::Const, BindingIdent { id, type_ann: None }, Some(x))),
-                                Step::Eval(x) => out.push(expr_stmt(x)),
-                                Step::Store(fi, x) => out.push(expr_stmt(assign(&self.locals[fi], x))),
-                            }
-                        }
+                        out.extend(step_stmts(steps, self.locals));
                         continue;
                     }
+                }
+            }
+            if let Stmt::Decl(Decl::Var(v)) = &mut s {
+                let keys = self.keys;
+                let aliases = self.aliases;
+                v.decls.retain(|d| !matches!((&d.name, d.init.as_deref().map(unparen)), (Pat::Ident(b), Some(Expr::Ident(id))) if aliases.contains(&key(&b.id)) && keys.contains(&key(id))));
+                if v.decls.is_empty() {
+                    continue;
                 }
             }
             s.visit_mut_with(self);
@@ -3604,11 +5405,50 @@ impl VisitMut for Rewrite<'_, '_, '_> {
         }
     }
     fn visit_mut_expr(&mut self, e: &mut Expr) {
+        if let Expr::Seq(q) = e {
+            let n = q.exprs.len();
+            let mut i = 0;
+            q.exprs.retain(|x| {
+                i += 1;
+                i == n || !self.alias_assign(x)
+            });
+            if q.exprs.len() == 1 {
+                *e = *q.exprs.pop().unwrap();
+            }
+        }
         e.visit_mut_with(&mut self.sub());
     }
     fn visit_mut_simple_assign_target(&mut self, t: &mut SimpleAssignTarget) {
         t.visit_mut_with(&mut self.sub());
     }
+}
+
+/// A line of the sites' log (`CHISEL_INLINE_SITES`).
+fn sites_log(line: &str) {
+    if let Some(p) = std::env::var_os("CHISEL_INLINE_SITES") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = std::io::Write::write_all(&mut f, format!("{line}
+").as_bytes());
+        }
+    }
+}
+
+/// An expression's code, for the sites' log.
+fn show(e: &Expr) -> String {
+    use swc_core::common::sync::Lrc;
+    use swc_core::ecma::codegen::text_writer::JsWriter;
+    use swc_core::ecma::codegen::{Config, Emitter};
+    let cm: Lrc<swc_core::common::SourceMap> = Default::default();
+    let module = Module { span: DUMMY_SP, body: vec![ModuleItem::Stmt(expr_stmt(e.clone()))], shebang: None };
+    let mut buf = Vec::new();
+    {
+        let writer = JsWriter::new(cm.clone(), "
+", &mut buf, None);
+        let mut em = Emitter { cfg: Config::default().with_minify(true), cm, comments: None, wr: writer };
+        let _ = em.emit_module(&module);
+    }
+    let s = String::from_utf8_lossy(&buf).to_string();
+    if s.len() > 300 { format!("{}…", &s[..s.char_indices().nth(300).map_or(s.len(), |(i, _)| i)]) } else { s }
 }
 
 // ---- what is left ------------------------------------------------------------------------------
@@ -3703,12 +5543,12 @@ impl Visit for Preds<'_> {
 /// tree-shaking): `legacy` is schema 1's Vec3 class. The bindings left holding an instance of a
 /// struct class the engine is handed become its predictions (`Types::predicted`).
 pub fn run(graph: &mut ModuleGraph, legacy: Option<Key>) -> Stats {
-    let reg = Registry::build(graph, legacy.as_ref());
+    let g = Global::scan(graph);
+    let reg = Registry::build(graph, legacy.as_ref(), &g);
     let mut stats = Stats { classes: reg.classes.iter().map(|(k, c)| (k.clone(), c.name.clone())).collect(), ..Default::default() };
     if reg.classes.is_empty() {
         return stats;
     }
-    let g = Global::scan(graph);
     let mut preds = Vec::new();
     let ModuleGraph { modules, types, .. } = graph;
     for (mid, m) in modules.iter_mut().enumerate() {
@@ -3719,7 +5559,14 @@ pub fn run(graph: &mut ModuleGraph, legacy: Option<Key>) -> Stats {
         let mut copy = m.module.clone();
         let mut trial = Stats::default();
         let (records, gone, _) = pass(&reg, &g, &mut copy, types, &mut trial, None, site.clone(), top);
-        let useful: HashSet<SiteKey> = records.into_iter().filter(|r| r.field_read || r.bindings.iter().any(|b| gone.contains(b))).map(|r| r.key).collect();
+        // The sites an object dissolved at, with how many (a site met twice, in a body inlined
+        // at two places, counts the objects of both).
+        let mut useful: HashMap<SiteKey, Trial> = HashMap::new();
+        for r in records {
+            let t = useful.entry(r.key).or_default();
+            t.removed += gone.count(&r.bindings) + r.field_read;
+            t.expanded = t.expanded.max(r.expanded);
+        }
         let module = &mut m.module;
         let facts = pass(&reg, &g, module, types, &mut stats, Some(&useful), site, top).2;
         let mut p = Preds { reg: &reg, facts: &facts, structs: &types.structs, out: Vec::new() };
@@ -3736,7 +5583,7 @@ pub fn run(graph: &mut ModuleGraph, legacy: Option<Key>) -> Stats {
 /// final one: the trial's records, the bindings whose objects dissolved, what is known of the
 /// module's bindings.
 #[allow(clippy::too_many_arguments)]
-fn pass(reg: &Registry, g: &Global, module: &mut Module, types: &Types, stats: &mut Stats, useful: Option<&HashSet<SiteKey>>, site: Site, top: SyntaxContext) -> (Vec<Record>, HashSet<Key>, Facts) {
+fn pass(reg: &Registry, g: &Global, module: &mut Module, types: &Types, stats: &mut Stats, useful: Option<&HashMap<SiteKey, Trial>>, site: Site, top: SyntaxContext) -> (Vec<Record>, Gone, Facts) {
     let mut facts = Facts::of(module, reg, types);
     module.visit_mut_with(&mut BlockIfy);
     let records = {
@@ -3760,12 +5607,17 @@ fn pass(reg: &Registry, g: &Global, module: &mut Module, types: &Types, stats: &
             class_top: false,
             top,
             counter: 0,
+            stable: Vec::new(),
+            dead: false,
+            recv_of: Vec::new(),
+            field_of: None,
+            mutable: HashSet::new(),
         };
         module.visit_mut_with(&mut inl);
         inl.records
     };
     let gone = {
-        let mut dis = Dissolver { reg, g, facts: &mut facts, stats, this: None, method_this: None, assigned: HashSet::new(), site, class_top: false, gone: HashSet::new() };
+        let mut dis = Dissolver { reg, g, facts: &mut facts, stats, this: None, method_this: None, assigned: HashSet::new(), site, class_top: false, gone: Gone::default(), ctor_branched: false, quiet: false, shared: HashSet::new() };
         module.visit_mut_with(&mut dis);
         dis.gone
     };

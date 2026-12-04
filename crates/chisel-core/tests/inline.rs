@@ -110,16 +110,22 @@ let s = 0\nfor (let i = 0; i < 50; i++) s += f(i * 0.37)\nconsole.log(P(s))\n"
 
 #[test]
 fn a_method_that_is_not_inlinable_stays_a_call() {
-    // `project` has an `if`: a call, its receiver an object. `length` is a straight line, inlined;
-    // `angle` too, but it is past the size inlined everywhere and removes no object here (its
-    // receiver escapes into `project`): a call.
-    let main = format!("{PRINT}function f(k: number): number {{\n  const v = new Vec3(k, 1, 2)\n  return v.project([0, 1, 0]).y + v.length() + v.angle([1, 0, 0])\n}}\nconsole.log(P(f(3)), P(f(-0.5)))\n");
+    // `equals` returns from inside a loop: a call, its receiver an object. `length` is a straight
+    // line, inlined; `angle` too, but it is past the size inlined everywhere and removes no
+    // object here (its receiver escapes into `equals`): a call.
+    let main = format!(
+        "{PRINT}function f(k: number): string {{
+  const m = Mat4.fromTranslation([k, 1, 2])
+  const v = new Vec3(k, 1, 2)
+  return [m.equals(Mat4.identity()) ? 1 : 0, v.length(), v.angle([1, 0, 0]), (v as any).x].map(P).join()
+}}
+console.log(f(3), f(0))
+"
+    );
     let code = exact(&main);
     let f = function(&code, "f");
-    assert!(f.contains(".project("), "{f}");
-    assert!(f.contains("new Vec3"), "the receiver of a call stays an object:\n{f}");
+    assert!(f.contains(".equals("), "{f}");
     assert!(!f.contains(".length("), "{f}");
-    assert!(f.contains(".angle("), "{f}");
 }
 
 #[test]
@@ -132,7 +138,8 @@ function f(k: number): string {{\n  const a = new Vec3(k, 2, 3), b = new Vec3(4,
   const m = new Vec3((at(\"1\"), 1), (at(\"2\"), 2), (at(\"3\"), 3)).lerp((at(\"to\"), a), (at(\"t\"), 0.5))\n\
   const o = a.rotateX((at(\"rad\"), 0.25))\n\
   const w = (at(\"cond\"), k > 0) ? a.add((at(\"yes\"), b)) : b.sub((at(\"no\"), a))\n\
-  return [r.x, r.y, r.z, t.x, t.y, t.z, m.x, m.y, m.z, o.x, o.y, o.z, w.x].map(P).join()\n}}\n\
+  const u = a.scaleAndAdd([(at(\"first\"), k), 1, 1], b.scale((at(\"second\"), 2)).x)\n\
+  return [r.x, r.y, r.z, t.x, t.y, t.z, m.x, m.y, m.z, o.x, o.y, o.z, w.x, u.y].map(P).join()\n}}\n\
 console.log(f(1.5), f(-2), log.join())\n"
     );
     let code = exact(&main);
@@ -178,7 +185,8 @@ console.log(keep[0] instanceof Vec3, P(keep[0].x), P(keep[0].y), o.h.v === o.b, 
     let code = exact(&main);
     let f = function(&code, "f");
     // Dissolved until the escape: the writes before it are a local's.
-    assert!(f.contains("a_x += 1") && f.contains("sink(a)") && f.contains("a.y = 5"), "{f}");
+    // `sink` is inlined (it takes a struct instance): its `keep.push(a)` is the escape.
+    assert!(f.contains("a_x += 1") && f.contains("keep.push(a)") && f.contains("a.y = 5"), "{f}");
     assert!(f.contains("b_y *= 2") && f.contains("c_z -= 1") && f.contains("t_y = t_y * 3"), "{f}");
     assert_eq!(f.matches("new Vec3").count(), 7, "each escaping object is built once:\n{f}");
 }
@@ -264,6 +272,544 @@ function f(k: number): string {{\n  const a = new Cell(k | 0, k)\n  a.i = a.i + 
     let f = function(&code, "f");
     assert!(f.contains("a_i"), "an int32 stored in it: dissolved\n{f}");
     assert!(f.contains("new Cell(k * 2"), "`k * 2` is no int32 for certain: an object\n{f}");
+}
+
+#[test]
+fn a_method_with_branches_is_one_expression_and_its_result_dissolves() {
+    // `project`, `Quat.normalize`, `invert`, `fromAxisAngle` return early; `slerp` assigns in
+    // branches that both go on. Each is inlined, its result's fields assigned on every path.
+    let main = format!(
+        "{PRINT}function f(k: number): string {{\n\
+  const v = new Vec3(k, 2, 3)\n  const p = v.project([0, k > 1 ? 1 : 0, 0])\n\
+  const q = new Quat(k - 1, 0, 0, k - 1).normalize()\n  const i = new Quat(k, 0, 1, 0).invert()\n\
+  const r = Quat.fromAxisAngle([0, k > 0 ? 1 : 0, 0], k)\n  const s = q.slerp(r, 0.25)\n\
+  const t = (k > 0 ? new Vec3(k, 0, 0) : new Vec3(0, 0, 0)).normalize().x\n\
+  return [p.x, p.y, q.x, q.w, i.x, i.w, r.y, r.w, s.x, s.w, t].map(P).join()\n}}\n\
+console.log(f(2), f(1), f(0), f(-0.5))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    for call in [".project(", ".normalize(", ".invert(", ".fromAxisAngle(", ".slerp("] {
+        assert!(!f.contains(call), "{call} is still a call:\n{f}");
+    }
+    assert!(!f.contains("new Quat") && !f.contains("new Vec3"), "nothing is built:\n{f}");
+}
+
+#[test]
+fn a_switch_whose_cases_return_is_a_chain_of_tests() {
+    // A literal discriminant takes its case only (`fromEuler`'s default order, "ZXY"); another is a
+    // chain of `===` tests in the cases' order, cases with no statements of their own grouped with
+    // the next one's.
+    let main = format!(
+        "{PRINT}class D implements Struct {{\n  x: f64\n  y: f64\n  constructor(x: number, y: number) {{ this.x = x; this.y = y }}\n\
+  static of(n: string, k: number): D {{\n    switch (n) {{\n      case \"x\": return new D(k, 0)\n      case \"y\":\n      case \"up\": return new D(0, k)\n      default: return new D(-k, -k)\n    }}\n  }}\n}}\n\
+function f(k: number, n: string): string {{\n\
+  const a = Quat.fromEuler(k * 10, 20, 30)\n  const b = Quat.fromEuler(k, 2, 3, \"ZXY\")\n  const d = D.of(n, k)\n  const e = D.of(\"up\", k)\n\
+  return [a.x, a.w, b.y, b.z, d.x, d.y, e.y].map(P).join()\n}}\n\
+for (const n of [\"x\", \"y\", \"up\", \"z\"]) console.log(f(1.5, n), f(-2, n))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(!f.contains(".fromEuler(") && !f.contains("D.of("), "{f}");
+    assert!(!f.contains("new D") && !f.contains("new Quat"), "nothing is built:\n{f}");
+    assert!(f.contains("n === \"x\"") && f.contains("n === \"y\" || n === \"up\""), "a chain of tests:\n{f}");
+}
+
+#[test]
+fn a_loop_is_inlined_where_the_call_starts_its_statement() {
+    let main = format!(
+        "{PRINT}class Acc implements Struct {{\n  x: f64\n  constructor(x: number) {{ this.x = x }}\n\
+  sum(n: number): number {{ let s = 0\n    for (let i = 0; i < n; i++) s += this.x * i\n    return s }}\n}}\n\
+function f(k: number): string {{\n  const m = new Mat4()\n  m.set([k, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])\n\
+  const a = new Acc(k)\n  const s0 = a.sum(0), s1 = a.sum(1), s5 = a.sum(5)\n  const t = k > 1 ? a.sum(3) : 0\n\
+  return [m.m[0], m.m[15], s0, s1, s5, t].map(P).join()\n}}\nconsole.log(f(2), f(0.5))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(!f.contains(".set("), "{f}");
+    // In a branch of `?:` the loop has no statement to be in: a call.
+    assert_eq!(f.matches(".sum(").count(), 1, "{f}");
+}
+
+#[test]
+fn a_function_that_returns_a_struct_is_inlined_and_its_object_dissolves() {
+    let main = format!(
+        "{PRINT}function dir(a: Vec3, b: Vec3) {{ return b.sub(a).normalize() }}\nconst mk = (x: number) => new Vec3(x, x * 2, x * 3)\n\
+let swap = (x: number) => new Vec3(x, 0, 0)\nfunction later(x: number) {{ return new Vec3(0, x, 0) }}\n\
+function f(k: number): string {{\n  const d = dir(new Vec3(k, 0, 0), new Vec3(0, k, 1))\n  const m = mk(k).add(d)\n  const s = swap(k)\n  const l = later(k)\n\
+  return [d.x, d.y, m.z, s.x, l.y].map(P).join()\n}}\nconsole.log(f(1), f(-2))\nswap = (x: number) => new Vec3(-x, 0, 0)\nconsole.log(f(3))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(!f.contains("dir(") && !f.contains("mk("), "{f}");
+    assert!(!f.contains("new Vec3(k"), "the objects dissolve:\n{f}");
+    // A binding that is reassigned: its call stays.
+    assert!(f.contains("swap(k)"), "{f}");
+}
+
+#[test]
+fn an_alias_is_the_same_object_under_another_name() {
+    let main = format!(
+        "{PRINT}const keep: any[] = []\nfunction f(k: number): string {{\n\
+  const d = new Vec3(k, 4, 4)\n  const e = d\n  e.x = e.x + d.y\n  d.z = 7\n  let g = e\n  g.y = g.z * 2\n\
+  const n = new Vec3(k, 1, 1)\n  const o = n\n  o.x = 5\n  keep.push(n)\n  o.y = 6\n\
+  let w = new Vec3(k, 2, 2)\n  const u = w\n  w = new Vec3(1, 1, 1)\n  u.x = 3\n\
+  return [d.x, d.y, d.z, e.x, g.y, keep[keep.length - 1] === o ? 1 : 0, n.y, w.x, u.x].map(P).join()\n}}\nconsole.log(f(1), f(-2))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(f.contains("d_x") && !f.contains("const e = d"), "`e` and `g` are `d`:\n{f}");
+    // Built once where it escapes, its other name declared again after it.
+    assert!(f.contains("const o = n"), "{f}");
+}
+
+#[test]
+fn a_mat4_chain_dissolves_whole() {
+    // `p.mul(m).m[8]`: four products, nothing built; `a.mul(b).mul(c)`: one array, the result's.
+    let main = format!(
+        "{PRINT}function f(k: number): string {{\n  const p = Mat4.fromTranslation([k, 1, 2]), m = Mat4.fromScale(k + 1)\n  return P(p.mul(m).m[8])\n}}\n\
+function g(k: number): string {{\n  const a = Mat4.fromTranslation([k, 1, 2]), b = Mat4.fromScale(2), c = Mat4.fromTranslation([0, k, 0])\n\
+  const r = a.mul(b).mul(c)\n  return r.m.map(P).join()\n}}\nconsole.log(f(1), f(-2), f(0.5), g(1), g(-3))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(!f.contains("new Mat4") && !f.contains(".mul(") && !f.contains(".slice()"), "{f}");
+    assert_eq!(f.matches(" * ").count(), 4 + 12, "four products (and the scale's twelve):\n{f}");
+    let g = function(&code, "g");
+    assert!(!g.contains("new Mat4") && !g.contains(".mul("), "{g}");
+}
+
+#[test]
+fn a_tuple_written_by_index_and_a_sealed_tuple_copied_dissolve() {
+    // `T` is only read, copied and measured: `T.slice()` is its elements. `W`'s elements are
+    // written: a copy reads them as they are. `E` and `S` escape (an element, a shorthand
+    // property): their copies stay copies.
+    let main = format!(
+        "{PRINT}const T = [1, 2, 3]\nconst W = [4, 5, 6]\nconst E = [7, 8, 9]\nconst keep: any[] = [E]\nconst S = [1, 1, 1]\nconst holder = {{ S }}\n\
+function f(k: number): string {{\n  const t = [k, 2 * k, 3]\n  t[1] = t[0] + 1\n  t[2] += k\n  const c = T.slice()\n  c[0] = k\n  W[1] = k\n  const w = W.slice()\n  const e = E.slice()\n\
+  holder.S.length = 1\n  const s = S.slice()\n\
+  return [t[0], t[1], t[2], c[0], c[1], T.length, w[1], w[2], e[0], s.length, s[2] ?? -1].map(P).join()\n}}\nconsole.log(f(1), f(-2.5))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(!f.contains("T.slice()") && !f.contains("W.slice()"), "{f}");
+    assert!(f.contains("W[1]") && f.contains("E.slice()") && f.contains("S.slice()"), "{f}");
+}
+
+/// The new forms under randomized values: branches taken both ways (zero axes and quaternions),
+/// a switch on a value, aliases written through both names, loops of 0, 1 and many iterations,
+/// Mat4 chains compared element by element, a both-paths constructor.
+#[test]
+fn randomized_new_forms_are_bit_identical() {
+    let main = format!(
+        "{PRINT}let seed = 11\nconst rnd = (): number => {{ seed = (seed * 16807) % 2147483647; return (seed / 2147483647) * 20 - 10 }}\n\
+const out: string[] = []\nconst p = (x: number): void => {{ out.push(P(x)) }}\n\
+class Acc implements Struct {{\n  x: f64\n  constructor(x: number) {{ this.x = x }}\n  sum(n: number): number {{ let s = 0\n    for (let i = 0; i < n; i++) s += this.x * i\n    return s }}\n}}\n\
+const ORDERS: any[] = [\"XYZ\", \"YXZ\", \"ZXY\", \"ZYX\", \"YZX\", \"XZY\"]\n\
+function dir(a: Vec3, b: Vec3) {{ return b.sub(a).normalize() }}\n\
+for (let i = 0; i < 150; i++) {{\n\
+  const z = i % 3 === 0 ? 0 : 1, s = rnd()\n\
+  const a = new Vec3(rnd() * z, rnd(), rnd() * z), b = new Vec3(rnd(), rnd() * z, rnd())\n\
+  const q = Quat.fromAxisAngle([a.x, 0, a.z], s)\n  p(q.x); p(q.y); p(q.z); p(q.w)\n\
+  const n = new Quat(q.x * z, 0, q.z * z, q.w * z).normalize()\n  p(n.x); p(n.w)\n\
+  const iv = new Quat(a.x, a.y * z, 0, 0).invert()\n  p(iv.x); p(iv.y); p(iv.w)\n\
+  const pr = a.project([b.x * z, b.y * z, 0])\n  p(pr.x); p(pr.y); p(pr.z)\n\
+  const sl = q.slerp(n, 0.3)\n  p(sl.x); p(sl.w)\n\
+  const e = Quat.fromEuler(s * 10, a.y, b.z, ORDERS[i % 6])\n  p(e.x); p(e.y); p(e.z); p(e.w)\n\
+  const d = dir(a, b)\n  p(d.x); p(d.y); p(d.z)\n\
+  const al = new Vec3(s, 1, 2)\n  const bl = al\n  bl.x = bl.x * 2 + al.y\n  al.z = bl.x - 1\n  p(al.x); p(bl.z)\n\
+  const acc = new Acc(s)\n  const s0 = acc.sum(0)\n  const s1 = acc.sum(1)\n  const sn = acc.sum(i % 7)\n  p(s0); p(s1); p(sn)\n\
+  const m1 = Mat4.fromTranslation([a.x, a.y, a.z]), m2 = Mat4.fromScale(s), m3 = Mat4.fromTranslation([b.x, 0, b.z])\n\
+  const r = m1.mul(m2).mul(m3)\n  for (let j = 0; j < 16; j++) p(r.m[j])\n  p(m1.mul(m3).m[13])\n\
+  const rot = Mat4.identity().rotate(s, [a.x, 0, a.z])\n  for (let j = 0; j < 16; j++) p(rot.m[j])\n\
+  const arr = i % 2 === 0 ? [a.x, a.y, a.z] : (a.x as any)\n  const v = new Vec3(arr)\n  p(v.x); p(v.y); p(v.z)\n\
+}}\nconsole.log(out.length, out.join(\" \"))\n"
+    );
+    let code = exact(&main);
+    if let Some(out) = node(&code) {
+        let n: usize = out.split(' ').next().unwrap().parse().unwrap();
+        assert!(n >= 9000, "{n} values");
+    }
+}
+
+#[test]
+fn an_object_of_a_switch_case_dissolves_unless_another_case_reads_it() {
+    let main = format!(
+        "{PRINT}function f(k: number, n: number): number {{\n  switch (n) {{\n\
+    case 0:\n      const v = new Vec3(k, 1, 2)\n      v.x += 1\n      return v.dot([1, 1, 1])\n\
+    case 1:\n      const w = new Vec3(k, 2, 3)\n      return w.length()\n\
+    case 2:\n      const u = new Vec3(k, 0, 0)\n      u.y = 1\n\
+    // falls through\n    case 3:\n      return n === 2 ? u.x + u.y : -1\n\
+    default:\n      return 0\n  }}\n}}\nconsole.log([0, 1, 2, 4].map((n) => P(f(1.5, n))).join(), P(f(-2, 0)))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(f.contains("v_x") && f.contains("w_x"), "{f}");
+    assert!(f.contains("new Vec3(k, 0, 0)"), "`u` is read by the next case:\n{f}");
+}
+
+/// Programs a review of this pass found it changing (each run with the pass and without, as
+/// every test here): a loop head that assigns a parameter, an alias in a loop head or read by a
+/// function declaration, a named function expression, an argument taken in place after a
+/// binding it changes or as a callee, a switch's empty case before `default` and its
+/// discriminant assigned in a test, a test decided from a parameter the body reassigns, sealed
+/// tuples written by patterns or `delete`, a parameter the body assigns, a body's local
+/// assigned in an argument, a default and a later argument, a null receiver, a template
+/// literal's conversions, destructuring writes, a function declaration before the object.
+#[test]
+fn the_cases_a_review_found_are_exact() {
+    const CASES: &[&str] = &[
+        r#"// a parameter assigned by a for-of / for-in head in an inlined loop
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  last(a: number, arr: number[]): number {
+    for (a of arr) { }
+    return a + this.x
+  }
+  key(k: string, o: object): string {
+    for (k in o) { }
+    return k + this.y
+  }
+}
+function f(): string {
+  const p = new P(1, 2)
+  let y = 5
+  const r = p.last(y, [7, 8])
+  const s = p.last(5, [10])
+  let z = "z"
+  const t = p.key(z, { q: 1 })
+  return [r, y, s, t, z].join()
+}
+console.log(f())
+"#,
+        r#"// alias declared in a for-loop head
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+}
+function f(k: number): string {
+  const d = new P(k, 5)
+  for (let e = d; e.x < 3; e.x++) { e.y += 1 }
+  return d.x + "," + d.y
+}
+console.log(f(0), f(4))
+"#,
+        r#"// an alias read by a function declaration of the block, called before the declaration
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+}
+function f(k: number): string {
+  const d = new P(k, 2)
+  const e = d
+  e.x = 5
+  const r = g()
+  return r + "," + d.x
+  function g(): number { return e.x + e.y }
+}
+console.log(f(1))
+"#,
+        r#"// a named function expression bound to a const: its own name inside its body
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+}
+const fact = function g(n: number): P {
+  if (n <= 0) return new P(1, 1)
+  const r = g(n - 1)
+  return new P(r.x * n, r.y)
+}
+const tag = function h(n: number): P { return new P(typeof h === "function" ? n : -1, 0) }
+function f(n: number): string {
+  const p = fact(n)
+  const q = tag(n)
+  return p.x + "," + p.y + "," + q.x
+}
+console.log(f(0), f(3))
+"#,
+        r#"// in-place argument read after a module binding the argument changes
+const log: string[] = []
+let G = 0
+function bump(): number { G = 5; log.push("bump"); return 1 }
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+}
+function mk(n: number): P { return new P(G, n) }
+function f(): string {
+  const p = mk(bump())
+  return p.x + "," + p.y
+}
+console.log(f(), log.join())
+"#,
+        r#"// an in-place argument that lands in callee position: a member keeps its receiver as `this`
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  apply(fn: (n: number) => number): number { return fn(this.x) }
+}
+function mapX(p: P, fn: (n: number) => number): P { return new P(fn(p.x), p.y) }
+const o = { k: 2, f(this: any, n: number): number { return this === undefined ? -1 : n * this.k } }
+function f(): string {
+  const p = new P(3, 4)
+  const a = p.apply(o.f)
+  const q = mapX(p, o.f)
+  return a + "," + q.x + "," + q.y
+}
+console.log(f())
+"#,
+        r#"// switch: an empty case with a side-effect test falling into default
+const log: string[] = []
+function tick(): number { log.push("tick"); return 7 }
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  pick(k: number): number {
+    switch (k) {
+      case 1: return this.x
+      case tick():
+      default: return this.y
+    }
+  }
+}
+function f(k: number): string {
+  const p = new P(1, 2)
+  return String(p.pick(k))
+}
+console.log(f(5), f(1), f(7), log.join())
+"#,
+        r#"// switch on a parameter the case tests assign
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  sel(n: number): number {
+    switch (n) {
+      case (n = 5, 1): return this.x
+      case 5: return this.y
+    }
+    return n
+  }
+}
+function f(n: number): string {
+  const p = new P(10, 20)
+  return String(p.sel(n))
+}
+console.log(f(7), f(1), f(5))
+"#,
+        r#"// a test decided from the argument's kind after the body reassigned the parameter
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  m(a: number | undefined): number {
+    if (a! < 0) a = undefined
+    return a === undefined ? this.x : a
+  }
+  n(a: number | number[]): number {
+    if (a === 0) a = [7]
+    if (typeof a === "number") return a + this.y
+    return a[0]
+  }
+}
+function f(k: number): string {
+  const p = new P(10, 20)
+  return String(p.m(k)) + "," + String(p.n(k))
+}
+console.log(f(-1), f(0), f(3))
+"#,
+        r#"// sealed tuple written through a destructuring target
+const T = [1, 2, 3]
+function g(): string {
+  [T[0]] = [9]
+  const a = T.slice()
+  return a[0] + "," + a[1] + "," + a[2]
+}
+console.log(g())
+"#,
+        r#"// sealed tuple written by for-of head / object pattern
+const T = [1, 2, 3]
+function g(): string {
+  for (T[1] of [7]) {}
+  ;({ k: T[2] } = { k: 8 })
+  const a = T.slice()
+  return a[0] + "," + a[1] + "," + a[2]
+}
+console.log(g())
+"#,
+        r#"// sealed tuple element deleted
+const T = [1, 2, 3]
+function g(): string {
+  delete (T as any)[0]
+  const a = T.slice()
+  return String(a[0]) + "," + a[1]
+}
+console.log(g())
+"#,
+        r#"// a parameter the body assigns, at a call that starts its statement
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  dbl(a: number): number { a = a * 2; return a + this.x }
+  cl(a: number): number { if (a < 0) a = 0; return a + this.x }
+}
+function f(k: number): string {
+  const p = new P(10, 20)
+  const r = p.dbl(-1)
+  const s = p.cl(-5)
+  return r + "," + s
+}
+console.log(f(3))
+"#,
+        r#"// a body's local passed to an inlined call whose later argument assigns it
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  add2(a: number, b: number): number { return a * 10 + b }
+  m(): number { let t = this.x; return this.add2(t, (t = 5, 1)) }
+  k(a: number): number { return this.add2(a, (a = 7, 2)) }
+}
+function f(): string {
+  const p = new P(1, 2)
+  return p.m() + "," + p.k(3)
+}
+console.log(f())
+"#,
+        r#"// default parameter before an argument with effects (default runs code)
+const log: string[] = []
+function d(): number { log.push("default"); return 1 }
+function e(): number { log.push("arg2"); return 2 }
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  m(a: number = d(), b: number): P { return new P(a + this.x, b + this.y) }
+}
+function f(u: number | undefined): string {
+  const p = new P(1, 2)
+  const q = p.m(u, e())
+  return q.x + "," + q.y + " " + log.join()
+}
+console.log(f(undefined))
+"#,
+        r#"// null receiver: the field read is on a branch not taken
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  m(a: number): number { if (a > 0) return a; return this.x }
+}
+function f(p: P, a: number): string {
+  try { return String(p.m(a)) } catch (e) { return "E " + (e as any).constructor.name }
+}
+console.log(f(new P(1, 2), 3), f(null as any, 3), f(null as any, -1))
+"#,
+        r#"// null receiver: the same in a straight-line body (pre-existing form)
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  m(a: number): number { return a > 0 ? a : this.x }
+  n(a: number): number { return a * 2 }
+}
+function f(p: P, a: number): string {
+  try { return String(p.m(a)) } catch (e) { return "E " + (e as any).constructor.name }
+}
+function g(p: P, a: number): string {
+  try { return String(p.n(a)) } catch (e) { return "E " + (e as any).constructor.name }
+}
+console.log(f(new P(1, 2), 3), f(null as any, 3), g(null as any, 3))
+"#,
+        r#"// null receiver: the field read only in a test decided by kinds
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  m(a: number): number { if (typeof this.x === "number") return a; return -1 }
+}
+function f(p: P, a: number): string {
+  try { return String(p.m(a)) } catch (e) { return "E " + (e as any).constructor.name }
+}
+console.log(f(new P(1, 2), 3), f(null as any, 3))
+"#,
+        r#"// null receiver: effects of the inlined body before its first field read
+const log: string[] = []
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  loopy(n: number): number {
+    let s = 0
+    while (s < n) { log.push("loop"); s++ }
+    return s + this.x
+  }
+  line(n: number): number { log.push("line"); return n + this.x }
+}
+function f(p: P): string {
+  try { const r = p.loopy(2); return String(r) } catch (e) { return "E " + (e as any).constructor.name }
+}
+function g(p: P): string {
+  try { const r = p.line(2); return String(r) } catch (e) { return "E " + (e as any).constructor.name }
+}
+console.log(f(null as any), g(null as any), log.join())
+"#,
+        r#"// hoisted statements run before a template literal converts an earlier substitution
+const log: string[] = []
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  loopy(n: number): number {
+    let s = 0
+    while (s < n) { log.push("loop"); s++ }
+    return s + this.x
+  }
+}
+function f(o: object): string {
+  const p = new P(1, 2)
+  const r = `${o}${p.loopy(1)}`
+  return r
+}
+console.log(f({ toString() { log.push("ts"); return "o" } }), log.join())
+"#,
+        r#"// template literal: a temp of a straight-line body hoisted past an earlier substitution's ToString
+const log: string[] = []
+function mk(n: number): number { log.push("mk"); return n }
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+  twice(n: number): number { return n * n + n + this.x }
+}
+function f(o: object): string {
+  const p = new P(1, 2)
+  return `${o}${p.twice(mk(3))}`
+}
+console.log(f({ toString() { log.push("ts"); return "o" } }), log.join())
+"#,
+        r#"// field written through a destructuring target
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+}
+function f(k: number): string {
+  const v = new P(k, 2)
+  ;[v.x, v.y] = [v.y, v.x]
+  const a = [k, 5, 6]
+  ;[a[0], a[2]] = [a[2], a[0]]
+  return v.x + "," + v.y + "," + a[0] + "," + a[2]
+}
+console.log(f(1))
+"#,
+        r#"// a function declaration before the object reads it (hoisted, called after)
+class P implements Struct {
+  x: f64; y: f64
+  constructor(x: number, y: number) { this.x = x; this.y = y }
+}
+function f(k: number): string {
+  function g(): number { return d.x + d.y }
+  const d = new P(k, 2)
+  d.x = 5
+  return g() + "," + d.x
+}
+console.log(f(1))
+"#,
+    ];
+    for main in CASES {
+        exact(main);
+    }
 }
 
 /// The bit-exact validation of the old chain fusion, over the inliner: randomized values through

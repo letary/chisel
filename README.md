@@ -49,41 +49,60 @@ ordinary program, the same expressions in the same order (`inline.rs`):
 
 - **Inlining.** `recv.m(args)` on a known instance (`new C(...)`, `this` in `C`'s methods, a binding,
   a result, a field or an array's elements declared exactly `C`, a local a fixpoint proves holds
-  one, the result of a method that builds one) becomes the method's body when the body is a straight
-  line: `const` / `let` declarations and expression statements, one `return` at its end, no closure,
-  `arguments`, `super`, private name, `delete`, `yield` or `await`, and no recursion. The receiver and
-  each argument are evaluated once, in order, receiver first: one that is not inert (a literal,
-  `this`, a binding nothing can change meanwhile) goes into a temp, a `const` before the statement
-  where the call is the first thing the statement evaluates, else a `let` assigned in a comma
-  expression at the call's place (a loop's test, a branch of `?:`). Defaults apply as JS applies
-  them. Getters and static members follow the same rule (`Vec3.up`, `m.position`); setters do not.
+  one, the result of a method or a function that builds one) becomes the method's body: a straight
+  line; branches and early returns (`if`, a `switch` whose cases return), made one expression of
+  `?:` and `,` from the first statement that holds a `return` (an `if` that returns on one side
+  takes the code after it on the other, so nothing is written twice; a `switch` is a chain of `===`
+  tests in its cases' order); or loops and other statements before the first `return`, where the
+  call starts its statement. No closure, `arguments`, `super`, private name, `delete`, `var`, label,
+  `yield` or `await`, and no recursion. A test the arguments decide (their kinds, literals
+  compared) takes its branch only: `Quat.fromEuler(x, y, z)` is its default order's case. The
+  receiver and each argument are evaluated once, in order, receiver first: one that is not inert
+  (a literal, `this`, a binding nothing can change meanwhile) goes into a temp, a `const` before the
+  statement where everything the statement evaluates before it is inert, else a `let` assigned in a
+  comma expression at the call's place (a loop's test, a branch of `?:`); a parameter read once, as
+  the first thing its body evaluates, takes its argument in place. Defaults run after every
+  argument, as in JS. A receiver that may be null throws where the call looked the method up: the
+  body's first effect is a read of its field, or the inlined code reads the method's name off it
+  first. Getters, static members and top-level functions whose binding never changes (where they
+  concern a struct: `fromArray`, an author's `dir(a, b)`) follow the same rules; setters do not.
 - **The `*Like` helpers** are recognised by form, `(p) => p.F ?? p[N]`: on a known instance with a
   field `F` a call folds to `p.F`, on an array literal to `p[N]`, on anything else (a tuple held in a
   variable, a `Float32Array`) it stays the call, which computes what it did.
-- **Scalar replacement.** A `const` / `let` initialised with `new C(...)` (or a `?:` of two, or an array
-  literal) whose constructor is modelled at that site (run on what is known of its arguments:
-  `typeof x === "number"`, `x === undefined` and truthiness decided from their kinds, each field
-  stored once on every path) and whose object does not escape is never built: its fields are locals,
-  a write a local's assignment, `v = new C(...)` assignments of the locals, under any control flow.
-  An escape (passed to a call not inlined, returned, thrown, stored, aliased, captured by a closure,
-  any member that is no field) later in the block builds the object once, there, from the locals,
-  and it is the object from then on. An object read once for a field (`m.transformDirection(d).y`) is
-  that field's value.
-- **Size.** A body of at most 40 nodes is inlined everywhere (`Vec3.add` is 21, `cross` 40); a larger
-  one only at the sites where a trial pass finds an object dissolved thanks to it, and a body of
-  more than 120 (`Mat4.mul`: 354) at no more than two such sites per method.
+- **Scalar replacement.** A `const` / `let` initialised with `new C(...)` (or a `?:` of two, an array
+  literal, a sealed tuple's `.slice()`) whose constructor is modelled at that site (run on what is
+  known of its arguments; an `if` they do not decide is two paths where its values are small, the
+  fields then `let`s assigned on each, as for a `?:` whose sides build the object unlike each
+  other) and whose object does not escape is never built: its fields are locals, a write (an
+  element's by a constant index too) a local's assignment, `v = new C(...)` assignments of the
+  locals, under any control flow, in a switch case's statements too. Another name of it (`const e =
+  d`) is the same object. An escape (passed to a call not inlined, returned, thrown, stored,
+  captured by a closure, any member that is no field) later in the block builds the object once,
+  there, from the locals, and it is the object from then on. An object read once for a field
+  (`m.transformDirection(d).y`) is that field's value, and an array so read once by index its
+  element: `p.mul(m).m[8]` is four products. A module-level `const` array literal only ever read
+  or written by a constant index, measured or copied is *sealed*: `IDENTITY.slice()` is its
+  sixteen constants, so `new Mat4()` builds nothing and `a.mul(b).mul(c)` one array, the result's.
+- **Size.** A site is as big as what it adds once expanded (a trial pass inlines everything and
+  counts). At most 40 nodes it is inlined everywhere (`Vec3.add` is 21, `cross` 40); up to 120
+  only where an object dissolves thanks to it; beyond (`Mat4.mul`: 354) only where two do, at the
+  start of its statement, at no more than two such sites per method (the links of one chain count
+  once). On a real game (drift) the code grows 2.4 % in brotli over no inlining, its bytecode
+  2.6 % (2.5 % in brotli).
 
 The result is **bit-identical** on every engine: it is the same expressions substituted, never
 reassociated (`tests/inline.rs` runs each program with the pass and without, readable and minified,
-on node, among them 4,000 randomized values through every inlined method of the SDK's math). The
-locals that hold a dissolved object's fields are typed by the tsundere engine's own inference, and the
-bindings that stay objects keep their predictions. An inlined body keeps its spans: a position in it
-(the bytecode's debug section, the text's source map) is the method's line, in the caller's frame.
-TypeScript's declarations are trusted as the engine's predictions trust them: a declared `Vec3` is
-taken to hold one, and a receiver that is null where a declaration said otherwise throws the same
-`TypeError` at a field read instead of the method's lookup. On the vector benchmarks (1,000 bodies
-pulled toward a point, chains of `cross` / `add` / `normalize`) it makes 2.4–4.2x faster code on
-QuickJS and node without its JIT, and the chains allocate nothing.
+on node, among them randomized values through every inlined method of the SDK's math and through
+the branches, loops, aliases and Mat4 chains). The locals that hold a dissolved object's fields
+are typed by the tsundere engine's own inference, and the bindings that stay objects keep their
+predictions. An inlined body keeps its spans: a position in it (the bytecode's debug section, the
+text's source map) is the method's line, in the caller's frame. TypeScript's declarations are
+trusted as the engine's predictions trust them: a declared `Vec3` is taken to hold one, an
+`f64[]`'s elements to be numbers (or undefined past its end). On the vector benchmarks (1,000
+bodies pulled toward a point, chains of `cross` / `add` / `normalize`) it makes 2.4–4.2x faster
+code on QuickJS and node without its JIT, and the chains allocate nothing; so do rotations built
+with `fromAxisAngle` / `normalize` and matrix chains (`CHISEL_INLINE_LOG` reports what it did,
+`CHISEL_INLINE_SITES` each call kept and object left, with its code).
 
 Inlining runs before DCE, so a method no call reaches any more is dropped from the bundle.
 
@@ -206,6 +225,12 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
 - `CHISEL_INLINE_LOG` (environment, `1` for stderr, else a file to append to): what the inliner did
   to the code that ships — the call sites inlined by method, the calls kept and why, the objects
   dissolved and the ones that stayed with why, and where the `new` of struct classes left stand.
+- `CHISEL_INLINE_SITES` (environment, a file to append to): each call the inliner kept (and each
+  site past 40 nodes it inlined, with what it expands to and the objects it removes) and each object
+  that stayed, with its code — dead code included.
+- `CHISEL_INLINE_OFF` (environment, a comma-separated list of `branch`, `stmts`, `fn`, `alias`,
+  `ctor-branch`, `retry`, `big`): turns a form of the inliner off, to measure what it costs and
+  gains.
 
 Helpers: `node scripts/run.mjs <file|dir>` runs a quick bundle; `node scripts/robustness.mjs` runs a
 broad JS/TS syntax corpus through the binary and checks each survives;
