@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "ui": {
     "factories": [
       "UIColumn",
@@ -158,21 +158,6 @@
         "isAfter": "isAfter",
         "isSame": "isSame"
       }
-    },
-    "curve": {
-      "factory": "curve",
-      "colorFactory": "colorCurve",
-      "data": "_data",
-      "range": {
-        "min": "min",
-        "max": "max"
-      },
-      "stops": {
-        "from": "from",
-        "via": "via",
-        "to": "to",
-        "fade": "fade"
-      }
     }
   },
   "compWrite": {
@@ -194,5 +179,9 @@
     "f64": "f64",
     "i32": "i32",
     "struct": "Struct"
+  },
+  "comptime": {
+    "function": "comptime",
+    "emit": "emit"
   }
 }

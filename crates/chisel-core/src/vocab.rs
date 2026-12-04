@@ -1,9 +1,9 @@
 //! The SDK's vocabulary: every SDK name a pass keys on.
 //!
 //! chisel's passes are algorithms over SDK-shaped code (UI factory calls and builder chains, signal
-//! reads, date chains, particle curves, component writes, the asset macro, the declared types and
+//! reads, date chains, component writes, the asset macro, the declared types and
 //! the struct marker the inliner keys on: `inline.rs` reads the struct classes' methods from their
-//! source, by no name). The NAMES they key
+//! source, by no name; the compile-time evaluation's `comptime`). The NAMES they key
 //! on belong to the SDK and change with it, so the SDK declares them in one manifest (LeCodes:
 //! `sdk/src/chisel.ts`) and the bundler passes it as `Input.vocab`. A bundle with `vocab` uses the
 //! manifest's entries in place of the built-in ones — a list the manifest gives replaces the default
@@ -23,7 +23,7 @@
 //! `Date.now`, `Float32Array`, `Object.assign`, `Array.prototype.map`, `undefined`, `typeof`
 //! strings, the `default` export), chisel's own synthesized names (`__chisel_*`), and the
 //! semantics of a lowering — the calling conventions of the helpers it emits (argument order, the
-//! `__compOp` op codes), the string values a mirrored method body interprets (curve modes, date
+//! `__compOp` op codes), the string values a mirrored method body interprets (date
 //! units), default arguments and native limits. Changing any of those changes what a pass computes,
 //! which is an algorithm change.
 
@@ -32,8 +32,9 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 /// The manifest schema this chisel implements. Schema 2 added `types` (the struct marker among
-/// them), which makes `fusion.vec3` needless.
-pub const SCHEMA: u64 = 2;
+/// them), which makes `fusion.vec3` needless; schema 3 added `comptime` (`comptime.rs`), which
+/// makes `fusion.curve` needless.
+pub const SCHEMA: u64 = 3;
 
 /// The whole manifest. Every group is optional on the wire: a missing one takes its default.
 #[derive(Debug, Clone, Deserialize)]
@@ -47,6 +48,7 @@ pub struct Vocab {
     pub comp_write: CompWrite,
     pub assets: Assets,
     pub types: Types,
+    pub comptime: Comptime,
 }
 
 impl Vocab {
@@ -87,6 +89,7 @@ impl Default for Vocab {
             comp_write: CompWrite::default(),
             assets: Assets::default(),
             types: Types::default(),
+            comptime: Comptime::default(),
         }
     }
 }
@@ -188,14 +191,17 @@ impl Default for Signals {
     }
 }
 
-/// The chain fusers (`fusion.rs`: date chains, `curve.rs`), and schema 1's Vec3 class.
+/// The chain fuser (`fusion.rs`: date chains), and schema 1's Vec3 class.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Fusion {
     /// Schema 1's (see [`LegacyVec3`]); schema 2 has no need of it, and reads it where it is given.
     pub vec3: Option<LegacyVec3>,
     pub date: Date,
-    pub curve: Curve,
+    /// Schemas 1 and 2 named the particle curve builders here, whose chains chisel lowered by role.
+    /// They are `comptime` functions since schema 3, their chains evaluated (`comptime.rs`): a
+    /// manifest that still names them is read, and the group ignored.
+    pub curve: Option<serde_json::Value>,
 }
 
 /// Schema 1's `fusion.vec3`: the Vec3 class and the role map of the chain fusion that lowered its
@@ -330,84 +336,6 @@ impl Default for DateMethods {
     }
 }
 
-/// Particle curve chains (`curve.rs`).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct Curve {
-    /// The numeric curve factory (`curve(base?, mode?)`, an inject export).
-    pub factory: String,
-    /// The color curve factory (`colorCurve(base?)`, an inject export).
-    pub color_factory: String,
-    /// The builders' payload getter: a fused chain becomes `{ <data>: new Float32Array([…]) }`,
-    /// the duck type the runtime builder presents.
-    pub data: String,
-    /// The bounds of a `Range` object literal (`{ min, max }`).
-    pub range: CurveRange,
-    /// The stop methods, by role.
-    pub stops: CurveStops,
-}
-
-impl Default for Curve {
-    fn default() -> Self {
-        Curve {
-            factory: "curve".into(),
-            color_factory: "colorCurve".into(),
-            data: "_data".into(),
-            range: CurveRange::default(),
-            stops: CurveStops::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct CurveRange {
-    pub min: String,
-    pub max: String,
-}
-
-impl Default for CurveRange {
-    fn default() -> Self {
-        CurveRange { min: "min".into(), max: "max".into() }
-    }
-}
-
-/// A curve builder method that adds a stop (each one mutates and returns `this`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopOp {
-    From,
-    Via,
-    To,
-    Fade,
-}
-
-/// The SDK name of each [`StopOp`].
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct CurveStops {
-    pub from: String,
-    pub via: String,
-    pub to: String,
-    pub fade: String,
-}
-
-impl CurveStops {
-    /// The role `name` plays, if it is a stop method.
-    pub fn op(&self, name: &str) -> Option<StopOp> {
-        use StopOp::*;
-        [(&self.from, From), (&self.via, Via), (&self.to, To), (&self.fade, Fade)]
-            .into_iter()
-            .find(|(n, _)| n.as_str() == name)
-            .map(|(_, op)| op)
-    }
-}
-
-impl Default for CurveStops {
-    fn default() -> Self {
-        CurveStops { from: "from".into(), via: "via".into(), to: "to".into(), fade: "fade".into() }
-    }
-}
-
 /// `comp_write`: component writes on SDK-owned vectors.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -467,6 +395,26 @@ pub struct Types {
 impl Default for Types {
     fn default() -> Self {
         Types { f64: "f64".into(), i32: "i32".into(), struct_name: "Struct".into() }
+    }
+}
+
+/// Compile-time evaluation (`comptime.rs`): the SDK's marker function, identity at run time, and
+/// the name of the symbol a class's method is keyed by to say what its instance is as data.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Comptime {
+    /// `comptime(f)` — an inject export: `const g = comptime(f)` declares `g` evaluated at build
+    /// where every argument is constant, `comptime(f)()` evaluates `f` at build.
+    #[serde(rename = "function")]
+    pub function: String,
+    /// `comptime.<emit>`: a symbol, the key of a class's method that returns its instance as
+    /// plain data (`[comptime.emit]() { return { … } }`), the value a build writes in its place.
+    pub emit: String,
+}
+
+impl Default for Comptime {
+    fn default() -> Self {
+        Comptime { function: "comptime".into(), emit: "emit".into() }
     }
 }
 

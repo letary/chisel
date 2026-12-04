@@ -543,6 +543,12 @@ fn method_name(m: &ClassMember) -> Option<(Atom, bool)> {
     }
 }
 
+/// A class member as a place of the tree-shaking (`inline::Site::member`): a method's name and
+/// whether it is static; `None` for what goes with the class's core.
+pub(crate) fn member_name_of(m: &ClassMember) -> Option<(String, bool)> {
+    method_name(m).map(|(n, s)| (n.to_string(), s))
+}
+
 // ---- top-level item classification (drives both seeding and emit) ------------------------------
 
 /// How a top-level item participates in DCE.
@@ -652,7 +658,7 @@ fn classify_decl(d: &Decl, is_user: bool) -> ItemKind {
         // is only droppable when it's a simple binding with a side-effect-free initializer; otherwise
         // its evaluation might matter, so keep it unconditionally.
         Decl::Var(v) => {
-            if !is_user || var_is_pure(v) {
+            if !is_user || var_is_pure(v) || is_comptime_value(v) {
                 ItemKind::PureDecl
             } else {
                 ItemKind::SideEffect
@@ -668,6 +674,12 @@ fn classify_decl(d: &Decl, is_user: bool) -> ItemKind {
             }
         }
     }
+}
+
+/// A value `comptime.rs` hoisted (`const __chisel_ct<n> = …`): data, and `new` of a struct class
+/// whose constructor only stores its arguments: no effect.
+fn is_comptime_value(v: &VarDecl) -> bool {
+    v.kind == VarDeclKind::Const && v.decls.len() == 1 && matches!(&v.decls[0].name, Pat::Ident(b) if b.id.sym.starts_with("__chisel_ct"))
 }
 
 /// A `var`/`const`/`let` is droppable-if-unused only when every declarator is a plain identifier
@@ -745,6 +757,7 @@ pub fn link(
     names: &Names,
     cm: &Lrc<SourceMap>,
     diagnostics: &mut Vec<String>,
+    comptime: (&crate::comptime::Options, Option<crate::comptime::Evaluate>),
 ) -> anyhow::Result<Module> {
     let n = graph.modules.len();
 
@@ -793,6 +806,25 @@ pub fn link(
         graph.modules[i].module.visit_mut_with(&mut relinker);
     }
 
+    // --- compile-time evaluation (`comptime.rs`): the calls the author marked are evaluated and
+    // become their values, every wrapper goes; before the inliner (a struct instance it wrote can
+    // dissolve) and the tree-shaking (a function all of whose calls folded is dead). ---
+    let user: HashSet<usize> = reachable_from(graph, entry_id);
+    if let Some(t) = sdk_map.get(&Atom::from(vocab.comptime.function.as_str())) {
+        let legacy = vocab.fusion.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
+        let ctx = crate::comptime::Ctx { comptime: (t.sym.clone(), t.ctxt), emit: &vocab.comptime.emit, evaluate: comptime.1, options: comptime.0, cm, legacy };
+        let shaker = LinkShaker { user: &user, keep, names, comp_live: &comp_live, reached: std::cell::OnceCell::new() };
+        let report = crate::comptime::run(graph, &ctx, &shaker, diagnostics)?;
+        if let Some(log) = std::env::var_os("CHISEL_COMPTIME_LOG") {
+            let text = report.text();
+            if log == "1" {
+                eprint!("{text}");
+            } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = std::io::Write::write_all(&mut f, text.as_bytes());
+            }
+        }
+    }
+
     // --- struct classes: their methods inlined, their objects replaced by their fields (`inline.rs`),
     // before DCE so the methods no call reaches any more are dropped. The locals left holding an
     // instance become the engine's predictions. ---
@@ -836,23 +868,88 @@ pub fn link(
         }
     }
 
-    // --- particle curve chains (`curve()` / `colorCurve()`). Pure data assembly, so unlike the math
-    // fusers this pass also *validates*: a literal chain native would reject at set time becomes a
-    // build-time diagnostic. Validation runs always; the rewrite to a flat `_data` buffer only under
-    // `fuse` (and, like the other fusers, before DCE so a fully-fused bundle drops the builders). ---
-    {
-        let names = &vocab.fusion.curve;
-        let key_of = |name: &str| sdk_map.get(&Atom::from(name)).map(|t| (t.sym.clone(), t.ctxt));
-        let ctx = crate::curve::CurveCtx { curve: key_of(&names.factory), color_curve: key_of(&names.color_factory) };
-        if !ctx.is_empty() {
-            for i in 0..n {
-                crate::curve::fuse_curves_module(&mut graph.modules[i].module, &ctx, names, fuse, cm, diagnostics);
-            }
+    let Shaken { body, reached } = shake(graph, &user, Vec::new(), keep, names, &comp_live, true);
+
+    // `CHISEL_INLINE_LOG`: what the inliner did to the code that ships (`1`: on stderr, else the file
+    // the report is appended to).
+    if let (Some(stats), Some(log)) = (&inlined, std::env::var_os("CHISEL_INLINE_LOG")) {
+        let live = |s: &crate::inline::Site| site_ships(graph, &user, &reached, s);
+        let mut summary = stats.summary(&live);
+        summary.built = crate::inline::census(&body, &stats.classes);
+        let text = summary.report();
+        if log == "1" {
+            eprint!("{text}");
+        } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = std::io::Write::write_all(&mut f, text.as_bytes());
         }
     }
 
-    let user: HashSet<usize> = reachable_from(graph, entry_id);
+    // What ships makes no code from text (`eval`, `Function`): an error of the build, with the place.
+    let unresolved: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
+    crate::text_code::check(cm, &body, &unresolved)?;
 
+    let mut merged = Module { span: DUMMY_SP, body, shebang: None };
+    let mut program = Program::Module(std::mem::take(&mut merged));
+    program.mutate(hygiene());
+    Ok(match program {
+        Program::Module(m) => m,
+        Program::Script(_) => unreachable!(),
+    })
+}
+
+/// The linker's tree-shaking as `comptime.rs` asks it: what ships of the bundle as it stands
+/// (computed once, on the first question), and the program a set of roots needs.
+struct LinkShaker<'a> {
+    user: &'a HashSet<usize>,
+    keep: &'a [String],
+    names: &'a Names,
+    comp_live: &'a HashSet<Atom>,
+    reached: std::cell::OnceCell<HashSet<Unit>>,
+}
+
+impl crate::comptime::Shaker for LinkShaker<'_> {
+    fn ships(&self, graph: &ModuleGraph, s: &crate::inline::Site) -> bool {
+        let reached = self.reached.get_or_init(|| shake(graph, self.user, Vec::new(), self.keep, self.names, self.comp_live, false).reached);
+        site_ships(graph, self.user, reached, s)
+    }
+
+    fn program(&self, graph: &ModuleGraph, roots: Vec<&ModuleItem>) -> Vec<ModuleItem> {
+        shake(graph, &HashSet::new(), roots, &[], self.names, &HashSet::new(), true).body
+    }
+}
+
+/// Whether code at a place (a module's top-level item, a member of the class it declares) is in
+/// what the tree-shaking keeps.
+fn site_ships(graph: &ModuleGraph, user: &HashSet<usize>, reached: &HashSet<Unit>, s: &crate::inline::Site) -> bool {
+    let m = &graph.modules[s.module];
+    let Some(item) = m.module.body.get(s.item) else { return false };
+    if !item_is_kept(item, s.module, m.top_level_ctxt, user, reached) {
+        return false;
+    }
+    match (&s.member, item_decl(item)) {
+        (Some((name, is_static)), Some(Decl::Class(cd))) => {
+            let k = (cd.ident.sym.clone(), m.top_level_ctxt);
+            let name = Atom::from(name.as_str());
+            reached.contains(&if *is_static { Unit::Static(k, name) } else { Unit::Instance(k, name) })
+        }
+        _ => true,
+    }
+}
+
+/// What a shake keeps: the statements in dependency order, and the units it reached.
+struct Shaken {
+    body: Vec<ModuleItem>,
+    reached: HashSet<Unit>,
+}
+
+/// Phase B and C over a graph whose identities are unified: what is reachable from the user
+/// modules' side effects (`user`) and from `roots` (statements of no module, whose references
+/// are roots too, emitted by no one: the caller places them), emitted in dependency order, a
+/// closed gate's references renamed to its stand-in. With no user module and roots of its own,
+/// it is the smallest program that defines what those roots need (`comptime.rs`). Without `emit`,
+/// only what it reached.
+fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>, keep: &[String], names: &Names, comp_live: &HashSet<Atom>, emit: bool) -> Shaken {
+    let n = graph.modules.len();
     // --- catalog every top-level binding + per-class member names. ---
     let mut binding_keys: HashSet<Key> = HashSet::new();
     let mut class_keys: HashSet<Key> = HashSet::new();
@@ -1032,6 +1129,10 @@ pub fn link(
         }
     }
 
+    for item in roots_of {
+        roots.extend(edges_of(|c| item.visit_with(c), &cx));
+    }
+
     // --- propagate (units + live instance-method names). ---
     let mut reached: HashSet<Unit> = HashSet::new();
     let mut live: HashSet<Atom> = HashSet::new();
@@ -1063,7 +1164,7 @@ pub fn link(
     }
     // Getters the comp_write pass rewrote out of user code: the helper's fallback reads them by a
     // computed key, which DCE cannot see, so they stay live by name.
-    for name in &comp_live {
+    for name in comp_live {
         work.push(Task::Live(name.clone()));
     }
     loop {
@@ -1201,6 +1302,11 @@ pub fn link(
         .map(|f| (f.clone(), gates[f].1.clone()))
         .collect();
 
+    // What is reached is all a question of shipping needs: nothing to order or emit.
+    if !emit {
+        return Shaken { body: Vec::new(), reached };
+    }
+
     // --- module ordering (over-approximate deps from full item refs). ---
     let mut key_module: HashMap<Key, usize> = HashMap::new();
     for (mid, m) in graph.modules.iter().enumerate() {
@@ -1266,34 +1372,6 @@ pub fn link(
         }
     }
 
-    // `CHISEL_INLINE_LOG`: what the inliner did to the code that ships (`1`: on stderr, else the file
-    // the report is appended to).
-    if let (Some(stats), Some(log)) = (&inlined, std::env::var_os("CHISEL_INLINE_LOG")) {
-        let live = |s: &crate::inline::Site| {
-            let m = &graph.modules[s.module];
-            let Some(item) = m.module.body.get(s.item) else { return false };
-            if !item_is_kept(item, s.module, m.top_level_ctxt, &user, &reached) {
-                return false;
-            }
-            match (&s.member, item_decl(item)) {
-                (Some((name, is_static)), Some(Decl::Class(cd))) => {
-                    let k = (cd.ident.sym.clone(), m.top_level_ctxt);
-                    let name = Atom::from(name.as_str());
-                    reached.contains(&if *is_static { Unit::Static(k, name) } else { Unit::Instance(k, name) })
-                }
-                _ => true,
-            }
-        };
-        let mut summary = stats.summary(&live);
-        summary.built = crate::inline::census(&body, &stats.classes);
-        let text = summary.report();
-        if log == "1" {
-            eprint!("{text}");
-        } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = std::io::Write::write_all(&mut f, text.as_bytes());
-        }
-    }
-
     // A closed gate: its function was not emitted — every reference to it names the stand-in.
     if !closed_gates.is_empty() {
         let mut rewriter = GateRewriter { closed: &closed_gates };
@@ -1301,18 +1379,7 @@ pub fn link(
             item.visit_mut_with(&mut rewriter);
         }
     }
-
-    // What ships makes no code from text (`eval`, `Function`): an error of the build, with the place.
-    let unresolved: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
-    crate::text_code::check(cm, &body, &unresolved)?;
-
-    let mut merged = Module { span: DUMMY_SP, body, shebang: None };
-    let mut program = Program::Module(std::mem::take(&mut merged));
-    program.mutate(hygiene());
-    Ok(match program {
-        Program::Module(m) => m,
-        Program::Script(_) => unreachable!(),
-    })
+    Shaken { body, reached }
 }
 
 fn edge_task(e: &Edge, class_statics: &HashMap<Key, HashSet<Atom>>, obj_members: &HashMap<Key, Vec<Atom>>, work: &mut Vec<Task>) {

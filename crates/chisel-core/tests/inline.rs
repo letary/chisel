@@ -47,7 +47,7 @@ fn build(main: &str, fuse: bool, minify: bool) -> String {
         reactive_ui: false,
         flatten_ui: false,
         vocab: common::sdk_vocab(),
-        names: None,
+        names: None, comptime: Default::default(),
     });
     assert!(out.error.is_none(), "error: {:?}", out.error);
     out.code

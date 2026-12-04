@@ -18,7 +18,7 @@ fn input(files: &[(&str, &str)], minify: bool) -> Input {
     let mut files = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
     files.insert("/sdk/typed.ts".into(), SDK_TYPED.into());
     files.insert("/sdk/inject.ts".into(), SDK_INJECT.into());
-    Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None }
+    Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify, fuse: false, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None, comptime: Default::default() }
 }
 
 /// The bundle, and the table and the calls of the tree a back end gets.

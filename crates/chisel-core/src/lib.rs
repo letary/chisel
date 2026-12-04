@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use swc_core::common::{Globals, GLOBALS};
 
 pub mod comp_write;
-pub mod curve;
+pub mod comptime;
 pub mod emit;
 pub mod flatten_ui;
 pub mod fusion;
@@ -60,8 +60,8 @@ pub struct Input {
     #[serde(default)]
     pub minify: bool,
     /// Enable the value-type passes: struct classes' methods inlined and their objects replaced by
-    /// their fields (`inline.rs`), date chains fused (`fusion.rs`), curve chains folded
-    /// (`curve.rs`, whose validation runs regardless). Off by default.
+    /// their fields (`inline.rs`), date chains fused (`fusion.rs`). Off by default. (The calls an
+    /// app marks `comptime` are evaluated whether or not, `comptime.rs`.)
     #[serde(default)]
     pub fuse: bool,
     /// Asset path → URL map. `import x from './hero.png'` and `asset('./hero.png')` are resolved to
@@ -97,7 +97,7 @@ pub struct Input {
     #[serde(default)]
     pub flatten_ui: bool,
     /// The SDK's vocabulary manifest — every SDK name the passes key on (UI factories and builder
-    /// methods, signal factories, the date / curve names, the struct marker, the component-write helpers, the
+    /// methods, signal factories, the date names, `comptime`, the struct marker, the component-write helpers, the
     /// asset macro). When present, its entries replace the built-in ones (a group or field it omits
     /// takes the default — how an older schema stays readable); absent, the built-in defaults (an
     /// SDK older than the manifest). A manifest with a newer `schema` than this chisel implements is
@@ -109,6 +109,11 @@ pub struct Input {
     /// table bundles whole.
     #[serde(default)]
     pub names: Option<link::Names>,
+    /// The compile-time evaluation's limits and switch ([`comptime::Options`]: `evaluate`,
+    /// `timeMs`, `memoryMb`, `growth`, `small`, `maxBytes`). It evaluates only with an evaluator
+    /// hooked in ([`Hooks::comptime`]); the wrappers are removed either way.
+    #[serde(default)]
+    pub comptime: comptime::Options,
 }
 
 /// Bundler output. `error` is `Some` on a hard failure (and `code` is empty).
@@ -160,6 +165,10 @@ pub struct Hooks<'a> {
     /// Called with the bundle's tree ([`Tree`]) before it is printed: how a back end compiles what
     /// the text says without parsing the text again.
     pub tree: Option<&'a mut dyn FnMut(Tree)>,
+    /// The evaluator of `comptime` ([`comptime::Evaluate`]): runs the program the pass builds and
+    /// gives each expression's value as data. Without it nothing is evaluated at build, and the
+    /// program is the same, computed at run time.
+    pub comptime: Option<comptime::Evaluate<'a>>,
 }
 
 /// Bundle a project, with what a back end hooks in (`Hooks::default()`: nothing). Never panics on
@@ -168,15 +177,15 @@ pub fn bundle(input: Input, hooks: Hooks) -> Output {
     if input.scan {
         return Output { scan: Some(scan::scan(&input.files)), ..Default::default() };
     }
-    match bundle_inner(&input, hooks.check, hooks.tree) {
+    match bundle_inner(&input, hooks.check, hooks.tree, hooks.comptime) {
         Ok((code, map, diagnostics)) => Output { code, map, diagnostics, ..Default::default() },
         Err(e) => Output { error: Some(format!("{e:#}")), ..Default::default() },
     }
 }
 
-/// `(code, source map, diagnostics)`. Diagnostics are non-fatal build-time findings (today: particle
-/// curve chains that native would reject at set time) — `path:line:col: message`.
-fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
+/// `(code, source map, diagnostics)`. Diagnostics are non-fatal build-time findings (a value of a
+/// `comptime` call too large to write, an evaluator that could not run) — `path:line:col: message`.
+fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>, evaluate: Option<comptime::Evaluate>) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
     if !input.files.contains_key(&input.entry) {
         anyhow::bail!("Entrypoint not found: {}", input.entry);
     }
@@ -227,7 +236,7 @@ fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn F
         };
 
         let mut diagnostics = Vec::new();
-        let merged = link::link(&mut g, entry_id, &inject_ids, input.fuse, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics)?;
+        let merged = link::link(&mut g, entry_id, &inject_ids, input.fuse, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
         // After the linker: the inliner adds the locals it proves hold a struct's instance to the
         // predictions.
         let table = std::mem::take(&mut g.types);

@@ -5579,6 +5579,47 @@ pub fn run(graph: &mut ModuleGraph, legacy: Option<Key>) -> Stats {
     stats
 }
 
+/// The struct classes an instance of which `new C(f0, f1, …)` builds again from its fields alone:
+/// the constructor, run on its fields as its arguments (numbers), stores exactly each one in its
+/// field (what the scalar replacement checks before it builds an escaping object from its locals). By class,
+/// its name and its fields in the order the constructor takes them. `comptime.rs` writes a struct
+/// instance a build computed so.
+pub fn rebuildable(graph: &ModuleGraph, legacy: Option<Key>) -> HashMap<Key, (String, Vec<Atom>)> {
+    let g = Global::scan(graph);
+    let reg = Registry::build(graph, legacy.as_ref(), &g);
+    let (mut facts, mut stats) = (Facts::default(), Stats::default());
+    let mut dis = Dissolver {
+        reg: &reg,
+        g: &g,
+        facts: &mut facts,
+        stats: &mut stats,
+        this: None,
+        method_this: None,
+        assigned: HashSet::new(),
+        site: Site { module: 0, item: 0, member: None },
+        class_top: false,
+        gone: Gone::default(),
+        ctor_branched: false,
+        quiet: true,
+        shared: HashSet::new(),
+    };
+    let mut out = HashMap::new();
+    for (k, cls) in &reg.classes {
+        if cls.off.is_some() {
+            continue;
+        }
+        // Each argument a number (a struct's field is one): no default of the constructor's runs.
+        let locals: Vec<Ident> = cls.fields.iter().map(|f| fresh(&f.name)).collect();
+        for l in &locals {
+            dis.facts.nums.insert(key(l));
+        }
+        if dis.materialize(&ObjShape::Struct(k.clone()), &locals).is_some() {
+            out.insert(k.clone(), (cls.name.clone(), cls.fields.iter().map(|f| f.name.clone()).collect()));
+        }
+    }
+    out
+}
+
 /// The inliner and the scalar replacement over one module, the trial's (`useful` is `None`) or the
 /// final one: the trial's records, the bindings whose objects dissolved, what is known of the
 /// module's bindings.

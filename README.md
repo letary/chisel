@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/%40letary%2Fchisel)](https://www.npmjs.com/package/@letary/chisel)
 
 A small, purpose-built bundler in **Rust** (built on [SWC](https://swc.rs)) for TypeScript projects
-that deliver an "SDK" of classes as injected globals (the esbuild `inject:` pattern). It does two
+that deliver an "SDK" of classes as injected globals (the esbuild `inject:` pattern). It does three
 things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
 
 - **Method-granular tree-shaking** — drop *unused class methods* (static and instance), not just
@@ -16,6 +16,9 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
   arithmetic on numbers and allocates nothing. No method is known by name: the rule reads the classes'
   source. A single-scalar value type is fused by role: a `date()` chain like
   `date(x).add(1,'day').format(p)` lowers to `formatImpl(toMs(x) + 86400000, p)`.
+- **Compile-time evaluation** — the calls an SDK or an app marks `comptime` are evaluated at build
+  by the engine (with crates/chisel-tsundere) and become their values: a curve builder's chain its
+  payload, a color its floats, a table its numbers, and what only they needed leaves the bundle.
 
 Plus the usual: scope-hoisting linker, an import-free `inject` mechanism, the real SWC minifier
 (compress + mangle), source maps, ESM/IIFE output. Status: **working prototype**, see [PLAN.md](./PLAN.md).
@@ -115,31 +118,63 @@ terminals `format`/`timeAgo` lower to the SDK's module-private `formatImpl`/`tim
 escaping linear chain rebuilds exactly one wrapper (`new DateValue(ms)`); calendar units (`month`/
 `year`) and local-tz `startOf`/`endOf` aren't closed-form, so those chains are left as real calls.
 
-### Curve chain fusion + validation (particle config)
+### Compile-time evaluation (`comptime`)
 
-A third chain shape rides the same machinery, but for *data* rather than math: the LeCodes SDK's
-`curve()` / `colorCurve()` builders, whose entire state is the flat `Float32Array` the native particle
-bridge expects. A literal chain is fully known at compile time, so `curve(0.3).fade(0.15)` becomes
-`{ _data: new Float32Array([0,0.3,0.3,4,0,0,0,0.15,1,1,0.85,1,1,1,0,0]) }` — the same duck type the
-runtime builder presents through its `_data` getter — with color literals parsed to floats at build
-time (the strings never ship). Colors go through the `anycanvas-css-color` crate, the Rust twin of the
-CSS parser the LeCodes runtime and SDK use (one golden corpus holds the three bit-equal), so `'red'`,
-`'rgb(0 0 0 / 50%)'` and `'hsl(210 50% 40%)'` fold to exactly the float32s the builder would compute.
+The SDK exports `comptime`, the identity at run time (`comptime(f)` is `f`), which the vocabulary
+names (`comptime.function`). chisel evaluates at build what it marks, and nothing else: no pure
+call is folded on its own, the author vouches (`comptime.rs`).
 
-Because a builder is **mutable** (`.to()` returns `this`), a chain is only rewritten where its value
-is *immediately consumed*: a call argument, an object-literal property, the right side of a member
-assignment, plus the pass-throughs that forward a value to the same consumer (`??`, `?:`, parens). A
-chain bound to a variable is left as real calls, since `const c = curve(1)` … `c.to(0)` must keep
-working — and a chain that can't be lowered (non-literal stop `t`, computed color, unknown method) is
-left *whole*, never half-lowered into `{_data}.via(x, 2)`.
+```ts
+export const hexColor = comptime((s: string): Color => parseHex(s))   // a declaration
+hexColor("#ff0000")        // every argument constant: evaluated at build, the call is its value
+hexColor(userInput)        // an ordinary call at run time, nothing said
+const sinTable = comptime(() => buildSinTable(256))()                 // immediate: must evaluate
+```
 
-The payoff is less about bytes than about **validation**: the same pass checks what the engine would
-otherwise only warn about on-device — stop `t` out of order or outside `0..1`, more than 8 stops,
-`.from()` after another stop, an unparsable color literal — and reports `path:line:col: message`
-through `Output.diagnostics`, leaving the chain alone so runtime behavior is unchanged. Validation
-runs regardless of `fuse`; only the rewrite is opt-in. `node scripts/curve-exact.mjs` bundles a
-53-case corpus twice (fusion on and off), runs both, and compares every float of every buffer the two
-produce.
+- **Declarations**: `const g = comptime(f)` (a module's or a local one) and a property
+  `p: comptime(f)` of a module's object literal (`Color.toPackedRgb`). **Constant arguments**:
+  literals (no bigint, no regular expression), template literals, array and object literals of
+  constants, `const` bindings of a constant or of an evaluated call, enum members, `Math.PI` and
+  the other constants of `Math` and `Number`, operators over constants. A chain on such a call
+  (`curve(0.3).fade(0.15)`) is one evaluation when its links' arguments are constant too, and runs
+  at run time whole when one is not: a part of a chain is never folded.
+- **Values**: numbers (NaN, -0, the infinities exactly), strings, booleans, `null`, `undefined`,
+  arrays, plain objects, typed arrays and ArrayBuffers, an instance of a struct class that
+  `new C(f0, f1, …)` builds again from its fields (`inline::rebuildable`), and an instance of any
+  class with a method keyed by `comptime.emit`, which returns the plain data written in its place
+  (the particle builders give their `{ _data }`). Anything else (a function, a symbol, a cycle, an
+  instance of another class) is an error at the call that says which and where in the value. A
+  primitive is written in place, any other value is held by one module-level `const`, one per
+  distinct value of a module, which the program must not change. A value longer than
+  `max(small, growth × the call)` (1 KB, 8×) is refused for a declaration with a diagnostic (the
+  call stays); the immediate form takes up to `maxBytes` (1 MB). An emitted value bound to a
+  variable whose methods the program calls or whose other members it reads, or any value bound to
+  one whose members it writes, stays a call: the chain goes on through the binding.
+- **Errors**: what the code throws is an error of the build at the call, with the message and
+  where it was thrown in its module (a builder that validates reports at build); the immediate
+  form failing for any reason is one. At build there is no world: no host (a global the build does
+  not have, a module that touches one as it loads, is named), no clock, no randomness, no time
+  zone (`Math.random`, `Date.now`, `new Date()` without arguments or of local time, the local-time
+  methods, `performance.now` throw where they are reached), and limits per evaluation: wall time
+  (`timeMs`, 2 s) and memory (`memoryMb`, 512 MB).
+- **How it runs**: the pass builds one program, the linker's own tree-shaking from the
+  expressions as roots with every module taken as free of side effects (what a module's top level
+  does beyond the declarations the expressions need does not run), between a prelude that removes
+  the world and a runtime that lowers each value to data; its loops and functions count their
+  steps for the limits. The evaluator is a hook (`Hooks::comptime`): crates/chisel-tsundere runs
+  the program with the engine, each expression in a fresh context, and reads the value out with one
+  walk. Identical expressions are evaluated once a build; a call in code that does not ship is not
+  evaluated. Without the hook nothing is evaluated: the wrappers go (`comptime(f)` is `f`, a
+  `[comptime.emit]` method goes), the same program computed at run time. It runs after the
+  identities are unified, before the struct inlining and the tree-shaking, so a folded struct
+  instance can dissolve and a function all of whose calls folded is dropped with what only it
+  needed.
+
+The particle curves (`curve()` / `colorCurve()`) are declarations of the SDK: a constant chain is
+its payload in the bundle, `{ _data: new Float32Array([…]) }`, and the builders validate as they
+go (a stop outside 0..1 or out of order, more than 8 stops, `.from()` after a stop, an unknown
+mode, a color that is none): such a constant chain is an error of the build at its place, any
+other throws where it runs. (chisel once mirrored the builders' bodies, `curve.rs`, and warned.)
 
 ## Use
 
@@ -158,7 +193,7 @@ echo '{"files":{"/main.ts":"..."},"entry":"/main.ts","inject":["/inject.ts"],"mi
 ```
 
 Input: `{ files: {path→source}, entry, inject: [paths], format: "esm"|"iife", minify, fuse, define,
-assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map?, diagnostics, error? }`.
+assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Output: `{ code, map?, diagnostics, error? }`.
 
 - `inject` — every export of these entries becomes an ambient global (esbuild `inject:` semantics).
 - `define` — compile-time global substitutions (numeric, e.g. `DEG2RAD` → `0.0174…`).
@@ -193,17 +228,18 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
 - `vocab` — the SDK's **vocabulary manifest**: every SDK name the passes key on. The passes are
   algorithms over SDK-shaped code; the names they look for (the UI factories and their raw
   builders, the builder methods that keep a chain a node, the signal factories and `.value`, the
-  date / curve names and the methods each fusion lowers, the component-write helpers and hook, the
-  asset macro, the number types and the struct marker) belong to the SDK, which declares them in one
+  date names and the methods the fusion lowers, the component-write helpers and hook, the asset
+  macro, the number types and the struct marker, `comptime`) belong to the SDK, which declares them in one
   object and passes it here.
   With `vocab`, its entries **replace** the built-in ones (a list is never merged); without, the
   built-in defaults apply (the schema-1 manifest, the fallback for an older SDK). Shape and docs:
   [`crates/chisel-core/src/vocab.rs`](crates/chisel-core/src/vocab.rs); the LeCodes SDK's manifest
   (`sdk/src/chisel.ts`) is copied to [`fixtures/vocab.json`](fixtures/vocab.json), which the pass
-  tests run on. Groups: `ui`, `signals`, `fusion` (`date`, `curve`; schema 1: `vec3`), `compWrite`, `assets`,
-  `types` (schema 2: the declared number types and their gates, below, and the struct marker).
-  Role maps (`fusion.date.methods`, `fusion.curve.stops`, `…range`) name the SDK method each
-  lowering mirrors — the lowering itself stays in chisel. The math types have none: they are struct
+  tests run on. Groups: `ui`, `signals`, `fusion` (`date`; schema 1: `vec3`; schemas 1 and 2:
+  `curve`, read and ignored), `compWrite`, `assets`, `types` (schema 2: the declared number types
+  and their gates, below, and the struct marker), `comptime` (schema 3: the marker function and its
+  emit symbol's name). Role maps (`fusion.date.methods`) name the SDK method each lowering mirrors
+  — the lowering itself stays in chisel. The math types have none: they are struct
   classes, whose methods chisel reads from their source, so schema 2 needs no `fusion.vec3`. A
   manifest that names one (schema 1's role map of the old Vec3 fusion, or a schema-2 manifest
   written before the group was dropped) has its `class` taken as a struct class by the inliner, so
@@ -214,14 +250,19 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
   an unknown field is an error. So an SDK rename is a manifest edit, and a chisel release is needed
   only when a pass's algorithm changes or the schema grows. Not vocabulary (stays in chisel): JS
   builtins, chisel's own `__chisel_*` names, the helpers' calling conventions, and the values a
-  mirrored method body interprets (curve modes, date units, default arguments, native limits).
+  mirrored method body interprets (date units, default arguments).
 - `scan: true` — no bundling: parse every JS/TS module in `files` (`.d.ts` skipped) and return
   `Output.scan = { path: { imports: [resolved paths], hasExports } }` — the dependency facts entry
   detection needs before an entry is known. `entry` is not required in this mode; per-file parse
   failures land in that file's `error` field instead of failing the scan.
 
-- `diagnostics` — non-fatal build-time findings, `path:line:col: message` (today: particle curve
-  chains the engine would reject; reported whether or not `fuse` is set).
+- `comptime` — the compile-time evaluation's switch and limits: `{ evaluate: true, timeMs: 2000,
+  memoryMb: 512, growth: 8, small: 1024, maxBytes: 1048576 }` (see above). Evaluated only by a
+  chisel with the engine; the wrappers go either way.
+- `diagnostics` — non-fatal build-time findings, `path:line:col: message` (a `comptime` value too
+  large for its call, an evaluator that could not run).
+- `CHISEL_COMPTIME_LOG` (environment, `1` for stderr, else a file to append to): each `comptime`
+  call, folded (and its value's length) or kept and why, and the evaluations' count and time.
 - `CHISEL_INLINE_LOG` (environment, `1` for stderr, else a file to append to): what the inliner did
   to the code that ships — the call sites inlined by method, the calls kept and why, the objects
   dissolved and the ones that stayed with why, and where the `new` of struct classes left stand.
@@ -233,14 +274,13 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
   gains.
 
 Helpers: `node scripts/run.mjs <file|dir>` runs a quick bundle; `node scripts/robustness.mjs` runs a
-broad JS/TS syntax corpus through the binary and checks each survives;
-`node scripts/curve-exact.mjs` checks curve fusion against the real builders, buffer for buffer.
+broad JS/TS syntax corpus through the binary and checks each survives.
 
 ## How it works
 
 ```
 parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify identities
-  → [struct inlining + scalar replacement, date / curve fusion] → Phase B: member-aware reachability
+  → comptime → [struct inlining + scalar replacement, date fusion] → Phase B: member-aware reachability
   DCE → Phase C: concat in dep order
   → Phase D: hygiene → [minify: SWC compress + top-level mangle] → emit (+ source map)
 ```
@@ -306,7 +346,7 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
 
 `cargo test` covers strip/codegen, the linker, static & instance method DCE, the struct inliner and
 scalar replacement (`tests/inline.rs`: run on node with the pass and without, on a copy of the SDK's
-math in `fixtures/math-sdk/`), date and curve fusion (payloads + diagnostics), user-code
+math in `fixtures/math-sdk/`), date fusion, `comptime` without the engine (`tests/comptime.rs`; with
+it: `crates/chisel-tsundere/tests/comptime.rs`, every program run on node folded and not), user-code
 tree-shaking, `define`/default-export handling, and source maps. `node scripts/robustness.mjs` runs a broad syntax corpus (destructuring, private fields,
-generators, enums, namespaces, …) through the binary, readable and minified, and executes each;
-`node scripts/curve-exact.mjs` proves fused curve payloads are bit-identical to the builders'.
+generators, enums, namespaces, …) through the binary, readable and minified, and executes each.

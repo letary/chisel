@@ -128,6 +128,21 @@ name the module imports (`import { f64 } from "./typed"`, as the SDK's own modul
 resolved through the imports like the struct marker, and a gate imported by name is to the check
 a function of one parameter with the gate's result.
 
+## Compile-time evaluation
+
+The calls an app or the SDK marks `comptime` (chisel's README, "Compile-time evaluation") are
+evaluated here, on every bundle, asked for the file or not: chisel builds the program
+(`chisel_core::comptime::Sandbox`) and hands it to `comptime::evaluate` (`Hooks::comptime`), which
+compiles it once from its tree (a stack names the modules' files and lines), runs it in a fresh
+context of one engine per expression and reads each value out with one walk (`Value::walk`) into
+chisel's data, which chisel writes back. The program calls `__chisel_tick` every 4096 steps; the
+evaluator defines it, and it throws once an evaluation runs past its wall time or takes more memory
+than its limit (the request's `comptime.timeMs` / `memoryMb`): the engine's heap and, in the
+`chisel` binary, whose allocator counts what it holds (`main.rs`), the rest of what it allocates.
+One engine exists in a process at a time: evaluations are serialized, and a process that holds an
+engine of its own while it bundles folds nothing (a diagnostic says so), as a chisel without the
+engine does.
+
 ## The header of a bundle
 
 The SDK's compiler puts the bundle's header lines in front of the code after chisel returns. The

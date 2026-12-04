@@ -1,5 +1,5 @@
-//! Date chain fusion (scalar replacement of the `date()` value type), and the AST helpers the
-//! chain passes share (`curve.rs`).
+//! Date chain fusion (scalar replacement of the `date()` value type), and AST helpers the inliner
+//! shares.
 //!
 //! A `date(...)` value (the SDK's `DateValue`) is one scalar, epoch milliseconds: a chain
 //! `date(x).add(1, "day").format(p)` lowers to `formatImpl(toMs(x) + 86400000, p)`, and only an
@@ -26,20 +26,6 @@ fn as_method_call(call: &CallExpr) -> Option<(&Expr, String, &[ExprOrSpread])> {
     let Callee::Expr(callee) = &call.callee else { return None };
     let Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(name), .. }) = &**callee else { return None };
     Some((obj, name.sym.to_string(), &call.args))
-}
-
-/// Side-effect-free and cheap to duplicate.
-pub(crate) fn is_simple(e: &Expr) -> bool {
-    match e {
-        Expr::Lit(_) | Expr::Ident(_) | Expr::This(_) => true,
-        Expr::Paren(p) => is_simple(&p.expr),
-        Expr::Unary(u) if !matches!(u.op, UnaryOp::Delete) => is_simple(&u.arg),
-        Expr::Member(m) => {
-            (matches!(&m.prop, MemberProp::Ident(_)) && is_simple(&m.obj))
-                || (matches!(&m.prop, MemberProp::Computed(c) if matches!(&*c.expr, Expr::Lit(Lit::Num(_)))) && is_simple(&m.obj))
-        }
-        _ => false,
-    }
 }
 
 // ---- AST constructors --------------------------------------------------------------------------

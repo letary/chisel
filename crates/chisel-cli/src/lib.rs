@@ -18,6 +18,9 @@
 //!   (`bytecode: <why>`) and no file: the bundle is good either way. The file has no preamble: a
 //!   caller that puts a header in front of the code puts it in the file too (tsundere's
 //!   `tsundere_vm::file::with_preamble`; the layout is in its `crates/core/src/bytecode.rs`).
+//! Compile-time evaluation (`comptime`, `chisel_core::comptime`): a chisel with the back end
+//! evaluates the calls an app marks and writes their values into the bundle; one without folds
+//! nothing and removes the wrappers (the same program, computed at run time).
 //! Declared number types (`f64` / `i32`, `chisel_core::types`): a chisel with the back end checks
 //! the modules that declare them by the engine's rules, on every bundle, asked for the file or
 //! not; an error fails the build (`error`, `path:line:col: message`, one a line). A chisel without
@@ -27,6 +30,7 @@
 
 use std::io::Read;
 
+use chisel_core::comptime::{Data, Failure, Sandbox};
 use chisel_core::types::Checks;
 use chisel_core::{bundle, Hooks, Input, Output, Tree};
 
@@ -37,6 +41,9 @@ pub struct BackEnd {
     pub bytecode: fn(tree: Tree) -> Result<Vec<u8>, String>,
     /// The errors of the modules' declared number types, by the engine's rules.
     pub check: fn(checks: &Checks) -> Vec<String>,
+    /// The evaluator of `comptime` (`chisel_core::comptime::Evaluate`): the calls an app marks are
+    /// evaluated at build, on every bundle, asked for the file or not.
+    pub evaluate: fn(sandbox: &Sandbox) -> Result<Vec<Result<Data, Failure>>, String>,
 }
 
 /// One request from stdin, answered on stdout. `back_end` is the back end of the bytecode mode,
@@ -87,9 +94,11 @@ pub fn build(input: Input, back_end: Option<BackEnd>, bytecode: bool) -> (Output
     let mut result: Option<Result<Vec<u8>, String>> = None;
     let slot = &mut result;
     let check = back_end.map(|b| b.check);
+    let evaluate = back_end.map(|b| b.evaluate);
     let mut compile = back_end.filter(|_| bytecode).map(|b| move |tree: Tree| *slot = Some((b.bytecode)(tree)));
     let check = check.as_ref().map(|f| f as &dyn Fn(&Checks) -> Vec<String>);
-    let mut out = bundle(input, Hooks { check, tree: compile.as_mut().map(|f| f as &mut dyn FnMut(Tree)) });
+    let comptime = evaluate.as_ref().map(|f| f as &dyn Fn(&Sandbox) -> Result<Vec<Result<Data, Failure>>, String>);
+    let mut out = bundle(input, Hooks { check, tree: compile.as_mut().map(|f| f as &mut dyn FnMut(Tree)), comptime });
     drop(compile);
     let failed = out.error.is_some();
     let compiled = match result {
