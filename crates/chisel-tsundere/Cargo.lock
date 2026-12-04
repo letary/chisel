@@ -18,11 +18,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
-name = "anycanvas-css-color"
-version = "0.1.0"
-source = "git+https://github.com/letary/AnyCanvas?rev=f093b71a5dd60cec7fe66d8c8bd4912a63f6b250#f093b71a5dd60cec7fe66d8c8bd4912a63f6b250"
-
-[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -192,7 +187,6 @@ dependencies = [
 name = "chisel-core"
 version = "0.0.1"
 dependencies = [
- "anycanvas-css-color",
  "anyhow",
  "serde",
  "serde_json",
@@ -1568,7 +1562,7 @@ checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 [[package]]
 name = "tsundere-builtins"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
+source = "git+https://github.com/letary/tsundere?rev=8fee0972fbf9e90191b5f94396fc861bb459a4fb#8fee0972fbf9e90191b5f94396fc861bb459a4fb"
 dependencies = [
  "icu_normalizer",
  "libm",
@@ -1579,7 +1573,7 @@ dependencies = [
 [[package]]
 name = "tsundere-compiler"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
+source = "git+https://github.com/letary/tsundere?rev=8fee0972fbf9e90191b5f94396fc861bb459a4fb#8fee0972fbf9e90191b5f94396fc861bb459a4fb"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",
@@ -1592,7 +1586,7 @@ dependencies = [
 [[package]]
 name = "tsundere-core"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
+source = "git+https://github.com/letary/tsundere?rev=8fee0972fbf9e90191b5f94396fc861bb459a4fb#8fee0972fbf9e90191b5f94396fc861bb459a4fb"
 dependencies = [
  "libc",
  "ryu-js",
@@ -1601,7 +1595,7 @@ dependencies = [
 [[package]]
 name = "tsundere-regexp"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
+source = "git+https://github.com/letary/tsundere?rev=8fee0972fbf9e90191b5f94396fc861bb459a4fb#8fee0972fbf9e90191b5f94396fc861bb459a4fb"
 dependencies = [
  "memchr",
 ]
@@ -1609,7 +1603,7 @@ dependencies = [
 [[package]]
 name = "tsundere-vm"
 version = "0.1.0"
-source = "git+https://github.com/letary/tsundere?rev=3f9c8c383e7ef86eb03437462a0e819df2669eae#3f9c8c383e7ef86eb03437462a0e819df2669eae"
+source = "git+https://github.com/letary/tsundere?rev=8fee0972fbf9e90191b5f94396fc861bb459a4fb#8fee0972fbf9e90191b5f94396fc861bb459a4fb"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",

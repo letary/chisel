@@ -29,7 +29,7 @@ serde_json = "1"
 # writes are built from the same one. To build against a checkout beside this repository instead
 # (a change in both projects at once; the same flag for `cargo test`):
 #   cargo build -j 8 --release --config 'patch."https://github.com/letary/tsundere".tsundere-vm.path="../../../../Research/tsundere/crates/vm"'
-tsundere-vm = { git = "https://github.com/letary/tsundere", rev = "3f9c8c383e7ef86eb03437462a0e819df2669eae", features = ["bundler"] }
+tsundere-vm = { git = "https://github.com/letary/tsundere", rev = "8fee0972fbf9e90191b5f94396fc861bb459a4fb", features = ["bundler"] }
 
 # The shipped binary's profile: chisel's own (a workspace does not take another's).
 [profile.release]
