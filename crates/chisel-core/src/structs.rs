@@ -49,6 +49,10 @@ enum Raw {
     Array(Box<Raw>),
     /// An object literal type's properties.
     Object(Vec<(String, Raw)>),
+    /// `number` (TypeScript's keyword: no hint for the engine, a number to chisel's inliner).
+    Num,
+    /// A tuple type (`readonly [number, number, number]`): an array, never a number.
+    Tuple,
     Other,
 }
 
@@ -89,6 +93,7 @@ pub struct ModuleTypes {
     classes: Vec<ClassInfo>,
     bindings: Vec<(BytePos, Raw)>,
     results: Vec<(BytePos, Raw)>,
+    optional: HashSet<BytePos>,
 }
 
 fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
@@ -107,6 +112,8 @@ fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
         TsType::TsTypeLit(l) => Raw::Object(props(&l.members, unresolved)),
         TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => Raw::Union(u.types.iter().map(|t| raw(t, unresolved)).collect()),
         TsType::TsParenthesizedType(p) => raw(&p.type_ann, unresolved),
+        TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword => Raw::Num,
+        TsType::TsTupleType(_) => Raw::Tuple,
         _ => Raw::Other,
     }
 }
@@ -242,6 +249,10 @@ impl Visit for Annotations<'_> {
     fn visit_binding_ident(&mut self, b: &BindingIdent) {
         if let Some(t) = &b.type_ann {
             self.t.bindings.push((b.id.span.lo, raw(&t.type_ann, self.unresolved)));
+            // An optional parameter (`p?: Vec3`) may be undefined (`Declared` leaves it out).
+            if b.id.optional {
+                self.t.optional.insert(b.id.span.lo);
+            }
         }
     }
     fn visit_function(&mut self, f: &Function) {
@@ -368,7 +379,7 @@ impl Resolver<'_> {
                 }
             }
             Raw::Union(ts) => ts.iter().for_each(|t| self.structs_of(m, t, structs, out, depth + 1)),
-            Raw::Array(_) | Raw::Object(_) | Raw::Other => {}
+            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Other => {}
         }
     }
 
@@ -401,7 +412,7 @@ impl Resolver<'_> {
             },
             Raw::Object(fields) => self.object(m, fields, k, depth + 1),
             Raw::Union(ts) => union_hint(ts.iter().filter_map(|t| self.hint(m, t, k, depth + 1)).collect()),
-            Raw::Other => None,
+            Raw::Num | Raw::Tuple | Raw::Other => None,
         }
     }
 
@@ -553,6 +564,117 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
             }
         }
     }
+}
+
+/// What chisel's own inliner (`inline.rs`) reads of the declarations, beside what the engine is
+/// handed: the class a binding, a function's result, a class's field or an array's elements is
+/// declared as EXACTLY (a class of any kind, by where its node starts; a union is no class: a
+/// `Vec3Like` may be a tuple), the bindings and results declared a number (`number`, `f64`, `i32`),
+/// and the bindings declared with a type that is never a number (a class, an interface, an object
+/// type, an array, a tuple, a typed array, a union of those: their `typeof` is not "number").
+/// TypeScript's declarations are trusted, as the engine's predictions trust them, never checked: a
+/// program that goes around them (`as any`) goes around them here too.
+#[derive(Default, Debug, Clone)]
+pub struct Declared {
+    /// A binding (by where its name starts) → the class (by where its node starts).
+    pub bindings: HashMap<BytePos, BytePos>,
+    /// A function's result (by where its node starts) → the class.
+    pub results: HashMap<BytePos, BytePos>,
+    /// A binding declared `C[]` → the class of its elements.
+    pub elements: HashMap<BytePos, BytePos>,
+    /// A class → its fields declared with a class, by name.
+    pub fields: HashMap<BytePos, HashMap<String, BytePos>>,
+    /// A class → its fields declared a number (`number`, `f64`, `i32`).
+    pub number_fields: HashMap<BytePos, HashSet<String>>,
+    pub numbers: HashSet<BytePos>,
+    pub number_results: HashSet<BytePos>,
+    pub objects: HashSet<BytePos>,
+}
+
+impl Resolver<'_> {
+    /// The class `t` (written in module `m`) is exactly: a class's name, or an alias of one.
+    fn exact(&self, m: usize, t: &Raw, depth: usize) -> Option<BytePos> {
+        let Raw::Ref(n, free) = t else { return None };
+        if depth > 16 {
+            return None;
+        }
+        let o = self.origin(m, n, *free, 0)?;
+        match self.decl(&o)? {
+            Decl::Class(pos) => Some(*pos),
+            Decl::Alias(a) => self.exact(o.0, &a.clone(), depth + 1),
+            _ => None,
+        }
+    }
+
+    /// Whether `t` (written in module `m`) is never a number: an object type of any kind, or a
+    /// union of them.
+    fn never_number(&self, m: usize, t: &Raw, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            Raw::Array(_) | Raw::Tuple | Raw::Object(_) => true,
+            Raw::Union(ts) => !ts.is_empty() && ts.iter().all(|t| self.never_number(m, t, depth + 1)),
+            Raw::Ref(n, free) => match self.origin(m, n, *free, 0) {
+                Some(o) => match self.decl(&o) {
+                    Some(Decl::Class(_)) | Some(Decl::Interface(_)) => true,
+                    Some(Decl::Alias(a)) => self.never_number(o.0, &a.clone(), depth + 1),
+                    _ => false,
+                },
+                None => *free && TypedArray::of_name(n).is_some(),
+            },
+            Raw::Num | Raw::Other => false,
+        }
+    }
+}
+
+/// The declarations the inliner reads ([`Declared`]), resolved across the modules as [`resolve`]
+/// resolves the struct classes.
+pub fn declared(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types, exists: &dyn Fn(&str) -> bool) -> Declared {
+    let r = Resolver { graph, infos, inject, exists };
+    let marker = |name: &str| (!name.is_empty()).then(|| inject.iter().find_map(|i| r.export(*i, name, 0))).flatten();
+    let (f64_marker, i32_marker) = (marker(&names.f64), marker(&names.i32));
+    let num = |m: usize, t: &Raw| matches!(t, Raw::Num) || r.is(m, t, &names.f64, f64_marker.as_ref(), 0) || r.is(m, t, &names.i32, i32_marker.as_ref(), 0);
+    let mut out = Declared::default();
+    for (m, info) in infos.iter().enumerate() {
+        for c in info.classes.iter().filter(|c| !c.pos.is_dummy()) {
+            let fields: HashMap<String, BytePos> = c.fields.iter().filter_map(|(n, t)| Some((n.clone(), r.exact(m, t, 0)?))).collect();
+            if !fields.is_empty() {
+                out.fields.insert(c.pos, fields);
+            }
+            let numbers: HashSet<String> = c.fields.iter().filter(|(_, t)| num(m, t)).map(|(n, _)| n.clone()).collect();
+            if !numbers.is_empty() {
+                out.number_fields.insert(c.pos, numbers);
+            }
+        }
+        for (at, t) in &info.bindings {
+            if info.optional.contains(at) {
+                continue;
+            }
+            if let Some(c) = r.exact(m, t, 0) {
+                out.bindings.insert(*at, c);
+            }
+            if let Raw::Array(e) = t {
+                if let Some(c) = r.exact(m, e, 0) {
+                    out.elements.insert(*at, c);
+                }
+            }
+            if num(m, t) {
+                out.numbers.insert(*at);
+            } else if r.never_number(m, t, 0) {
+                out.objects.insert(*at);
+            }
+        }
+        for (at, t) in &info.results {
+            if let Some(c) = r.exact(m, t, 0) {
+                out.results.insert(*at, c);
+            }
+            if num(m, t) {
+                out.number_results.insert(*at);
+            }
+        }
+    }
+    out
 }
 
 /// How many of the hints of `types` (`Types::hints`, `hint_results`, `fields`) have their node in

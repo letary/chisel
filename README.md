@@ -10,10 +10,12 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
   unused modules. To a general bundler a class is a single binding: use one static factory and you
   keep every method. chisel discovers classes/members structurally from the AST and drops the long
   tail of unused methods (and everything only they pulled in).
-- **Math chain fusion** — lower a `Vec3`-style method chain like `a.add(b).scale(s).dot(c)` to scalar
-  arithmetic at compile time, so no intermediate objects are allocated. The same scalar-replacement
-  machinery also fuses single-scalar value types: a `date()` chain like `date(x).add(1,'day').format(p)`
-  lowers to `formatImpl(toMs(x) + 86400000, p)` — the wrapper never allocates.
+- **Inlining and scalar replacement for struct classes** — a method of a class that implements the
+  SDK's `Struct` marker is replaced by its body at a call on a known instance, and an object of such
+  a class that does not escape is replaced by its fields as locals, so `a.add(b).scale(s).dot(c)` is
+  arithmetic on numbers and allocates nothing. No method is known by name: the rule reads the classes'
+  source. A single-scalar value type is fused by role: a `date()` chain like
+  `date(x).add(1,'day').format(p)` lowers to `formatImpl(toMs(x) + 86400000, p)`.
 
 Plus the usual: scope-hoisting linker, an import-free `inject` mechanism, the real SWC minifier
 (compress + mangle), source maps, ESM/IIFE output. Status: **working prototype**, see [PLAN.md](./PLAN.md).
@@ -37,28 +39,62 @@ dynamic-looking code: a dynamic `store[key]` *read* (e.g. a uniform `Proxy`) can
 so it doesn't force keep-all — only a dynamic `obj[key](...)` *call* does, and a numeric index `v[0]`
 is array access, not dispatch.
 
-### Math chain fusion (opt-in: `"fuse": true`)
+### Struct classes: inlining and scalar replacement (opt-in: `"fuse": true`)
 
-`a.add(b).scale(s).normalize().dot(c)` lowers to scalar arithmetic — no intermediate `Vec3` allocated;
-a scalar terminal like `.dot()`/`.length()` allocates nothing at all. Works for chains rooted at
-`new Vec3()`, array literals, **and typed local variables** (a fixpoint infers which locals hold a
-`Vec3`, so per-frame code like `dir.scale(speed*dt)` fuses). Reused values — a scalar applied 3×,
-`cross` components, the length in `normalize` — are **hoisted into a `const` temp** so nothing is
-recomputed (`Math.hypot` runs once); control-flow bodies are block-ified and arrow expression-bodies
-become blocks so the temp always lands in the right scope.
+A class is a **struct class** when it implements the SDK's `Struct` marker (the vocabulary's
+`types.struct`, resolved through the modules as `structs.rs` resolves it for the engine): its
+prototype's methods are not replaced at run time and nothing extends it, so a call on a known
+instance can only reach the class's own method. chisel then changes the program into another
+ordinary program, the same expressions in the same order (`inline.rs`):
 
-The same pass fuses **`date()` chains** — the single-scalar (epoch-ms) analog of a Vec3. Roots are the
+- **Inlining.** `recv.m(args)` on a known instance (`new C(...)`, `this` in `C`'s methods, a binding,
+  a result, a field or an array's elements declared exactly `C`, a local a fixpoint proves holds
+  one, the result of a method that builds one) becomes the method's body when the body is a straight
+  line: `const` / `let` declarations and expression statements, one `return` at its end, no closure,
+  `arguments`, `super`, private name, `delete`, `yield` or `await`, and no recursion. The receiver and
+  each argument are evaluated once, in order, receiver first: one that is not inert (a literal,
+  `this`, a binding nothing can change meanwhile) goes into a temp, a `const` before the statement
+  where the call is the first thing the statement evaluates, else a `let` assigned in a comma
+  expression at the call's place (a loop's test, a branch of `?:`). Defaults apply as JS applies
+  them. Getters and static members follow the same rule (`Vec3.up`, `m.position`); setters do not.
+- **The `*Like` helpers** are recognised by form, `(p) => p.F ?? p[N]`: on a known instance with a
+  field `F` a call folds to `p.F`, on an array literal to `p[N]`, on anything else (a tuple held in a
+  variable, a `Float32Array`) it stays the call, which computes what it did.
+- **Scalar replacement.** A `const` / `let` initialised with `new C(...)` (or a `?:` of two, or an array
+  literal) whose constructor is modelled at that site (run on what is known of its arguments:
+  `typeof x === "number"`, `x === undefined` and truthiness decided from their kinds, each field
+  stored once on every path) and whose object does not escape is never built: its fields are locals,
+  a write a local's assignment, `v = new C(...)` assignments of the locals, under any control flow.
+  An escape (passed to a call not inlined, returned, thrown, stored, aliased, captured by a closure,
+  any member that is no field) later in the block builds the object once, there, from the locals,
+  and it is the object from then on. An object read once for a field (`m.transformDirection(d).y`) is
+  that field's value.
+- **Size.** A body of at most 40 nodes is inlined everywhere (`Vec3.add` is 21, `cross` 40); a larger
+  one only at the sites where a trial pass finds an object dissolved thanks to it, and a body of
+  more than 120 (`Mat4.mul`: 354) at no more than two such sites per method.
+
+The result is **bit-identical** on every engine: it is the same expressions substituted, never
+reassociated (`tests/inline.rs` runs each program with the pass and without, readable and minified,
+on node, among them 4,000 randomized values through every inlined method of the SDK's math). The
+locals that hold a dissolved object's fields are typed by the tsundere engine's own inference, and the
+bindings that stay objects keep their predictions. An inlined body keeps its spans: a position in it
+(the bytecode's debug section, the text's source map) is the method's line, in the caller's frame.
+TypeScript's declarations are trusted as the engine's predictions trust them: a declared `Vec3` is
+taken to hold one, and a receiver that is null where a declaration said otherwise throws the same
+`TypeError` at a field read instead of the method's lookup. On the vector benchmarks (1,000 bodies
+pulled toward a point, chains of `cross` / `add` / `normalize`) it makes 2.4–4.2x faster code on
+QuickJS and node without its JIT, and the chains allocate nothing.
+
+Inlining runs before DCE, so a method no call reaches any more is dropped from the bundle.
+
+### Date chain fusion
+
+The **`date()` chains** are fused by role — the single-scalar (epoch-ms) value type. Roots are the
 `date(...)` factory (or a typed local); linear-unit `add`/`subtract` (ms…week) become scalar ms math;
 scalar terminals (`diff`/`valueOf`/`unix`/`isBefore`/…) allocate nothing; and the materializing
 terminals `format`/`timeAgo` lower to the SDK's module-private `formatImpl`/`timeAgoImpl(ms, …)`. An
 escaping linear chain rebuilds exactly one wrapper (`new DateValue(ms)`); calendar units (`month`/
 `year`) and local-tz `startOf`/`endOf` aren't closed-form, so those chains are left as real calls.
-
-Validated **bit-exact** against the un-fused output over 800+ randomized values — variable-rooted
-per-frame blocks, `normalize`/`length`/`distanceTo`, inside loops and arrow callbacks — since JS
-numbers are all f64 and the lowering never reassociates. On 100k-iteration loops it cuts `Vec3`
-allocations 43–57% with identical results. Fusion runs before DCE, so the inlined methods then
-disappear from the bundle too.
 
 ### Curve chain fusion + validation (particle config)
 
@@ -138,16 +174,21 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
 - `vocab` — the SDK's **vocabulary manifest**: every SDK name the passes key on. The passes are
   algorithms over SDK-shaped code; the names they look for (the UI factories and their raw
   builders, the builder methods that keep a chain a node, the signal factories and `.value`, the
-  Vec3 / date / curve names and the methods each fusion lowers, the component-write helpers and
-  hook, the asset macro) belong to the SDK, which declares them in one object and passes it here.
+  date / curve names and the methods each fusion lowers, the component-write helpers and hook, the
+  asset macro, the number types and the struct marker) belong to the SDK, which declares them in one
+  object and passes it here.
   With `vocab`, its entries **replace** the built-in ones (a list is never merged); without, the
   built-in defaults apply (the schema-1 manifest, the fallback for an older SDK). Shape and docs:
   [`crates/chisel-core/src/vocab.rs`](crates/chisel-core/src/vocab.rs); the LeCodes SDK's manifest
   (`sdk/src/chisel.ts`) is copied to [`fixtures/vocab.json`](fixtures/vocab.json), which the pass
-  tests run on. Groups: `ui`, `signals`, `fusion` (`vec3`, `date`, `curve`), `compWrite`, `assets`,
-  `types` (schema 2: the declared number types and their gates, below).
-  Role maps (`fusion.vec3.methods`, `fusion.date.methods`, `fusion.curve.stops`, `…range`) name the
-  SDK method each lowering mirrors — the lowering itself stays in chisel.
+  tests run on. Groups: `ui`, `signals`, `fusion` (`date`, `curve`; schema 1: `vec3`), `compWrite`, `assets`,
+  `types` (schema 2: the declared number types and their gates, below, and the struct marker).
+  Role maps (`fusion.date.methods`, `fusion.curve.stops`, `…range`) name the SDK method each
+  lowering mirrors — the lowering itself stays in chisel. The math types have none: they are struct
+  classes, whose methods chisel reads from their source, so schema 2 needs no `fusion.vec3`. A
+  manifest that names one (schema 1's role map of the old Vec3 fusion, or a schema-2 manifest
+  written before the group was dropped) has its `class` taken as a struct class by the inliner, so
+  an SDK published before the marker keeps its chains fused; its other fields are read and ignored.
   `schema` is the manifest's contract version: a **newer** schema than this chisel implements is a
   hard error (upgrade chisel); a group, field or role a manifest omits takes its default (how an
   older schema stays readable — a role is switched off by mapping it to `""`, not by omitting it);
@@ -162,6 +203,9 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab }`. Output: `{ code, map
 
 - `diagnostics` — non-fatal build-time findings, `path:line:col: message` (today: particle curve
   chains the engine would reject; reported whether or not `fuse` is set).
+- `CHISEL_INLINE_LOG` (environment, `1` for stderr, else a file to append to): what the inliner did
+  to the code that ships — the call sites inlined by method, the calls kept and why, the objects
+  dissolved and the ones that stayed with why, and where the `new` of struct classes left stand.
 
 Helpers: `node scripts/run.mjs <file|dir>` runs a quick bundle; `node scripts/robustness.mjs` runs a
 broad JS/TS syntax corpus through the binary and checks each survives;
@@ -171,7 +215,8 @@ broad JS/TS syntax corpus through the binary and checks each survives;
 
 ```
 parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify identities
-  → [fusion] → Phase B: member-aware reachability DCE → Phase C: concat in dep order
+  → [struct inlining + scalar replacement, date / curve fusion] → Phase B: member-aware reachability
+  DCE → Phase C: concat in dep order
   → Phase D: hygiene → [minify: SWC compress + top-level mangle] → emit (+ source map)
 ```
 
@@ -209,7 +254,7 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
 - **Minify** runs the real SWC minifier (compress + top-level mangle). The fully-linked bundle is one
   closed scope with no exports, so every top-level binding is private and renameable; free identifiers
   are exactly the host globals, which the resolver marks `unresolved` so they pass through by name.
-  Bit-exact with fusion (no float reassociation). A class keeps its name (`keep_classnames`):
+  Bit-exact with inlining and fusion (no float reassociation). A class keeps its name (`keep_classnames`):
   `Class.name` is the written one on every engine.
 - **A back end gets the tree** (`Hooks::tree`, `Tree`): the module the printer prints, after the
   minifier, with the source map its spans belong to and the functions' real names (`real_names.rs`:
@@ -234,8 +279,9 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
 
 ## Tests
 
-`cargo test` covers strip/codegen, the linker, static & instance method DCE, fusion (math, date, and
-curve payloads + diagnostics), user-code tree-shaking, `define`/default-export handling, and source
-maps. `node scripts/robustness.mjs` runs a broad syntax corpus (destructuring, private fields,
+`cargo test` covers strip/codegen, the linker, static & instance method DCE, the struct inliner and
+scalar replacement (`tests/inline.rs`: run on node with the pass and without, on a copy of the SDK's
+math in `fixtures/math-sdk/`), date and curve fusion (payloads + diagnostics), user-code
+tree-shaking, `define`/default-export handling, and source maps. `node scripts/robustness.mjs` runs a broad syntax corpus (destructuring, private fields,
 generators, enums, namespaces, …) through the binary, readable and minified, and executes each;
 `node scripts/curve-exact.mjs` proves fused curve payloads are bit-identical to the builders'.

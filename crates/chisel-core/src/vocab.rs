@@ -1,7 +1,9 @@
 //! The SDK's vocabulary: every SDK name a pass keys on.
 //!
 //! chisel's passes are algorithms over SDK-shaped code (UI factory calls and builder chains, signal
-//! reads, Vec3 / date math, particle curves, component writes, the asset macro). The NAMES they key
+//! reads, date chains, particle curves, component writes, the asset macro, the declared types and
+//! the struct marker the inliner keys on: `inline.rs` reads the struct classes' methods from their
+//! source, by no name). The NAMES they key
 //! on belong to the SDK and change with it, so the SDK declares them in one manifest (LeCodes:
 //! `sdk/src/chisel.ts`) and the bundler passes it as `Input.vocab`. A bundle with `vocab` uses the
 //! manifest's entries in place of the built-in ones — a list the manifest gives replaces the default
@@ -29,7 +31,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-/// The manifest schema this chisel implements. Schema 2 added `types`.
+/// The manifest schema this chisel implements. Schema 2 added `types` (the struct marker among
+/// them), which makes `fusion.vec3` needless.
 pub const SCHEMA: u64 = 2;
 
 /// The whole manifest. Every group is optional on the wire: a missing one takes its default.
@@ -51,7 +54,7 @@ impl Vocab {
     /// schema is read first, so a newer manifest fails with an upgrade message rather than whatever
     /// shape error its new fields would produce.
     pub fn from_input(raw: Option<&serde_json::Value>) -> anyhow::Result<Vocab> {
-        let Some(raw) = raw else { return Ok(Vocab::default()) };
+        let Some(raw) = raw else { return Ok(Vocab::builtin()) };
         let Some(given) = raw.get("schema") else {
             anyhow::bail!("vocab: missing `schema` (the manifest's integer contract version)");
         };
@@ -63,7 +66,14 @@ impl Vocab {
                 "vocab: the SDK's vocabulary manifest is schema {schema}, this chisel implements schema {SCHEMA} — upgrade @letary/chisel"
             );
         }
-        serde_json::from_value(raw.clone()).map_err(|e| anyhow::anyhow!("vocab: {e}"))
+        let mut v: Vocab = serde_json::from_value(raw.clone()).map_err(|e| anyhow::anyhow!("vocab: {e}"))?;
+        // Schema 1's Vec3 class, its default when the manifest omits the group. A schema-2 manifest
+        // needs none (its classes implement the marker); one that still names it (an SDK written
+        // before schema 2 dropped the group) is read the same, the class a struct class already.
+        if schema < 2 {
+            v.fusion.vec3 = Some(v.fusion.vec3.take().unwrap_or_default());
+        }
+        Ok(v)
     }
 }
 
@@ -78,6 +88,16 @@ impl Default for Vocab {
             assets: Assets::default(),
             types: Types::default(),
         }
+    }
+}
+
+impl Vocab {
+    /// The built-in defaults, as an SDK without a manifest needs them: schema 1's, its Vec3 class
+    /// among them.
+    pub fn builtin() -> Vocab {
+        let mut v = Vocab::default();
+        v.fusion.vec3 = Some(LegacyVec3::default());
+        v
     }
 }
 
@@ -168,123 +188,36 @@ impl Default for Signals {
     }
 }
 
-/// The chain fusers (`fusion.rs`, `curve.rs`).
+/// The chain fusers (`fusion.rs`: date chains, `curve.rs`), and schema 1's Vec3 class.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Fusion {
-    pub vec3: Vec3,
+    /// Schema 1's (see [`LegacyVec3`]); schema 2 has no need of it, and reads it where it is given.
+    pub vec3: Option<LegacyVec3>,
     pub date: Date,
     pub curve: Curve,
 }
 
-/// Vec3 chain fusion.
+/// Schema 1's `fusion.vec3`: the Vec3 class and the role map of the chain fusion that lowered its
+/// methods by role. chisel no longer has role lowerings: it inlines the methods of struct classes
+/// and replaces their objects by their fields (`inline.rs`), a class being one by what it
+/// implements (`types.struct`, schema 2). An SDK of schema 1 predates the marker; the class it
+/// names here is taken as a struct class by the inliner (not by the engine, which it is never
+/// handed to), so its chains stay fused. Only `class` is read; the other fields are accepted and
+/// ignored. Without a manifest (an SDK older than it) the class is `Vec3`, as before.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct Vec3 {
-    /// The class (an inject export): `new Vec3(…)` roots a chain and materializes an escaping one.
+#[serde(default, deny_unknown_fields)]
+pub struct LegacyVec3 {
     pub class: String,
-    /// The component fields, in order (a Vec3-typed local `v` decomposes to `v.x, v.y, v.z`).
-    pub fields: [String; 3],
-    /// Statics that yield a Vec3 (`Vec3.up`, `Vec3.from(…)`) — local type inference.
-    pub statics: Vec<String>,
-    /// Instance methods that return a Vec3 — local type inference (broader than the fused set).
-    pub returning: Vec<String>,
-    /// The methods the pass lowers, by role.
-    pub methods: Vec3Methods,
+    pub fields: serde_json::Value,
+    pub statics: serde_json::Value,
+    pub returning: serde_json::Value,
+    pub methods: serde_json::Value,
 }
 
-impl Default for Vec3 {
+impl Default for LegacyVec3 {
     fn default() -> Self {
-        Vec3 {
-            class: "Vec3".into(),
-            fields: ["x".into(), "y".into(), "z".into()],
-            statics: strings(&["up", "down", "left", "right", "forward", "back", "zero", "one", "from"]),
-            returning: strings(&[
-                "add", "sub", "mul", "div", "scale", "negate", "scaleAndAdd", "cross", "lerp", "clamp", "min",
-                "max", "reflect", "project", "rotateX", "rotateY", "rotateZ", "rotate", "transform", "withX",
-                "withY", "withZ", "clone", "normalize", "copy", "set",
-            ]),
-            methods: Vec3Methods::default(),
-        }
-    }
-}
-
-/// A Vec3 method the fuser lowers. The lowering of each role mirrors that method's body in the SDK
-/// (the algorithm); the manifest only names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Vec3Op {
-    Add,
-    Sub,
-    Mul,
-    Scale,
-    Negate,
-    ScaleAndAdd,
-    Cross,
-    Normalize,
-    Dot,
-    LengthSq,
-    Length,
-    DistanceTo,
-}
-
-/// The SDK name of each [`Vec3Op`].
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct Vec3Methods {
-    pub add: String,
-    pub sub: String,
-    pub mul: String,
-    pub scale: String,
-    pub negate: String,
-    pub scale_and_add: String,
-    pub cross: String,
-    pub normalize: String,
-    pub dot: String,
-    pub length_sq: String,
-    pub length: String,
-    pub distance_to: String,
-}
-
-impl Vec3Methods {
-    /// The role `name` plays, if the fuser lowers it.
-    pub fn op(&self, name: &str) -> Option<Vec3Op> {
-        use Vec3Op::*;
-        [
-            (&self.add, Add),
-            (&self.sub, Sub),
-            (&self.mul, Mul),
-            (&self.scale, Scale),
-            (&self.negate, Negate),
-            (&self.scale_and_add, ScaleAndAdd),
-            (&self.cross, Cross),
-            (&self.normalize, Normalize),
-            (&self.dot, Dot),
-            (&self.length_sq, LengthSq),
-            (&self.length, Length),
-            (&self.distance_to, DistanceTo),
-        ]
-        .into_iter()
-        .find(|(n, _)| n.as_str() == name)
-        .map(|(_, op)| op)
-    }
-}
-
-impl Default for Vec3Methods {
-    fn default() -> Self {
-        Vec3Methods {
-            add: "add".into(),
-            sub: "sub".into(),
-            mul: "mul".into(),
-            scale: "scale".into(),
-            negate: "negate".into(),
-            scale_and_add: "scaleAndAdd".into(),
-            cross: "cross".into(),
-            normalize: "normalize".into(),
-            dot: "dot".into(),
-            length_sq: "lengthSq".into(),
-            length: "length".into(),
-            distance_to: "distanceTo".into(),
-        }
+        LegacyVec3 { class: "Vec3".into(), fields: Default::default(), statics: Default::default(), returning: Default::default(), methods: Default::default() }
     }
 }
 
@@ -326,7 +259,8 @@ impl Default for Date {
     }
 }
 
-/// A date method the fuser lowers (see [`Vec3Op`]).
+/// A date method the fuser lowers (the lowering of each role mirrors that method's body in the SDK:
+/// the algorithm; the manifest only names it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateOp {
     Add,

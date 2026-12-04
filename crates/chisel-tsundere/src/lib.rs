@@ -131,7 +131,7 @@ pub fn report(tree: &Tree, used: &engine::TableReport) -> String {
     if !tree.types.structs.is_empty() {
         let (classes, predictions, made) = chisel_core::structs::present(tree.module, tree.types);
         out += &format!(
-            "structs: {} declared, {} in the tree, {} compiled as structs; predictions: {} declared ({} bindings, {} results), {} in the tree, {} taken; guarded field reads {} ({} of them a helper's call or a `??`), writes {}; field reads the bundler made (fusion's) {}, {} of them guarded, {} alone in untyped code (property reads)\n",
+            "structs: {} declared, {} in the tree, {} compiled as structs; predictions: {} declared ({} bindings, {} results), {} in the tree, {} taken; guarded field reads {} ({} of them a helper's call or a `??`), writes {}; field reads the bundler made {}, {} of them guarded, {} alone in untyped code (property reads)\n",
             tree.types.structs.len(),
             classes,
             used.structs,
@@ -362,12 +362,22 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
         assert!(!out.code.contains("Struct") && !out.code.contains("f64"), "{}", out.code);
     }
 
-    /// Chain fusion composes with the struct classes: the locals it proves hold a Vec3 are
-    /// predictions (their names' places survive the minifier, which splits a declaration from its
-    /// value), so the field reads it writes on them are guarded reads.
+    /// Inlining composes with the struct classes: an object that stays one (it escapes) is held by
+    /// a local whose prediction is its class (its name's place survives the minifier, which splits
+    /// a declaration from its value), so the field reads the inlined methods make on it are
+    /// guarded reads; the objects that do not escape are their fields, plain locals.
     #[test]
-    fn fusion_s_field_reads_are_guarded() {
-        let main = "function f(k: number) {\n  const a = new Vec3(k, 2, 3);\n  const b = a.add([4, 5, 6]);\n  return b.dot(a) * k;\n}\nconsole.log(f(1), f(2));\n";
+    fn inlined_field_reads_are_guarded() {
+        let main = "function f(k: number, out: Vec3[]) {
+  const a = new Vec3(k, 2, 3);
+  a.x = a.x * 2;
+  out.push(a);
+  const b = a.add([4, 5, 6]);
+  return b.dot(a) * k;
+}
+const out: Vec3[] = [];
+console.log(f(1, out), f(2, out), out.length);
+";
         let mut files = struct_files();
         files[0] = ("/main.ts", main);
         let mut i = input(&files, true);
@@ -377,10 +387,13 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
             seen = Some(engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap().1);
         }) });
         assert!(out.error.is_none(), "{:?}", out.error);
-        // `b.dot(a)` is fused to arithmetic on the fields of `a` and `b`.
-        assert!(!out.code.contains(".dot("), "{}", out.code);
+        assert!(!out.code.contains(".dot(") && !out.code.contains(".add("), "{}", out.code);
         let used = seen.unwrap();
-        assert!(used.synthetic_reads >= 6, "{used:?}\n{}", out.code);
+        assert!(used.dropped.is_empty(), "{:?}", used.dropped);
+        // `a.x`, `a.y`, `a.z` of `add`, `a.x`, `a.y` of `dot`: `a` escaped, its reads are guarded
+        // (the ones the inlined code keeps the method's places for, and those it made).
+        assert!(used.field_reads + used.synthetic_reads >= 5 && used.predictions >= 1, "{used:?}
+{}", out.code);
     }
 
     /// A struct class that breaks the rules fails the build at its place in the module.

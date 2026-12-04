@@ -133,67 +133,6 @@
     "value": "value"
   },
   "fusion": {
-    "vec3": {
-      "class": "Vec3",
-      "fields": [
-        "x",
-        "y",
-        "z"
-      ],
-      "statics": [
-        "up",
-        "down",
-        "left",
-        "right",
-        "forward",
-        "back",
-        "zero",
-        "one",
-        "from"
-      ],
-      "returning": [
-        "add",
-        "sub",
-        "mul",
-        "div",
-        "scale",
-        "negate",
-        "scaleAndAdd",
-        "cross",
-        "lerp",
-        "clamp",
-        "min",
-        "max",
-        "reflect",
-        "project",
-        "rotateX",
-        "rotateY",
-        "rotateZ",
-        "rotate",
-        "transform",
-        "withX",
-        "withY",
-        "withZ",
-        "clone",
-        "normalize",
-        "copy",
-        "set"
-      ],
-      "methods": {
-        "add": "add",
-        "sub": "sub",
-        "mul": "mul",
-        "scale": "scale",
-        "negate": "negate",
-        "scaleAndAdd": "scaleAndAdd",
-        "cross": "cross",
-        "normalize": "normalize",
-        "dot": "dot",
-        "lengthSq": "lengthSq",
-        "length": "length",
-        "distanceTo": "distanceTo"
-      }
-    },
     "date": {
       "factory": "date",
       "class": "DateValue",

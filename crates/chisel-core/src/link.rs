@@ -793,27 +793,14 @@ pub fn link(
         graph.modules[i].module.visit_mut_with(&mut relinker);
     }
 
-    // --- math chain fusion (runs before DCE so fused-away methods become dead). ---
+    // --- struct classes: their methods inlined, their objects replaced by their fields (`inline.rs`),
+    // before DCE so the methods no call reaches any more are dropped. The locals left holding an
+    // instance become the engine's predictions. ---
+    let mut inlined = None;
     if fuse {
         let names = &vocab.fusion;
-        if let Some(t) = sdk_map.get(&Atom::from(names.vec3.class.as_str())) {
-            let key = (t.sym.clone(), t.ctxt);
-            // The class's node, for the predictions of the locals fusion proves hold one.
-            let class = graph.modules.iter().find_map(|m| {
-                m.module.body.iter().find_map(|item| match item_decl(item) {
-                    Some(Decl::Class(c)) if c.ident.sym == key.0 && c.ident.ctxt == key.1 => Some(c.class.span.lo),
-                    _ => None,
-                })
-            });
-            for i in 0..n {
-                let (_, vars) = crate::fusion::fuse_module(&mut graph.modules[i].module, key.clone(), &names.vec3);
-                if let Some(class) = class.filter(|c| graph.types.structs.contains_key(c)) {
-                    for at in vars {
-                        graph.types.predicted.entry(at).or_insert(class);
-                    }
-                }
-            }
-        }
+        let legacy = names.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
+        inlined = Some(crate::inline::run(graph, legacy));
         // Date chains: the `date()` value type. Enabled only when its module still declares the
         // internal helpers the lowering emits references to (so it degrades safely if datetime.ts
         // is refactored). All date-module top-levels share `date`'s top_level_ctxt.
@@ -1276,6 +1263,34 @@ pub fn link(
                     None => {}
                 },
             }
+        }
+    }
+
+    // `CHISEL_INLINE_LOG`: what the inliner did to the code that ships (`1`: on stderr, else the file
+    // the report is appended to).
+    if let (Some(stats), Some(log)) = (&inlined, std::env::var_os("CHISEL_INLINE_LOG")) {
+        let live = |s: &crate::inline::Site| {
+            let m = &graph.modules[s.module];
+            let Some(item) = m.module.body.get(s.item) else { return false };
+            if !item_is_kept(item, s.module, m.top_level_ctxt, &user, &reached) {
+                return false;
+            }
+            match (&s.member, item_decl(item)) {
+                (Some((name, is_static)), Some(Decl::Class(cd))) => {
+                    let k = (cd.ident.sym.clone(), m.top_level_ctxt);
+                    let name = Atom::from(name.as_str());
+                    reached.contains(&if *is_static { Unit::Static(k, name) } else { Unit::Instance(k, name) })
+                }
+                _ => true,
+            }
+        };
+        let mut summary = stats.summary(&live);
+        summary.built = crate::inline::census(&body, &stats.classes);
+        let text = summary.report();
+        if log == "1" {
+            eprint!("{text}");
+        } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = std::io::Write::write_all(&mut f, text.as_bytes());
         }
     }
 

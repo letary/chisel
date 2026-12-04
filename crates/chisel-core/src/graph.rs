@@ -255,6 +255,8 @@ pub struct ModuleGraph {
     pub typed: HashSet<usize>,
     /// What each module says of types, for the struct classes (`structs.rs`), by module id.
     pub type_info: Vec<crate::structs::ModuleTypes>,
+    /// The declarations the inliner reads (`structs::Declared`), resolved once the graph is built.
+    pub declared: crate::structs::Declared,
 }
 
 impl ModuleGraph {
@@ -579,7 +581,7 @@ pub fn build(
         modules[i].imports = resolved;
     }
 
-    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info };
+    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default() };
 
     // Reactive-UI desugaring (memoized children maps + auto-wrapped signal reads), over the WHOLE
     // graph: a signal imported from another module is a signal where it is read. Keys on free

@@ -25,7 +25,8 @@ place in the module).
 chisel changes the program; the engine executes it.
 
 - **chisel** turns the program into another program that is still ordinary JS and runs on every
-  engine: linking, tree-shaking, chain fusion, the minifier. It knows the modules, the types as
+  engine: linking, tree-shaking, inlining a struct class's methods and replacing its objects by
+  their fields, chain fusion, the minifier. It knows the modules, the types as
   written, and the SDK (through the vocabulary).
 - **The engine** decides how the tree it is given runs: how values and objects lie in memory, the
   instructions, the checks at run time, the JIT. It knows nothing of the SDK: a name reaches it

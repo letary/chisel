@@ -1,7 +1,7 @@
 //! chisel-core — a method-granular bundler for TypeScript SDK-as-globals projects.
 //!
 //! Pipeline (built up across milestones): parse → graph → inject → resolve-types →
-//! method-DCE → chain-fusion → link → emit. M0 wires parse → strip → codegen for a single
+//! struct inlining and chain fusion → method-DCE → link → emit. M0 wires parse → strip → codegen for a single
 //! entry file so the toolchain is proven end to end.
 
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ pub mod emit;
 pub mod flatten_ui;
 pub mod fusion;
 pub mod graph;
+pub mod inline;
 pub mod link;
 pub mod parse;
 pub mod reactive_ui;
@@ -58,7 +59,9 @@ pub struct Input {
     pub format: Format,
     #[serde(default)]
     pub minify: bool,
-    /// Enable math chain fusion (scalar replacement of `Vec3` chains). Off by default.
+    /// Enable the value-type passes: struct classes' methods inlined and their objects replaced by
+    /// their fields (`inline.rs`), date chains fused (`fusion.rs`), curve chains folded
+    /// (`curve.rs`, whose validation runs regardless). Off by default.
     #[serde(default)]
     pub fuse: bool,
     /// Asset path → URL map. `import x from './hero.png'` and `asset('./hero.png')` are resolved to
@@ -94,7 +97,7 @@ pub struct Input {
     #[serde(default)]
     pub flatten_ui: bool,
     /// The SDK's vocabulary manifest — every SDK name the passes key on (UI factories and builder
-    /// methods, signal factories, the Vec3 / date / curve names, the component-write helpers, the
+    /// methods, signal factories, the date / curve names, the struct marker, the component-write helpers, the
     /// asset macro). When present, its entries replace the built-in ones (a group or field it omits
     /// takes the default — how an older schema stays readable); absent, the built-in defaults (an
     /// SDK older than the manifest). A manifest with a newer `schema` than this chisel implements is
@@ -200,6 +203,8 @@ fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn F
         g.types.gates = types::gates(&g, &inject_ids, &vocab.types);
         // The struct classes and the predictions, resolved across the modules.
         let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
+        // What the inliner trusts of the declarations (`inline.rs`).
+        g.declared = structs::declared(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
         (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
         (g.types.hints, g.types.hint_results, g.types.fields) = (s.hints, s.hint_results, s.fields);
         for (at, n) in s.numbers {
@@ -223,7 +228,8 @@ fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn F
 
         let mut diagnostics = Vec::new();
         let merged = link::link(&mut g, entry_id, &inject_ids, input.fuse, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics)?;
-        // After the linker: fusion adds the locals it proves hold a Vec3 to the predictions.
+        // After the linker: the inliner adds the locals it proves hold a struct's instance to the
+        // predictions.
         let table = std::mem::take(&mut g.types);
         let (cm_of, names_of, types_of) = (&cm, &names, &table);
         let mut tree = back_end.map(|f| move |module: &swc_core::ecma::ast::Module| f(Tree { module, cm: cm_of, names: names_of, types: types_of }));

@@ -250,52 +250,65 @@ fn m3_numeric_index_does_not_keep_all_methods() {
     assert!(out.code.contains("function read"), "read must survive:\n{}", out.code);
 }
 
-// ---- M4: math chain fusion --------------------------------------------------------------------
+// ---- M4: struct classes inlined (the math chain fusion's successor, `inline.rs`) -----------------
+
+/// A Vec3 of the SDK's kind: a struct class (the free name `Struct`, as an SDK without an inject
+/// entry for the marker writes it), its fields declared, its methods plain.
+const STRUCT_VEC: &str = "export class Vec3 implements Struct {
+  x: number
+  y: number
+  z: number
+  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
+  add(v: any): Vec3 { return new Vec3(this.x+v[0], this.y+v[1], this.z+v[2]) }
+  plus(v: any): Vec3 { return new Vec3(this.x+v.x, this.y+v.y, this.z+v.z) }
+  scale(s: number): Vec3 { return new Vec3(this.x*s, this.y*s, this.z*s) }
+  dot(v: any): number { return this.x*v[0]+this.y*v[1]+this.z*v[2] }
+  inner(v: any): number { return this.x*v.x+this.y*v.y+this.z*v.z }
+  normalize(): Vec3 { const l = Math.hypot(this.x,this.y,this.z); return l===0 ? new Vec3(0,0,0) : new Vec3(this.x/l, this.y/l, this.z/l) }
+}";
+
+fn struct_bundle(main: &str) -> String {
+    let files = [("/main.ts", main), ("/sdk/inject.ts", "export { Vec3 } from './vec'"), ("/sdk/vec.ts", STRUCT_VEC)]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<HashMap<_, _>>();
+    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify: false, fuse: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None });
+    assert!(out.error.is_none(), "error: {:?}", out.error);
+    out.code
+}
 
 #[test]
 fn m4_fusion_inlines_chain_and_dces_methods() {
-    let files = [
-        ("/main.ts", "const r = new Vec3(1,2,3).add([10,0,0]).scale(2).dot([1,0,0])\nconsole.log(r)"),
-        ("/sdk/inject.ts", "export { Vec3 } from './vec'"),
-        (
-            "/sdk/vec.ts",
-            "export class Vec3 {\n  constructor(public x: number, public y: number, public z: number) {}\n  add(v: any): Vec3 { return new Vec3(this.x+v[0], this.y+v[1], this.z+v[2]) }\n  scale(s: number): Vec3 { return new Vec3(this.x*s, this.y*s, this.z*s) }\n  dot(v: any): number { return this.x*v[0]+this.y*v[1]+this.z*v[2] }\n}",
-        ),
-    ]
-    .iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect::<HashMap<_, _>>();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify: false, fuse: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None });
-    assert!(out.error.is_none(), "error: {:?}", out.error);
-    let c = out.code;
-    // The whole chain is a scalar terminal → fully inlined, no method calls, no Vec3 allocation.
-    assert!(!c.contains(".add("), "add call should be fused away:\n{c}");
-    assert!(!c.contains(".dot("), "dot call should be fused away:\n{c}");
-    assert!(!c.contains("new Vec3"), "no Vec3 should be allocated:\n{c}");
-    assert!(!c.contains("class Vec3"), "Vec3 class should be DCE'd after fusion:\n{c}");
-    assert!(c.contains("console.log"), "result still logged:\n{c}");
+    // A chain that ends in a number: every method inlined, every object replaced by its fields.
+    let c = struct_bundle("function f(): number { return new Vec3(1,2,3).add([10,0,0]).scale(2).dot([1,0,0]) }
+console.log(f())");
+    assert!(!c.contains(".add("), "add call should be inlined:
+{c}");
+    assert!(!c.contains(".dot("), "dot call should be inlined:
+{c}");
+    assert!(!c.contains("new Vec3"), "no Vec3 should be allocated:
+{c}");
+    assert!(!c.contains("class Vec3"), "Vec3 class should be DCE'd after inlining:
+{c}");
+    assert!(c.contains("console.log"), "result still logged:
+{c}");
 }
 
 #[test]
 fn m4_fusion_variable_rooted_chain() {
-    // Chains rooted at typed local variables fuse (the per-frame pattern), not just literals.
-    let files = [
-        ("/main.ts", "const a = new Vec3(1,2,3)\nconst b = new Vec3(4,5,6)\nconst r = a.add(b).scale(2).dot(b)\nconsole.log(r)"),
-        ("/sdk/inject.ts", "export { Vec3 } from './vec'"),
-        (
-            "/sdk/vec.ts",
-            "export class Vec3 {\n  constructor(public x: number, public y: number, public z: number) {}\n  add(v: any): Vec3 { return new Vec3(this.x+v.x, this.y+v.y, this.z+v.z) }\n  scale(s: number): Vec3 { return new Vec3(this.x*s, this.y*s, this.z*s) }\n  dot(v: any): number { return this.x*v.x+this.y*v.y+this.z*v.z }\n}",
-        ),
-    ]
-    .iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect::<HashMap<_, _>>();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify: false, fuse: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None });
-    assert!(out.error.is_none(), "error: {:?}", out.error);
-    let c = out.code;
-    assert!(!c.contains(".add(") && !c.contains(".scale(") && !c.contains(".dot("), "chain on typed vars should fully fuse:\n{c}");
-    // `a` and `b` survive (their fields are read) but their methods are DCE'd after fusion.
-    assert!(c.contains("new Vec3(1, 2, 3)"), "roots kept:\n{c}");
+    // Chains rooted at locals the fixpoint proves hold a Vec3 are inlined, at a module's top level
+    // too (its temps are module bindings there; its objects stay: top-level code runs once).
+    let c = struct_bundle("const a = new Vec3(1,2,3)
+const b = new Vec3(4,5,6)
+const r = a.plus(b).scale(2).inner(b)
+console.log(r)");
+    assert!(!c.contains(".plus(") && !c.contains(".scale(") && !c.contains(".inner("), "chain on typed vars should be inlined:
+{c}");
+    // `a` and `b` survive (their fields are read) but their methods are DCE'd after inlining.
+    assert!(c.contains("new Vec3(1, 2, 3)"), "roots kept:
+{c}");
+    assert!(!c.contains("inner(v)"), "the methods are dropped:
+{c}");
 }
 
 // ---- date chain fusion (single-scalar) --------------------------------------------------------
@@ -381,23 +394,19 @@ fn date_fusion_leaves_calendar_units_alone() {
 
 #[test]
 fn m4_fusion_normalize_hoists_hypot_once() {
-    let files = [
-        ("/main.ts", "const v = new Vec3(3,4,0).normalize()\nconsole.log(v.x, v.y)"),
-        ("/sdk/inject.ts", "export { Vec3 } from './vec'"),
-        (
-            "/sdk/vec.ts",
-            "export class Vec3 {\n  constructor(public x: number, public y: number, public z: number) {}\n  normalize(): Vec3 { const l = Math.hypot(this.x,this.y,this.z); return l===0 ? new Vec3(0,0,0) : new Vec3(this.x/l, this.y/l, this.z/l) }\n}",
-        ),
-    ]
-    .iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect::<HashMap<_, _>>();
-    let out = bundle(Input { files, entry: "/main.ts".into(), scan: false, inject: vec!["/sdk/inject.ts".into()], format: Format::Esm, minify: false, fuse: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: common::sdk_vocab(), names: None });
-    assert!(out.error.is_none(), "error: {:?}", out.error);
-    let c = out.code;
-    assert!(!c.contains(".normalize("), "normalize call should be fused:\n{c}");
-    assert_eq!(c.matches("Math.hypot(").count(), 1, "hypot must be computed exactly once (hoisted temp):\n{c}");
-    assert!(c.contains("__chisel_"), "a temp should be hoisted:\n{c}");
+    // A local of the inlined body is computed once, in a temp of its own.
+    let c = struct_bundle("const v = new Vec3(3,4,0).normalize()
+console.log(v.x, v.y)
+function f(k: number): number { const w = new Vec3(k,4,0).normalize(); return w.x + w.y }
+console.log(f(3))");
+    assert!(!c.contains(".normalize("), "normalize call should be inlined:
+{c}");
+    assert_eq!(c.matches("Math.hypot(").count(), 2, "hypot must be computed exactly once per call (hoisted temp):
+{c}");
+    assert!(c.contains("__chisel_"), "a module-level temp has chisel's name:
+{c}");
+    assert!(c.contains("const l = Math.hypot("), "a block's temp is a `const` before its statement:
+{c}");
 }
 
 // ---- M5: user-code tree-shaking ---------------------------------------------------------------
