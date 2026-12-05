@@ -3,6 +3,8 @@ name = "chisel-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The tests are one program, tests/all.rs: each file under tests/ is a module of it.
+autotests = false
 
 [dependencies]
 serde = { workspace = true }
@@ -21,3 +23,7 @@ swc_core = { version = "85.1.1", features = [
     "ecma_minifier",
     "common_sourcemap",
 ] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

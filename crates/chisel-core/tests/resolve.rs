@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use chisel_core::{Hooks, Input, Resolved};
 
-mod common;
+use crate::common;
 
 fn files(list: &[(&str, &str)]) -> HashMap<String, String> {
     list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()

@@ -838,7 +838,8 @@ pub fn build(
     }
 
     // The compatibility mode: a member read by name on a bridge's global is its import, in every
-    // module (a member some module writes stays the global's everywhere).
+    // module (a member some module writes stays the global's everywhere, and one the table does not
+    // name stays as written).
     if let Some(l) = linked.as_mut().filter(|l| l.table.compat) {
         let globals = host::Globals::new(l);
         let mut written = HashSet::new();
@@ -847,10 +848,7 @@ pub fn build(
         }
         let mut stats = host::Stats::default();
         for m in modules.iter_mut() {
-            let mut c = host::Compat { globals: &globals, unresolved: m.unresolved_ctxt, written: &written, used: &mut requested, stats: &mut stats, errors: Vec::new() };
-            m.module.visit_mut_with(&mut c);
-            let found = std::mem::take(&mut c.errors);
-            errors.extend(found.into_iter().map(|(span, message)| (m.path.clone(), span.lo, format!("{}: {message}", parse::place(cm, &m.path, span)))));
+            m.module.visit_mut_with(&mut host::Compat { globals: &globals, unresolved: m.unresolved_ctxt, written: &written, used: &mut requested, stats: &mut stats });
         }
         l.stats = stats;
     }

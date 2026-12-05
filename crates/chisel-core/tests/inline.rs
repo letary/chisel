@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chisel_core::{Format, Input};
 use common::bundle;
 
-mod common;
+use crate::common;
 
 const VEC: &str = include_str!("../../../fixtures/math-sdk/vec.ts");
 const QUAT: &str = include_str!("../../../fixtures/math-sdk/quat.ts");
@@ -236,8 +236,34 @@ fn a_tuple_or_a_typed_array_argument_computes_what_it_did() {
     let code = exact(&main);
     let f = function(&code, "f");
     assert!(!f.contains(".add(") && !f.contains(".dot("), "{f}");
-    // A typed array is no struct instance: the helper reads it as written.
-    assert!(f.contains("cx(f32)") && f.contains("cz(f32)"), "{f}");
+    // A typed array is no struct instance: the helper's reads are written out, with no call.
+    assert!(f.contains("f32.x ?? f32[0]") && f.contains("f32.z ?? f32[2]") && !f.contains("cx(") && !f.contains("cz("), "{f}");
+}
+
+#[test]
+fn a_helper_on_a_binding_of_which_nothing_is_known_is_written_out() {
+    // `v` is a parameter declared no class: `cx(v)` is `(v.x ?? v[0])`, in any place an expression
+    // stands (an operand, a test, an argument). An argument that is no binding, and a binding a
+    // closure assigns, stay calls: the helper read its argument once.
+    let main = format!(
+        "import {{ cx, cy, cz }} from \"./sdk/vec\"
+{PRINT}function g(v: any, o: any): string {{
+  const a = cx(v) + cy(v) * 2
+  const b = cz(v) || 7
+  const c = cx(o.p)
+  let w: any = v
+  const set = () => {{ w = [9, 9, 9] }}
+  const d = cx(w)
+  set()
+  return [a, b, c, d, cy(w)].map(P).join()
+}}
+console.log(g([1, 2, 3], {{ p: [4] }}), g(new Vec3(5, 6, 0), {{ p: {{ x: 8 }} }}), g({{ x: null, 0: 3, 1: 1, 2: 1 }}, {{ p: [0] }}))
+"
+    );
+    let code = exact(&main);
+    let g = function(&code, "g");
+    assert!(g.contains("v.x ?? v[0]") && g.contains("v.y ?? v[1]") && g.contains("v.z ?? v[2]"), "{g}");
+    assert!(g.contains("cx(o.p)") && g.contains("cx(w)") && g.contains("cy(w)"), "{g}");
 }
 
 #[test]

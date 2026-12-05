@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use chisel_core::{Input, Output, Problem, ProblemKind};
 
-mod common;
+use crate::common;
 
 fn build(files: &[(&str, &str)]) -> Output {
     let files: HashMap<String, String> = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();

@@ -1165,10 +1165,12 @@ pub fn link(
     crate::text_code::check(cm, &body, &unresolved)?;
 
     // The host imports that ship: the bundle's import declarations, at its top; what still reads a
-    // bridge's global, a warning at its place in the compatibility mode (`host.rs`).
+    // bridge's global, a warning at its place in the compatibility mode; the constant arguments of
+    // the members the table marks `args` (`host.rs`).
     if let Some(l) = graph.host.as_mut() {
         let warn = l.table.compat;
         crate::host::scan(cm, &body, &unresolved, l, warn);
+        crate::host::args(cm, &body, &unresolved, l);
         crate::host::hoist(&mut body, l);
         diagnostics.extend(l.warnings.iter().cloned());
         if let Some(log) = std::env::var_os("CHISEL_HOST_LOG") {

@@ -6,11 +6,12 @@ its [tsundere](https://github.com/letary/tsundere) bytecode file, when the reque
 is its thin `main`, and a tool that bundles a project and runs it (chisel's core with the engine)
 depends on the library: `chisel_tsundere::bundle(input, true)` gives the bundle and its file as the
 binary does, `bytecode` and `check` are what it hooks into `chisel_core::bundle`
-(`chisel_core::Hooks`). `bytecode_with(tree, &Options { debug: false })` writes the file with the
-engine's options (`chisel_tsundere::Options` is `tsundere_vm::bundler::Options`: at the pinned
-engine, `debug`, the debug section of positions and real names, on by default), and `table` is
-chisel's table of the declared types as the engine takes it, for a caller that calls
-`tsundere_vm::bundler` itself:
+(`chisel_core::Hooks`). `bytecode_with(tree, &Options { debug: false })` writes the file without
+its debug section (`chisel_tsundere::Options`: `debug`, the section of positions and real names, on
+by default; the host imports' declarations come with the tree, see "Host imports" below). For a
+caller that calls `tsundere_vm::bundler` itself, `table` is chisel's table of the declared types as
+the engine takes it, and `host_imports(tree.host)` the tree's host imports as the engine's
+declarations (`Options::host` there):
 
 ```rust
 let mut file = None;
@@ -85,13 +86,64 @@ engine.
 `Format::Iife` wraps the printed code in `(()=>{…})();`; the engine compiles such a wrapper's body
 as the script's top level, which is what the tree is, so one file serves either format.
 
+## Host imports
+
 A bundle with host imports (`import { setPosition } from "host:gl"`, chisel's README, "Host
 imports") has their declarations at the tree's top, and `Tree::host` says what each import is (its
-bridge and member, its level and the bridge's minimum, whether it may be missing, its signature):
-what an engine that links a bundle's imports at load takes. The engine this crate pins has no
-import table yet, so `bytecode_with` lowers the declarations first, as the text has them
-(`chisel_core::host::lower`: each import read once from its bridge's global), and the file reads
-the globals as the JS hosts do.
+bridge and member, its level and the bridge's minimum, whether it may be missing, its signature).
+The engine compiles the declarations as they are to its import table, which the file carries (the
+engine's docs/host-imports.md): `bytecode_with` hands it what the request's table says of each
+import (`host_imports`, the engine's `HostImports`):
+
+- each bridge the bundle imports from, with its `min` as the least level the program needs;
+- each import by its bridge and its member's name, **optional** unless every host the build
+  targets has it (`since` ≤ the bridge's `min`, not `optional`: chisel's *present*), with its
+  **signature** when the request's table gives both `params` and `result` (half of one would make
+  a host's function fail to match for what the table does not say), else none.
+
+Nothing of it reads a bridge's global: the file names no `_creator`. A host gives the context it
+runs the file in its bridges (`ctx.bridge("gl").level(3).function("setPosition", …)`, the C API's
+`tsun_bridge_set` / `tsun_bridge_level`), and the engine links the table when it loads the file: a
+bridge below the level the program needs, a required import the bridge lacks, a declared signature
+the host's function does not match (or a function that declares none), and the file does not run,
+the engine's link error listing every problem; an optional import the host lacks is `undefined`,
+which the program tests. `tsundere_vm::file::imports` reads a file's table with no engine, so a
+host can leave the engines a program does not need unstarted. What still reads a global (a data
+property, a whole-bridge test, what the compatibility mode leaves as written: a member the table
+does not name among it) reads the one the host installs, as on the JS hosts.
+
+The types are the engine's declared ones; each kind of chisel's table has its counterpart:
+
+| the request's table | the engine (`HostType`) |
+|---|---|
+| `f64` `f32` `i32` `u32` `i16` `u16` `i8` `u8` `i64` `u64` | the same number type |
+| `bool`, `string`, `function` | `Bool`, `String`, `Function` (a callback) |
+| `Int8Array` … `BigUint64Array`, `Uint8ClampedArray` | `TypedArray` of that element kind |
+| `any` | `Value` (a value the program does not describe) |
+| `ArrayBuffer` | `Value`: the engine has no buffer type, and reads an ambient declaration's `ArrayBuffer` so; a host that takes the bytes as `&[u8]` is to be declared `Uint8Array` |
+| `rest` | `Rest` (its `?` dropped: a rest may take no argument anyway) |
+| `void` (a result) | `Void` (its `?` dropped: nothing to be missing) |
+| `?` on any other | the parameter's `optional` (it may be missing, `undefined` or `null`), the result's (it may be `null`) |
+
+What the caller's table must guarantee: the types are the **host's own**, not the TypeScript an SDK
+writes, because the link compares classes strictly where the calls depend on them. Each number type
+is its own class (an `f32` is no `f64`, a `u32` no `i32`: the engine's typed call passes the
+representation the host's raw entry takes); a typed array's class includes its element type (a
+`Uint8ClampedArray` is a `Uint8Array`'s, as a host's `&[u8]` takes both); `string`, `bool`,
+`function` are each one; `any`, `ArrayBuffer` and anything else the host takes as a value (a
+`Value`, a kept value, an instance of a host class, a struct) are one. The count of parameters,
+each `?`, the count of required ones and the result's class and `?` must be the host's. A member
+the table types wrongly does not link; a member it leaves untyped links to any function of that
+name. A typed import whose parameters are numbers and booleans (none `?`) and whose result is a
+number, a boolean or `void` is called with typed arguments by the engine's typed call (`CallI`:
+unboxed from compiled code); any other call of an import is the plain call of its value, the host
+converting the arguments as for a function read from an object.
+
+Before linking, `check` checks the modules as written with the whole table
+(`tsundere_vm::bundler::check_with`, `host_table`): a typed host function's result is typed in a
+module that imports it as in the file (`const t: f64 = now()` passes; a function the table leaves
+untyped gives a dynamic value). A member the compatibility mode reads on a global is no import in
+the module as written, so its result is dynamic there.
 
 ## Building
 

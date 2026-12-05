@@ -9,7 +9,7 @@ use chisel_core::{Format, Hooks, Input, Output, Tree};
 use swc_core::ecma::ast::{CallExpr, Callee, Expr};
 use swc_core::ecma::visit::{Visit, VisitWith};
 
-mod common;
+use crate::common;
 
 const SDK_TYPED: &str = "export type f64 = number;\nexport type i32 = number;\nexport function f64(x: number): number { return +x; }\nexport function i32(x: number): number { return x | 0; }\n";
 const SDK_INJECT: &str = "export { f64, i32 } from \"./typed\";\n";

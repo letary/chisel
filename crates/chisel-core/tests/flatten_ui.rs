@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use chisel_core::{Format, Input};
 use common::bundle;
 
-mod common;
+use crate::common;
 
 /// A miniature SDK inject with variadic factories + raw builders (the real SDK's shape).
 const SDK: &str = r#"

@@ -3,7 +3,7 @@
 //! the engine's in crates/chisel-tsundere/tests/comptime.rs); an evaluator that cannot run folds
 //! nothing and says so.
 
-mod common;
+use crate::common;
 
 use std::cell::Cell;
 use std::collections::HashMap;

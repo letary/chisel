@@ -187,10 +187,11 @@ pub struct Output {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<BundledModule>,
     /// With a `host` table, what the bundle uses of each bridge ([`host::Shipped`]): the members it
-    /// imports (`imports`, by name, what ships after the tree-shaking) and whether it also reads the
+    /// imports (`imports`, by name, what ships after the tree-shaking), whether it also reads the
     /// bridge's global itself (`global`: a whole-bridge test, a data property, a read no import
-    /// stands for). A bridge the bundle does not use is not there. What a client tells a bundle's
-    /// engines by, where the text names an import by its minified local.
+    /// stands for), and the constant arguments of the calls of the members the table marks `args`
+    /// (`args`, [`host::Args`]). A bridge the bundle does not use is not there. What a client tells
+    /// a bundle's engines by, where the text names an import by its minified local.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub host: std::collections::BTreeMap<String, host::Shipped>,
     /// Scan-mode result (`Input.scan`): path → imports/hasExports per JS/TS module.
@@ -212,7 +213,7 @@ pub struct BundledModule {
 /// A message of the build, structured: where it is (a module's key in the file map, the line and
 /// the column of the module as written, both 1-based, the column in characters as an editor shows
 /// them) and what it says. A message of the build as a whole has no place. On the wire it is
-/// `{ path?, line?, col?, message, kind? }`, `kind` what [`Problem::kind`] gives.
+/// `{ path?, line?, col?, message, kind? }`, `kind` what [`Problem::kind`] gives ([`ProblemKind`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub path: Option<String>,
@@ -221,21 +222,34 @@ pub struct Problem {
     pub message: String,
 }
 
-/// What a [`Problem`] is, for a client that acts on one kind without reading the text.
+/// What a [`Problem`] is, for a client that acts on one kind without reading the text. On the
+/// wire, its name in kebab case (`"syntax"`, `"host-unknown-member"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum ProblemKind {
     /// A module's text does not parse (its TypeScript; a `.json` file's JSON): `syntax error:
     /// <the parser's message>`, at the place the parser stopped.
     Syntax,
+    /// A warning: in the host table's compatibility mode, a member read on a bridge's global that
+    /// the table does not name (one a plugin or a host shell registers at run time), left a read of
+    /// the global when it runs (``host: unknown member: "x" of `_creator` (the bridge "gl") is not
+    /// in the host's table: …``, [`host::UNKNOWN_MEMBER`]), at the read. A client that wants every
+    /// member its own code reads in the table turns the ones in its files (by `path`) into errors.
+    HostUnknownMember,
 }
 
 impl Problem {
-    /// What the message is, by the label it starts with (`syntax error: `); `None` for a message
-    /// with no label.
+    /// What the message is, by the label it starts with ([`parse::SYNTAX_ERROR`],
+    /// [`host::UNKNOWN_MEMBER`]); `None` for a message with no label.
     pub fn kind(&self) -> Option<ProblemKind> {
-        self.message.starts_with(parse::SYNTAX_ERROR).then_some(ProblemKind::Syntax)
+        if self.message.starts_with(parse::SYNTAX_ERROR) {
+            Some(ProblemKind::Syntax)
+        } else if self.message.starts_with(host::UNKNOWN_MEMBER) {
+            Some(ProblemKind::HostUnknownMember)
+        } else {
+            None
+        }
     }
 }
 

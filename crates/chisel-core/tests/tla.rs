@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use chisel_core::Input;
 
-mod common;
+use crate::common;
 
 fn bundle(files: &[(&str, &str)], minify: bool) -> chisel_core::Output {
     let map: HashMap<String, String> = files.iter().map(|(k, v)| (format!("/{k}"), v.to_string())).collect();

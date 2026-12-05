@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use chisel_core::{Format, Input};
 use common::bundle;
 
-mod common;
+use crate::common;
 
 /// A miniature SDK inject with just the globals the pass keys on.
 const SDK: &str = r#"

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chisel_core::{Format, Input, Output};
 use common::bundle;
 
-mod common;
+use crate::common;
 #[path = "values_programs.rs"]
 mod programs;
 

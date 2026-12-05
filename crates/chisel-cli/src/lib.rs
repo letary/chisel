@@ -40,6 +40,20 @@
 //! each bridge:
 //!   stdin : { …, "host": { "compat": true, "bridges": { "gl": { "global": "_creator", "min": 1, "members": { "setPosition": {} } } } } }
 //!   stdout: { "code": "…", …, "host": { "gl": { "imports": ["setPosition"] } } }
+//! In the compatibility mode a member the table does not name (`_creator.fromPlugin(…)`, one a
+//! plugin registers at run time) stays a read of the global, as with no table, and each read that
+//! ships is a warning of the kind `"host-unknown-member"` at its place (an `import` of it is still
+//! an error):
+//!   stdout: { …, "host": { "gl": { "imports": ["setPosition"], "global": true } },
+//!             "diagnostics": ["/main.ts:2:1: host: unknown member: \"fromPlugin\" of `_creator` (the bridge \"gl\") is not in the host's table: it is read on the global at run time, not imported"],
+//!             "warnings": [{ "path": "/main.ts", "line": 2, "col": 1, "message": "host: unknown member: …", "kind": "host-unknown-member" }] }
+//! A member marked `"args": true` has its calls' constant arguments reported (`host.rs`'s `args`,
+//! the README's "Constant arguments"): the distinct lists, in order, of the calls whose every
+//! argument is a literal (a string, a template with no substitution, a number or its negation, a
+//! boolean, `null`) in what ships, and `dynamic` when the list may not be all (a call of anything
+//! else or a spread, a use that is no call, the bridge's global taken as a value):
+//!   stdin : { …, "host": { "compat": true, "bridges": { "gl": { "global": "_creator", "members": { "builtinMaterial": { "args": true } } } } } }
+//!   stdout: { …, "host": { "gl": { "imports": ["builtinMaterial"], "args": { "builtinMaterial": { "calls": [["lit"], ["unlit"]], "dynamic": true } } } } }
 //!
 //! Messages: `error` (the failure: every error the build finds, in the module graph's order, at
 //! most 50 and then `and <n> more errors`) and `diagnostics` (what is no error) are text, one
@@ -47,7 +61,8 @@
 //! line and the column 1-based, of the module as written, the column in characters); `errors` and
 //! `warnings` are the same, structured, each `{ "path"?, "line"?, "col"?, "message", "kind"? }`
 //! (no place: a message of the build as a whole; `kind`: `"syntax"` for a syntax error, whose
-//! message is `syntax error: <the parser's message>`):
+//! message is `syntax error: <the parser's message>`, `"host-unknown-member"` for the warning at a
+//! read of a member the host table does not name, whose message is `host: unknown member: …`):
 //!   stdout: { "code": "", "diagnostics": [], "error": "/main.ts:2:19: cannot find module \"./x\": …",
 //!             "errors": [{ "path": "/main.ts", "line": 2, "col": 19, "message": "cannot find module \"./x\": …" }] }
 //!

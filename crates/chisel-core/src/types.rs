@@ -353,6 +353,9 @@ pub struct Checks<'a> {
     pub cm: &'a Lrc<SourceMap>,
     pub types: &'a Types,
     pub modules: Vec<Checked<'a>>,
+    /// The request's host table (`host.rs`), with one: what a module's host imports (`import {
+    /// now } from "host:gl"`, which the modules as parsed keep) are, their signatures among it.
+    pub host: Option<&'a crate::host::Host>,
 }
 
 /// The modules of `graph` the check gets: those that declare types (`typed`, by module id) and
@@ -376,5 +379,5 @@ pub fn checks<'a>(graph: &'a ModuleGraph, cm: &'a Lrc<SourceMap>, types: &'a Typ
             modules.push(Checked { path: &m.path, module: &m.module, imports });
         }
     }
-    Checks { cm, types, modules }
+    Checks { cm, types, modules, host: graph.host.as_ref().map(|l| &l.table) }
 }

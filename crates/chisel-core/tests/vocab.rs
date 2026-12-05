@@ -9,7 +9,7 @@ use chisel_core::{Format, Input, Output};
 use common::bundle;
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 /// A miniature SDK carrying both the real names and the renamed ones the tests switch to.
 const SDK: &str = r#"

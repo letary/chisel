@@ -42,8 +42,10 @@
 //! - **The `*Like` helpers**, recognised by form as the engine recognises them: a module-level
 //!   `(p) => p.F ?? p[N]` (or `p.F ?? p`). Called on a known struct instance with a field `F` it folds
 //!   to `p.F`; on an array literal (or a temp bound to one) to `p[N]` (an array has no `F`: chisel
-//!   takes JS's builtins as they are, as it takes `Math`); on anything else it stays a call, so a
-//!   tuple or a typed array computes what it did. The written-out form `p.F ?? p[N]` folds alike.
+//!   takes JS's builtins as they are, as it takes `Math`); on `this` or a binding nothing can change
+//!   meanwhile, of which nothing is known, the call is written out, `(p.F ?? p[N])`: the same
+//!   reads with no call, so a tuple or a typed array computes what it did; on any other argument it
+//!   stays a call. The written-out form `p.F ?? p[N]` folds alike.
 //! - **Scalar replacement.** A `const` / `let` initialised with `new C(...)` (or a `?:` of two, a
 //!   sequence that ends in one, an array literal of at most 16 elements, a sealed tuple's
 //!   `.slice()`) whose constructor is modelled at that site, and whose object does not escape, is
@@ -3675,12 +3677,38 @@ impl<'r> Inliner<'r, '_> {
             self.ex(&mut a.expr, h);
             prev = h && self.inert(&a.expr);
         }
-        let folded = fold_helper(&self.know(), e);
+        let folded = fold_helper(&self.know(), e).or_else(|| self.spelled(e));
         if let Some(x) = folded {
             *e = x;
             self.stats.folded.push(self.site.clone());
         }
         false
+    }
+
+    /// A `*Like` helper's call on a binding of which nothing is known, written out: `h(v)` is
+    /// `(v.F ?? v[N])`, what the helper's body computes, with no call. Only where `v` is read twice
+    /// for nothing: `this` or a binding nothing can change between the two reads (`inert`), so the
+    /// getter `v.F` may run changes neither. Any other argument stays a call.
+    fn spelled(&self, e: &Expr) -> Option<Expr> {
+        if !on("like") {
+            return None;
+        }
+        let Expr::Call(c) = e else { return None };
+        let Callee::Expr(callee) = &c.callee else { return None };
+        let Expr::Ident(h) = unparen(callee) else { return None };
+        let helper = self.reg.helpers.get(&key(h))?;
+        if c.args.len() != 1 || c.args[0].spread.is_some() {
+            return None;
+        }
+        let arg = unparen(&c.args[0].expr);
+        if !matches!(arg, Expr::Ident(_) | Expr::This(_)) || !self.inert(arg) {
+            return None;
+        }
+        let right = match helper.index {
+            Some(n) => index(arg.clone(), n),
+            None => arg.clone(),
+        };
+        Some(paren(Expr::Bin(BinExpr { span: c.span, op: BinaryOp::NullishCoalescing, left: Box::new(member(arg.clone(), &helper.field)), right: Box::new(right) })))
     }
 }
 

@@ -130,6 +130,24 @@ console.log(f(), RED);\n"
     assert!(!code.contains("JSON.stringify") && !code.contains("parseInt"), "{code}");
 }
 
+/// A value a `comptime` call folds to is a literal where a host member the table marks `args` is
+/// called (chisel's README, "Constant arguments"): one of its constants. Not folded (no
+/// evaluation), the argument is a call, no constant.
+#[test]
+fn a_folded_value_is_a_constant_argument_of_a_marked_host_member() {
+    let main = "import { local } from \"host:fetch\";\nconst lod = comptime((n: number): string => \"lod\" + n + \".glb\");\nconsole.log(local(lod(2)));\n";
+    let host: chisel_core::host::Host = serde_json::from_value(serde_json::json!({ "bridges": { "fetch": { "global": "_creatorFetch", "min": 1, "members": { "local": { "args": true } } } } })).unwrap();
+    let report = |evaluate: bool| {
+        let mut i = input(files(main, &[]), false, Options { evaluate, ..Default::default() });
+        i.host = Some(host.clone());
+        let out = chisel_tsundere::bundle(i, false).0;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        serde_json::to_value(&out.host["fetch"].args["local"]).unwrap()
+    };
+    assert_eq!(report(true), serde_json::json!({ "calls": [["lod2.glb"]] }));
+    assert_eq!(report(false), serde_json::json!({ "calls": [], "dynamic": true }));
+}
+
 #[test]
 fn an_argument_that_is_not_constant_leaves_an_ordinary_call() {
     let main = format!(

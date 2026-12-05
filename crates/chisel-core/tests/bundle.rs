@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use chisel_core::{Format, Input};
 use common::bundle;
 
-mod common;
+use crate::common;
 
 /// Bundle a set of files. `entry` defaults to `/main.ts`.
 fn run(files: &[(&str, &str)], minify: bool) -> chisel_core::Output {

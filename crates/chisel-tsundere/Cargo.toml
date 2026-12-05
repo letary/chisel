@@ -14,6 +14,8 @@ name = "chisel-tsundere"
 version = "0.0.1"
 edition = "2021"
 license = "MIT"
+# The tests are two programs: tests/all.rs (its files are modules of it) and tests/host.rs.
+autotests = false
 
 [[bin]]
 name = "chisel"
@@ -29,9 +31,21 @@ serde_json = "1"
 # writes are built from the same one. To build against a checkout beside this repository instead
 # (a change in both projects at once; the same flag for `cargo test`):
 #   cargo build -j 8 --release --config 'patch."https://github.com/letary/tsundere".tsundere-vm.path="../../../../Research/tsundere/crates/vm"'
-tsundere-vm = { git = "https://github.com/letary/tsundere", rev = "8fee0972fbf9e90191b5f94396fc861bb459a4fb", features = ["bundler"] }
+tsundere-vm = { git = "https://github.com/letary/tsundere", rev = "eb77e1246bba6540d896d1933834d3ae06d5f019", features = ["bundler"] }
 
 # The shipped binary's profile: chisel's own (a workspace does not take another's).
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+name = "host"
+path = "tests/host.rs"
+
+# As the root workspace: line numbers only in test and debug builds.
+[profile.dev]
+debug = "line-tables-only"

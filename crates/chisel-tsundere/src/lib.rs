@@ -23,20 +23,36 @@
 //! The format's wrapper is text only: `Format::Iife` prints `(()=>{…})();` around the code, and
 //! the engine compiles such a wrapper's body as the script's top level (its `wrapper.rs`), which
 //! is what the tree is. One file serves both formats.
+//!
+//! A bundle's host imports (`import { setPosition } from "host:gl"`, chisel's README, "Host
+//! imports") stay in the tree as chisel hoisted them, and the engine compiles them to its import
+//! table, which the file carries and a host links at load: [`host_imports`] says what the request's
+//! table says of each one the bundle keeps (its signature where the table gives one, whether a
+//! host may lack it, each bridge's minimum level), in the engine's terms.
 
 use std::collections::HashMap;
 
 pub mod comptime;
 
+use chisel_core::host::{self, Kind};
 use chisel_core::types::{self, Checks, Hint, NumType, Signature, TypedArray};
 use chisel_core::{Input, Output, Tree};
 use tsundere_vm::bundler as engine;
 
-/// How [`bytecode_with`] writes a file: the engine's own options (`tsundere_vm::bundler::Options`).
-/// At the engine this crate pins, `debug`: the debug section, the functions' positions in the
-/// modules and their real names, which a stack reads (`true` by default; without it the file is
-/// smaller and a stack names a function by its place in the file).
-pub use tsundere_vm::bundler::Options;
+/// How [`bytecode_with`] writes a file.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// With the engine's debug section: the functions' positions in the modules and their real
+    /// names, which a stack reads (`true` by default; without it the file is smaller and a stack
+    /// names a function by its place in the file).
+    pub debug: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { debug: true }
+    }
+}
 
 /// The back end as chisel-cli takes it: the `chisel` binary of this crate is
 /// `chisel_cli::run(Some(BACK_END))`.
@@ -105,6 +121,87 @@ fn signature(s: &Signature) -> engine::Signature {
     engine::Signature { params: s.params.iter().map(|t| t.map(num)).collect(), result: s.result.map(num) }
 }
 
+/// The host imports a bundle keeps (`chisel_core::Tree::host`) as the engine's declarations, what
+/// [`bytecode_with`] compiles the tree's import declarations with: each function by its bridge and
+/// its name, optional unless every host the build targets has it (`host::Import::required`: its
+/// `since` at most its bridge's `min`, and not `optional`), its signature when the table gives both
+/// its parameters and its result, and each bridge's minimum level, the least the program needs.
+pub fn host_imports(imports: &[host::Import]) -> engine::HostImports {
+    let mut out = engine::HostImports::default();
+    for i in imports {
+        let f = host_function(i.params.as_deref(), i.result, !i.required());
+        out.functions.entry(i.bridge.clone()).or_default().insert(i.member.clone(), f);
+        out.levels.insert(i.bridge.clone(), i.min);
+    }
+    out
+}
+
+/// The whole table as the engine's declarations (every member but the data properties), what
+/// [`check`] checks the modules as written with: a module imports from a bridge what it names.
+pub fn host_table(table: &host::Host) -> engine::HostImports {
+    let mut out = engine::HostImports::default();
+    for (name, b) in &table.bridges {
+        let functions = out.functions.entry(name.clone()).or_default();
+        for (member, m) in b.members.iter().filter(|(_, m)| !m.property) {
+            functions.insert(member.clone(), host_function(m.params.as_deref(), m.result, !m.present(b.min)));
+        }
+        out.levels.insert(name.clone(), b.min);
+    }
+    out
+}
+
+fn host_function(params: Option<&[host::Type]>, result: Option<host::Type>, optional: bool) -> engine::HostFunction {
+    // A signature is declared whole or not at all: the link compares every parameter and the
+    // result, so half of one would make the host's function fail to match for what the table
+    // does not say.
+    let signature = match (params, result) {
+        (Some(params), Some(result)) => Some(engine::HostSignature { params: params.iter().map(|t| host_param(*t)).collect(), result: host_param(result) }),
+        _ => None,
+    };
+    engine::HostFunction { signature, optional }
+}
+
+/// A type of the table (`chisel_core::host::Kind`) as the engine declares it (`HostType`). Each has
+/// its counterpart (`any` is `Value`, a value the program does not describe) but two: `ArrayBuffer`
+/// is a value too (the engine has no buffer type, and reads an ambient declaration's `ArrayBuffer`
+/// so; a host that takes a buffer's bytes as `&[u8]` is declared `Uint8Array`), and the `?` of
+/// `rest` and of `void` is dropped (a rest may take no argument anyway, and `void` is no value that
+/// could be missing), which the engine would refuse.
+fn host_param(t: host::Type) -> engine::HostParam {
+    use engine::{HostElem as E, HostType as H};
+    let ty = match t.kind {
+        Kind::F64 => H::F64,
+        Kind::F32 => H::F32,
+        Kind::I32 => H::I32,
+        Kind::U32 => H::U32,
+        Kind::I16 => H::I16,
+        Kind::U16 => H::U16,
+        Kind::I8 => H::I8,
+        Kind::U8 => H::U8,
+        Kind::I64 => H::I64,
+        Kind::U64 => H::U64,
+        Kind::Bool => H::Bool,
+        Kind::String => H::String,
+        Kind::Function => H::Function,
+        Kind::Rest => H::Rest,
+        Kind::Void => H::Void,
+        Kind::Int8Array => H::TypedArray(E::Int8),
+        Kind::Uint8Array => H::TypedArray(E::Uint8),
+        Kind::Uint8ClampedArray => H::TypedArray(E::Uint8Clamped),
+        Kind::Int16Array => H::TypedArray(E::Int16),
+        Kind::Uint16Array => H::TypedArray(E::Uint16),
+        Kind::Int32Array => H::TypedArray(E::Int32),
+        Kind::Uint32Array => H::TypedArray(E::Uint32),
+        Kind::Float32Array => H::TypedArray(E::Float32),
+        Kind::Float64Array => H::TypedArray(E::Float64),
+        Kind::BigInt64Array => H::TypedArray(E::BigInt64),
+        Kind::BigUint64Array => H::TypedArray(E::BigUint64),
+        // `any`, `ArrayBuffer`, and a kind of a later chisel's.
+        _ => H::Value,
+    };
+    engine::HostParam { ty, optional: t.optional && !matches!(ty, H::Rest | H::Void) }
+}
+
 /// The bytecode file of the bundle's tree, with its debug section, or the compile error
 /// (`<file>:<line>:<column>: <what>`, the place in the module it came from): what
 /// `chisel_core::Hooks::tree` hands over, compiled by the engine.
@@ -112,21 +209,11 @@ pub fn bytecode(tree: Tree) -> Result<Vec<u8>, String> {
     bytecode_with(tree, &Options::default())
 }
 
-/// [`bytecode`] with the engine's options: `Options { debug: false }` writes the file without its
-/// debug section.
+/// [`bytecode`] with options: `Options { debug: false }` writes the file without its debug
+/// section. The tree's host imports become the file's import table ([`host_imports`]).
 pub fn bytecode_with(tree: Tree, options: &Options) -> Result<Vec<u8>, String> {
-    // The engine this crate pins has no import table: a bundle's host imports reach it lowered, as
-    // the text has them (`chisel_core::host::lower`: each read once from its bridge's global).
-    let lowered;
-    let module = if tree.host.is_empty() {
-        tree.module
-    } else {
-        let mut m = tree.module.clone();
-        chisel_core::host::lower(&mut m, &chisel_core::host::globals_of(tree.host), true);
-        lowered = m;
-        &lowered
-    };
-    let (bytes, used) = engine::bytecode_tree(module, tree.cm, tree.names, &table(tree.types), options).map_err(|e| e.to_string())?;
+    let options = engine::Options { debug: options.debug, host: host_imports(tree.host) };
+    let (bytes, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &table(tree.types), &options).map_err(|e| e.to_string())?;
     // `CHISEL_TYPES_LOG=1`: the report on stderr; any other value is a file it is appended to.
     if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG").filter(|_| tree.types.declared()) {
         let text = report(&tree, &used);
@@ -205,14 +292,16 @@ pub fn report(tree: &Tree, used: &engine::TableReport) -> String {
 }
 
 /// The errors of the declared types in the modules chisel checks before linking, by the engine's
-/// rules (`tsundere_vm::bundler::check`), each `<file>:<line>:<column>: <what>` in its module: what
-/// `chisel_core::Hooks::check` calls.
+/// rules (`tsundere_vm::bundler::check_with`), each `<file>:<line>:<column>: <what>` in its module:
+/// what `chisel_core::Hooks::check` calls. A module's host imports are what the request's table
+/// says of them ([`host_table`]): a typed function's result is typed there as in the file.
 pub fn check(checks: &Checks) -> Vec<String> {
     let types = table(checks.types);
+    let host = checks.host.map(host_table).unwrap_or_default();
     let mut errors = Vec::new();
     for m in &checks.modules {
         let imports = m.imports.iter().map(|(name, s)| (name.clone(), signature(s))).collect();
-        errors.extend(engine::check(m.module, checks.cm, &types, &imports));
+        errors.extend(engine::check_with(m.module, checks.cm, &types, &imports, &host));
     }
     errors
 }
@@ -262,7 +351,7 @@ mod tests {
         let (code, (file, bare)) = build(&[("/main.ts", MAIN), ("/player.ts", PLAYER)], |tree| {
             let bare = super::bytecode_with(tree, &super::Options { debug: false }).unwrap();
             // What the engine writes of the same tree and table, called directly.
-            let direct = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options { debug: false }).unwrap().0;
+            let direct = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options { debug: false, ..Default::default() }).unwrap().0;
             assert_eq!(bare, direct);
             (super::bytecode(tree).unwrap(), bare)
         });
@@ -527,26 +616,55 @@ const ps: V[] = [new V(1, 2), new V(3, 4).scaled(0.5)];\nconsole.log(spread(ps, 
         assert_eq!(out.code, plain);
     }
 
-    /// A bundle with host imports (here through the compatibility mode) compiles: the engine this
-    /// crate pins gets them lowered, read once from the bridges' globals, as the text has them.
+    /// Every type of the host table reaches the file's import table as the engine declares it, the
+    /// two with no counterpart of their own as `host_param` says (`ArrayBuffer` a value, the `?` of
+    /// `rest` and `void` dropped); the bundle does not read the bridge's global.
     #[test]
-    fn host_imports_reach_the_engine_lowered() {
-        let host: chisel_core::host::Host = serde_json::from_value(serde_json::json!({ "compat": true, "bridges": {
-            "gl": { "global": "_creator", "min": 1, "members": { "setPosition": { "params": ["u32", "f32", "f32", "f32"] }, "getLayer": { "since": 2 } } }
+    fn every_host_type_reaches_the_import_table() {
+        use tsundere_vm::{TypeDesc, TypeKind as K};
+        let names = [
+            "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool", "string", "any", "function", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+            "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "ArrayBuffer", "f32?", "string?", "Float32Array?", "rest?",
+        ];
+        let host: chisel_core::host::Host = serde_json::from_value(serde_json::json!({ "bridges": {
+            "t": { "global": "_creatorTest", "min": 1, "members": { "all": { "params": names, "result": "void?" }, "len": { "params": ["string"], "result": "u32?" } } }
         } }))
         .unwrap();
-        let main = "_creator.setPosition(1, 2, 3, 4)
-if (_creator.getLayer) console.log(_creator.getLayer(1))
-";
+        let main = "import { all, len } from \"host:t\";\nall(1, 2, 3);\nconsole.log(len(\"x\"));\n";
         let mut i = input(&[("/main.ts", main)], true);
         i.host = Some(host);
-        let mut seen = None;
-        let out = chisel_core::bundle(i, Hooks { tree: Some(&mut |tree: Tree| seen = Some((tree.host.len(), super::bytecode(tree)))), ..Default::default() });
+        let mut file = None;
+        let out = chisel_core::bundle(i, Hooks { tree: Some(&mut |tree: Tree| file = Some(super::bytecode(tree))), ..Default::default() });
         assert!(out.error.is_none(), "{:?}", out.error);
-        let (imports, file) = seen.unwrap();
-        assert_eq!(imports, 2);
-        let file = file.unwrap();
-        assert!(has(&file, "_creator") && has(&file, "setPosition") && has(&file, "getLayer"));
+        let file = file.unwrap().unwrap();
+        let table = tsundere_vm::file::imports(&file).unwrap();
+        let d = |kind, elem, optional: bool| (kind, elem, if optional { TypeDesc::OPTIONAL } else { 0 });
+        let mut want = vec![
+            d(K::I8, 0, false),
+            d(K::U8, 0, false),
+            d(K::I16, 0, false),
+            d(K::U16, 0, false),
+            d(K::I32, 0, false),
+            d(K::U32, 0, false),
+            d(K::I64, 0, false),
+            d(K::U64, 0, false),
+            d(K::F32, 0, false),
+            d(K::F64, 0, false),
+            d(K::Bool, 0, false),
+            d(K::String, 0, false),
+            d(K::Value, 0, false),
+            d(K::Callback, 0, false),
+        ];
+        // The typed arrays by their element kinds, in the engine's order (`HostElem`).
+        want.extend((0..11).map(|e| d(K::View, e, false)));
+        want.extend([d(K::Value, 0, false), d(K::F32, 0, true), d(K::String, 0, true), d(K::View, 7, true), d(K::Rest, 0, false)]);
+        let all = table.functions.iter().find(|f| f.name == "all").unwrap();
+        let sig = all.sig.as_ref().expect("a signature");
+        assert_eq!(sig.params.iter().map(|t| (t.kind, t.elem, t.flags)).collect::<Vec<_>>(), want);
+        assert_eq!((sig.result.kind, sig.result.flags), (K::Undefined, 0));
+        let len = table.functions.iter().find(|f| f.name == "len").unwrap().sig.as_ref().unwrap();
+        assert_eq!((len.result.kind, len.result.flags), (K::U32, TypeDesc::OPTIONAL));
+        assert!(!has(&file, "_creatorTest"), "the bundle reads no global");
     }
 
     /// A dense array's hole-makers and a literal with something else than numbers fail the build

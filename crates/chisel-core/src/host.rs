@@ -42,12 +42,21 @@
 //! (`_creator.setPosition(…)`, `_creator.x?.(…)`, `typeof _creator.x`, `_creator["x"]`, any read of
 //! it) is the import of that member. What stays as written: a data property; a member the bundle
 //! writes or deletes anywhere (`_creator.x = f`: every access of that member stays a read of the
-//! global, so it sees the write); a whole-bridge test (`typeof _creatorNav`, the global tested for
+//! global, so it sees the write); a member the table does not name (one a plugin or a host shell
+//! registers on the global at run time, which no table can list: read there when it runs, as with
+//! no table; [`UNKNOWN_MEMBER`]); a whole-bridge test (`typeof _creatorNav`, the global tested for
 //! its truth: `if (_creatorNav)`, `_creatorNav !== null`), which coexists with the bridge's imports
 //! (it reads the global when it runs, they read it once at load); and what cannot be told
 //! at build: a computed member (`_creatorDevice[name]`), an optional chain on the global itself
 //! (`_creator?.x`), the global as a value (`const g = _creator`, passed on, `"x" in _creator`).
-//! Each of those that ships is a warning at its place ([`scan`]), once a place.
+//! Each of those that ships but a data property is a warning at its place ([`scan`]), once a
+//! place.
+//!
+//! **Constant arguments** ([`args`]): for a member the table marks `args` (`local`, whose literal
+//! arguments name the files a client fetches ahead), the distinct lists of constant arguments
+//! ([`Const`]) of its calls in what ships, and whether any use of it is no such call
+//! ([`Shipped::args`], [`Args`]): what a client read in the text while the member was a call on
+//! the global, which an import's minified local no longer says.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -60,6 +69,12 @@ use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 /// The scheme of a host import's specifier: `host:<bridge>`.
 pub const SCHEME: &str = "host:";
+
+/// The label of the warning at a read of a member the table does not name, in the compatibility
+/// mode (``host: unknown member: "x" of `_creator` (the bridge "gl") is not in the host's table:
+/// it is read on the global at run time, not imported``): what [`crate::Problem::kind`] tells
+/// [`crate::ProblemKind::HostUnknownMember`] by.
+pub const UNKNOWN_MEMBER: &str = "host: unknown member: ";
 
 /// The bridge a specifier names, when it is a host import's (`host:gl` → `gl`).
 pub fn bridge_of(specifier: &str) -> Option<&str> {
@@ -118,6 +133,11 @@ pub struct Member {
     /// The result's type (absent: not declared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Type>,
+    /// Collect the member's constant arguments: [`Shipped::args`] reports, for the bundle that
+    /// ships, the distinct lists of constant arguments it is called with and whether any use of it
+    /// is no such call ([`args`]). Not for a `property`.
+    #[serde(default)]
+    pub args: bool,
 }
 
 fn first_level() -> u32 {
@@ -126,7 +146,7 @@ fn first_level() -> u32 {
 
 impl Default for Member {
     fn default() -> Member {
-        Member { since: 1, optional: false, property: false, params: None, result: None }
+        Member { since: 1, optional: false, property: false, params: None, result: None, args: false }
     }
 }
 
@@ -277,7 +297,8 @@ fn binding_name(member: &str) -> String {
 
 impl Host {
     /// The table's errors, one a line: a bridge's global or a member's name that is no identifier,
-    /// two bridges of one global, a level of 0, a property with a signature, `void` as a parameter.
+    /// two bridges of one global, a level of 0, a property with a signature or `args`, `void` as a
+    /// parameter.
     pub fn check(&self) -> Result<(), String> {
         let mut errors = Vec::new();
         let mut globals: HashMap<&str, &str> = HashMap::new();
@@ -299,6 +320,9 @@ impl Host {
                 }
                 if member.property && (member.params.is_some() || member.result.is_some()) {
                     errors.push(format!("host: the member \"{m}\" of \"{name}\" is a property and has a signature"));
+                }
+                if member.property && member.args {
+                    errors.push(format!("host: the member \"{m}\" of \"{name}\" is a property and has `args`: a property is read, not called"));
                 }
                 let params = member.params.as_deref().unwrap_or_default();
                 if params.iter().any(|t| t.kind == Kind::Void) {
@@ -352,6 +376,10 @@ pub struct Linked {
     /// With `CHISEL_HOST_LOG`, the reads of a global no import stands for in every module, what
     /// ships or not ([`scan_all`]).
     pub everywhere: Vec<String>,
+    /// Where a member the table marks `args` is used other than by a call of constants, or its
+    /// bridge's global is taken as a value (`path:line:col: bridge.member: what`, once a place):
+    /// what makes [`Args::dynamic`], for `CHISEL_HOST_LOG`.
+    pub dynamic: Vec<String>,
 }
 
 /// What the passes did: the compatibility mode's rewrites, the presence tests.
@@ -360,9 +388,11 @@ pub struct Stats {
     /// Members read by name on a global that became imports: as a call's callee, otherwise.
     pub calls: usize,
     pub reads: usize,
-    /// Reads of data properties, and of members the bundle writes, left as written.
+    /// Reads of data properties, of members the bundle writes, and of members the table does not
+    /// name, left as written.
     pub properties: usize,
     pub written: usize,
+    pub unknown: usize,
     /// Presence tests folded (the member present), and kept.
     pub folded: usize,
     pub kept: usize,
@@ -370,13 +400,119 @@ pub struct Stats {
     pub members: usize,
 }
 
-/// What ships of a bridge: the members imported, and whether the bundle also reads the global
-/// itself (a whole-bridge test, a data property, a read no import stands for).
+/// What ships of a bridge: the members imported, whether the bundle also reads the global itself
+/// (a whole-bridge test, a data property, a read no import stands for), and the calls of the
+/// members the table marks `args`.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct Shipped {
     pub imports: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub global: bool,
+    /// For each member the table marks `args` ([`Member::args`]) that the bundle calls or could
+    /// call, by name: its calls' constant arguments ([`Args`]). Empty, and absent on the wire,
+    /// with no member marked.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, Args>,
+}
+
+/// The calls of a member the table marks `args`, in the bundle that ships (after the
+/// tree-shaking): what [`args`] finds. On the wire `{ "calls": [["lit"], …], "dynamic": true }`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct Args {
+    /// The distinct lists of arguments of its calls whose every argument is a constant
+    /// ([`Const`]), in order: lexicographically, a list before the longer ones it begins.
+    pub calls: Vec<Vec<Const>>,
+    /// Whether `calls` may not be all: a call with an argument that is no constant or a spread, a
+    /// use of the member that is no call (its value taken, passed on, `new`, a tagged template, a
+    /// read on the global not called), or the bridge's global itself taken as a value or read by a
+    /// computed member (any member may be called through it). Absent on the wire when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
+}
+
+/// An argument the bundle has as a constant where a member is called ([`Args`]): what the
+/// bundle's text has at that point as a literal, the earlier passes' folding included (a `define`
+/// substituted, a `comptime` call folded), and no more: a string literal and a template literal
+/// with no substitution (as their value; one with a lone surrogate is none), a number literal and
+/// its negation, `true` / `false`, `null`. Not a name, even a `const` of a literal, nor any other
+/// expression (`"a" + "b"`, `undefined`, `void 0`, a bigint, an array). Ordered `null`, the
+/// booleans, the numbers, the strings (by their code points). On the wire, the JSON value; a
+/// number that is an integer (and no `-0`) as one.
+#[derive(Debug, Clone)]
+pub enum Const {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+}
+
+impl Const {
+    /// The constant `e` is, parentheses aside.
+    pub fn of(e: &Expr) -> Option<Const> {
+        let number = |n: &Number, sign: f64| n.value.is_finite().then_some(Const::Num(sign * n.value));
+        match unparen(e) {
+            Expr::Lit(Lit::Str(s)) => s.value.as_str().map(|s| Const::Str(s.to_string())),
+            Expr::Lit(Lit::Num(n)) => number(n, 1.0),
+            Expr::Lit(Lit::Bool(b)) => Some(Const::Bool(b.value)),
+            Expr::Lit(Lit::Null(_)) => Some(Const::Null),
+            Expr::Unary(u) if u.op == UnaryOp::Minus => match unparen(&u.arg) {
+                Expr::Lit(Lit::Num(n)) => number(n, -1.0),
+                _ => None,
+            },
+            Expr::Tpl(t) if t.exprs.is_empty() => match t.quasis.as_slice() {
+                [q] => q.cooked.as_ref()?.as_str().map(|s| Const::Str(s.to_string())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Const::Null => 0,
+            Const::Bool(_) => 1,
+            Const::Num(_) => 2,
+            Const::Str(_) => 3,
+        }
+    }
+}
+
+impl Ord for Const {
+    fn cmp(&self, other: &Const) -> std::cmp::Ordering {
+        match (self, other) {
+            (Const::Bool(a), Const::Bool(b)) => a.cmp(b),
+            (Const::Num(a), Const::Num(b)) => a.total_cmp(b),
+            (Const::Str(a), Const::Str(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl PartialOrd for Const {
+    fn partial_cmp(&self, other: &Const) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Const {
+    fn eq(&self, other: &Const) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Const {}
+
+impl Serialize for Const {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Const::Null => s.serialize_unit(),
+            Const::Bool(b) => s.serialize_bool(*b),
+            // An integer as one (`1`, not `1.0`), within the range a double holds every integer of.
+            Const::Num(n) if n.fract() == 0.0 && n.abs() < 9007199254740992.0 && !(*n == 0.0 && n.is_sign_negative()) => s.serialize_i64(*n as i64),
+            Const::Num(n) => s.serialize_f64(*n),
+            Const::Str(t) => s.serialize_str(t),
+        }
+    }
 }
 
 /// An import the bundle keeps, with what the table says of it: what a back end that links the
@@ -491,13 +627,13 @@ impl<'a> Globals<'a> {
         }
     }
 
-    /// `G.name` / `G["name"]` on a bridge's global: the bridge, the name, the name's place.
-    fn member<'m>(&self, m: &'m MemberExpr, unresolved: SyntaxContext) -> Option<((&'a str, &'a Bridge, SyntaxContext), String, Span)> {
+    /// `G.name` / `G["name"]` on a bridge's global: the bridge, the name.
+    fn member(&self, m: &MemberExpr, unresolved: SyntaxContext) -> Option<((&'a str, &'a Bridge, SyntaxContext), String)> {
         let b = self.bridge(&m.obj, unresolved)?;
         match &m.prop {
-            MemberProp::Ident(n) => Some((b, n.sym.to_string(), n.span)),
+            MemberProp::Ident(n) => Some((b, n.sym.to_string())),
             MemberProp::Computed(c) => match &*c.expr {
-                Expr::Lit(Lit::Str(s)) => Some((b, s.value.as_str()?.to_string(), s.span)),
+                Expr::Lit(Lit::Str(s)) => Some((b, s.value.as_str()?.to_string())),
                 _ => None,
             },
             MemberProp::PrivateName(_) => None,
@@ -522,7 +658,7 @@ pub(crate) fn writes(module: &Module, unresolved: SyntaxContext, globals: &Globa
             }
         }
         fn member(&mut self, m: &MemberExpr) {
-            if let Some(((bridge, ..), name, _)) = self.globals.member(m, self.unresolved) {
+            if let Some(((bridge, ..), name)) = self.globals.member(m, self.unresolved) {
                 self.out.insert((bridge.to_string(), name));
             }
         }
@@ -558,24 +694,24 @@ pub(crate) fn writes(module: &Module, unresolved: SyntaxContext, globals: &Globa
 
 /// The compatibility mode over one module: each member read by name on a bridge's global becomes
 /// a reference to the member's binding in the bridge's module (`(name, top)` of [`HostModule`], the
-/// identity the linker gives an import of it), the members used noted in `used`; an unknown member
-/// is an error at its place (`errors`: where, the message without its place).
+/// identity the linker gives an import of it), the members used noted in `used`. A member the
+/// table does not name stays as written, a read of the global at run time ([`scan`] warns of it
+/// where it ships).
 pub(crate) struct Compat<'a, 'b> {
     pub globals: &'b Globals<'a>,
     pub unresolved: SyntaxContext,
     pub written: &'b HashSet<(String, String)>,
     pub used: &'b mut BTreeMap<String, BTreeSet<String>>,
     pub stats: &'b mut Stats,
-    pub errors: Vec<(Span, String)>,
 }
 
 impl Compat<'_, '_> {
     /// `e`, when it is a member of a bridge's global that becomes an import: the reference to it.
     fn import(&mut self, e: &Expr) -> Option<Expr> {
         let Expr::Member(m) = e else { return None };
-        let ((bridge, b, top), name, at) = self.globals.member(m, self.unresolved)?;
+        let ((bridge, b, top), name) = self.globals.member(m, self.unresolved)?;
         let Some(member) = b.members.get(&name) else {
-            self.errors.push((at, format!("the host bridge \"{bridge}\" (its global `{}`) has no member \"{name}\"", b.global)));
+            self.stats.unknown += 1;
             return None;
         };
         if member.property {
@@ -852,10 +988,10 @@ pub(crate) fn unmark(module: &mut Module, linked: &Linked) {
 }
 
 /// What ships that reads a bridge's global: a whole-bridge test (`typeof G`) and a data property
-/// (`G.backend`) as designed; a member the bundle writes, a computed member, an optional chain on
-/// the global and the global as a value, which no import stands for: with `warn`, each a warning
-/// at its place (`path:line:col: …`, once a place). Notes in `linked.shipped` the bridges whose
-/// global the bundle reads.
+/// (`G.backend`) as designed; a member the bundle writes, a member the table does not name (read:
+/// [`UNKNOWN_MEMBER`]), a computed member, an optional chain on the global and the global as a
+/// value, which no import stands for: with `warn`, each a warning at its place (`path:line:col:
+/// …`, once a place). Notes in `linked.shipped` the bridges whose global the bundle reads.
 pub(crate) fn scan(cm: &Lrc<SourceMap>, body: &[ModuleItem], unresolved: &HashSet<SyntaxContext>, linked: &mut Linked, warn: bool) {
     let (lines, read) = find(cm, body.iter().filter(|i| host_decl(i, linked).is_none()), unresolved, linked);
     for bridge in read {
@@ -926,7 +1062,8 @@ impl Scan<'_> {
         })));
     }
 
-    /// A static member of a global `G.name`: a property, or a member the bundle writes.
+    /// A static member of a global `G.name`: a property, a member the table does not name (read),
+    /// or a member the bundle writes.
     fn member(&mut self, m: &MemberExpr, bridge: &str, write: bool) {
         let name = match &m.prop {
             MemberProp::Ident(n) => Some(n.sym.to_string()),
@@ -937,8 +1074,12 @@ impl Scan<'_> {
             MemberProp::PrivateName(_) => None,
         };
         self.read.insert(bridge.to_string());
+        let b = &self.table.bridges[bridge];
         match name {
-            Some(n) if !write && self.table.bridges[bridge].members.get(&n).is_some_and(|m| m.property) => {}
+            Some(n) if !write && b.members.get(&n).is_some_and(|m| m.property) => {}
+            Some(n) if !write && !b.members.contains_key(&n) => {
+                self.found.push((m.span, format!("{UNKNOWN_MEMBER}\"{n}\" of `{}` (the bridge \"{bridge}\") is not in the host's table: it is read on the global at run time, not imported", b.global)));
+            }
             Some(_) => self.note(m.span, bridge, "a member the bundle writes or deletes"),
             None => {
                 self.note(m.span, bridge, "a computed member");
@@ -1088,6 +1229,279 @@ impl Visit for Scan<'_> {
     }
 }
 
+// ---- the constant arguments of the members marked `args` ----------------------------------------
+
+/// The calls of the members the table marks `args` in what ships (the linked `body`, after the
+/// tree-shaking, before the minifier: the same for every output), into `linked.shipped` (each
+/// member's [`Args`]) and, for the log, `linked.dynamic`. A member is called by its import's
+/// binding (whatever a module calls it: a renamed import, a re-export and the compatibility mode's
+/// rewrite are one binding by now) or by name on its bridge's global (`G.m(…)`, `G["m"](…)`,
+/// `G?.m(…)`: what the compatibility mode leaves, or a build without it), either as `f(…)` or
+/// `f?.(…)`. A call whose every argument is a constant ([`Const::of`]) adds its list; any other
+/// call, and any other use of the member, makes it `dynamic`, but for a test of its presence
+/// (`typeof m`, `!m`, `void m`, `m` compared with `==` / `!=` / `===` / `!==`, `m` as the test of an
+/// `if` or a `?:`, the left of `&&`, and those of `&&` / `||` / `??` / `!` / `?:` in such a test)
+/// and a write of `G.m` (which calls nothing). The bridge's global taken as a value or read by a
+/// computed member makes each marked member of the bridge `dynamic`; a test of the whole bridge
+/// (`typeof G`, `if (G)`) does not. Nothing to do with no member marked.
+pub(crate) fn args(cm: &Lrc<SourceMap>, body: &[ModuleItem], unresolved: &HashSet<SyntaxContext>, linked: &mut Linked) {
+    let mut marked: HashMap<(Atom, SyntaxContext), (String, String)> = HashMap::new();
+    let mut globals: HashMap<Atom, String> = HashMap::new();
+    for (bridge, b) in &linked.table.bridges {
+        for (name, _) in b.members.iter().filter(|(_, m)| m.args) {
+            if let Some(key) = linked.key(bridge, name) {
+                marked.insert(key, (bridge.clone(), name.clone()));
+                globals.insert(Atom::from(b.global.as_str()), bridge.clone());
+            }
+        }
+    }
+    if marked.is_empty() {
+        return;
+    }
+    let mut c = Calls { marked: &marked, globals: &globals, table: &linked.table, unresolved, found: BTreeMap::new(), escaped: BTreeMap::new(), places: Vec::new() };
+    for item in body.iter().filter(|i| host_decl(i, linked).is_none()) {
+        item.visit_with(&mut c);
+    }
+    let Calls { mut found, escaped, mut places, .. } = c;
+    // The global taken as a value: any marked member of the bridge may be called through it.
+    for (bridge, at) in escaped {
+        for (name, _) in linked.table.bridges[&bridge].members.iter().filter(|(_, m)| m.args) {
+            found.entry((bridge.clone(), name.clone())).or_default().1 = true;
+            places.push((at, format!("{bridge}.{name}: the global `{}` taken as a value or read by a computed member", linked.table.bridges[&bridge].global)));
+        }
+    }
+    for ((bridge, member), (calls, dynamic)) in found {
+        linked.shipped.entry(bridge).or_default().args.insert(member, Args { calls: calls.into_iter().collect(), dynamic });
+    }
+    let mut seen = HashSet::new();
+    for (span, what) in places {
+        let place = match cm.try_lookup_char_pos(span.lo) {
+            Ok(l) if !span.is_dummy() => format!("{}:{}:{}", l.file.name, l.line, l.col.0 + 1),
+            _ => "(no place)".to_string(),
+        };
+        let line = format!("{place}: {what}");
+        if seen.insert(line.clone()) {
+            linked.dynamic.push(line);
+        }
+    }
+}
+
+/// What [`args`] finds of a marked member: its lists of constants, whether it is `dynamic`.
+type Found = (BTreeSet<Vec<Const>>, bool);
+
+/// [`args`]'s walk over what ships.
+struct Calls<'a> {
+    /// The marked members' bindings, by identity: the bridge and the member.
+    marked: &'a HashMap<(Atom, SyntaxContext), (String, String)>,
+    /// The globals of the bridges with a marked member: the bridge.
+    globals: &'a HashMap<Atom, String>,
+    table: &'a Host,
+    unresolved: &'a HashSet<SyntaxContext>,
+    /// Each marked member called or used: its lists of constants, whether it is `dynamic`.
+    found: BTreeMap<(String, String), Found>,
+    /// The bridges whose global is taken as a value, with the first place.
+    escaped: BTreeMap<String, Span>,
+    /// What made a member `dynamic`, and where.
+    places: Vec<(Span, String)>,
+}
+
+/// A member's name, when it is static (`.m`, `["m"]`).
+fn prop_name(p: &MemberProp) -> Option<String> {
+    match p {
+        MemberProp::Ident(n) => Some(n.sym.to_string()),
+        MemberProp::Computed(c) => match unparen(&c.expr) {
+            Expr::Lit(Lit::Str(s)) => s.value.as_str().map(str::to_string),
+            _ => None,
+        },
+        MemberProp::PrivateName(_) => None,
+    }
+}
+
+impl Calls<'_> {
+    /// The bridge whose global `e` (parentheses aside) is, a free name.
+    fn global(&self, e: &Expr) -> Option<String> {
+        match unparen(e) {
+            Expr::Ident(id) if self.unresolved.contains(&id.ctxt) => self.globals.get(&id.sym).cloned(),
+            _ => None,
+        }
+    }
+
+    /// `G.m` / `G["m"]` of a marked member on its bridge's global.
+    fn on_global(&self, m: &MemberExpr) -> Option<(String, String)> {
+        let bridge = self.global(&m.obj)?;
+        let name = prop_name(&m.prop)?;
+        self.table.bridges[&bridge].members.get(&name).filter(|x| x.args).map(|_| (bridge, name))
+    }
+
+    /// The marked member `e` (parentheses aside) is: its import's binding, `G.m`, `G["m"]`,
+    /// `G?.m`.
+    fn member(&self, e: &Expr) -> Option<(String, String)> {
+        match unparen(e) {
+            Expr::Ident(id) => self.marked.get(&(id.sym.clone(), id.ctxt)).cloned(),
+            Expr::Member(m) => self.on_global(m),
+            Expr::OptChain(o) => match &*o.base {
+                OptChainBase::Member(m) => self.on_global(m),
+                OptChainBase::Call(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `e` is a marked member or a bridge's global: what a test of its presence tests.
+    fn tested(&self, e: &Expr) -> bool {
+        self.member(e).is_some() || self.global(e).is_some()
+    }
+
+    fn dynamic(&mut self, key: (String, String), at: Span, what: &str) {
+        self.places.push((at, format!("{}.{}: {what}", key.0, key.1)));
+        self.found.entry(key).or_default().1 = true;
+    }
+
+    /// A call of `key` with `args`: their constants, or `dynamic`.
+    fn call(&mut self, key: (String, String), args: &[ExprOrSpread], at: Span) {
+        let list: Option<Vec<Const>> = args.iter().map(|a| if a.spread.is_some() { None } else { Const::of(&a.expr) }).collect();
+        match list {
+            Some(list) => _ = self.found.entry(key).or_default().0.insert(list),
+            None => self.dynamic(key, at, "a call with an argument that is no constant"),
+        }
+        args.visit_with(self);
+    }
+
+    /// `e` tested for its truth: the member or the global there is a presence test, as are `&&`,
+    /// `||`, `??`, `!` and `?:` of tests.
+    fn test(&mut self, e: &Expr) {
+        match e {
+            Expr::Paren(p) => self.test(&p.expr),
+            Expr::Unary(u) if u.op == UnaryOp::Bang => self.test(&u.arg),
+            Expr::Bin(b) if matches!(b.op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) => {
+                self.test(&b.left);
+                self.test(&b.right);
+            }
+            Expr::Cond(c) => {
+                self.test(&c.test);
+                self.test(&c.cons);
+                self.test(&c.alt);
+            }
+            other if self.tested(other) => {}
+            other => other.visit_with(self),
+        }
+    }
+
+    /// `e` is a member of a bridge's global written (`G.m = …`, `G.m++`, `delete G.m`, a
+    /// destructuring target): no call.
+    fn written(&self, e: &Expr) -> bool {
+        matches!(unparen(e), Expr::Member(m) if self.global(&m.obj).is_some())
+    }
+}
+
+impl Visit for Calls<'_> {
+    fn visit_call_expr(&mut self, c: &CallExpr) {
+        if let Callee::Expr(e) = &c.callee {
+            if let Some(key) = self.member(e) {
+                return self.call(key, &c.args, c.span);
+            }
+        }
+        c.visit_children_with(self);
+    }
+
+    /// `m?.(…)`, `G?.m(…)`, `G.m?.(…)`.
+    fn visit_opt_call(&mut self, c: &OptCall) {
+        if let Some(key) = self.member(&c.callee) {
+            return self.call(key, &c.args, c.span);
+        }
+        c.visit_children_with(self);
+    }
+
+    fn visit_unary_expr(&mut self, u: &UnaryExpr) {
+        match u.op {
+            UnaryOp::TypeOf | UnaryOp::Void if self.tested(&u.arg) => {}
+            UnaryOp::Bang => self.test(&u.arg),
+            UnaryOp::Delete if self.written(&u.arg) => {}
+            _ => u.visit_children_with(self),
+        }
+    }
+
+    fn visit_bin_expr(&mut self, b: &BinExpr) {
+        match b.op {
+            BinaryOp::LogicalAnd => {
+                self.test(&b.left);
+                b.right.visit_with(self);
+            }
+            BinaryOp::EqEq | BinaryOp::NotEq | BinaryOp::EqEqEq | BinaryOp::NotEqEq => {
+                for side in [&b.left, &b.right] {
+                    if !self.tested(side) {
+                        side.visit_with(self);
+                    }
+                }
+            }
+            _ => b.visit_children_with(self),
+        }
+    }
+
+    fn visit_cond_expr(&mut self, c: &CondExpr) {
+        self.test(&c.test);
+        c.cons.visit_with(self);
+        c.alt.visit_with(self);
+    }
+
+    fn visit_if_stmt(&mut self, s: &IfStmt) {
+        self.test(&s.test);
+        s.cons.visit_with(self);
+        s.alt.visit_with(self);
+    }
+
+    /// A member read on a global, not called (calls are taken above): a marked one is `dynamic`;
+    /// a computed member may be any.
+    fn visit_member_expr(&mut self, m: &MemberExpr) {
+        let Some(bridge) = self.global(&m.obj) else { return m.visit_children_with(self) };
+        match prop_name(&m.prop) {
+            Some(name) => {
+                if self.table.bridges[&bridge].members.get(&name).is_some_and(|x| x.args) {
+                    self.dynamic((bridge, name), m.span, "read on the global, not called");
+                }
+            }
+            None => {
+                self.escaped.entry(bridge).or_insert(m.span);
+                m.prop.visit_with(self);
+            }
+        }
+    }
+
+    /// A marked member's binding anywhere else: its value taken (`const f = m`, `g(m)`, `{ m }`,
+    /// `m.call(…)`, `new m()`, a tag); a bridge's global: the global taken as a value.
+    fn visit_ident(&mut self, id: &Ident) {
+        if let Some(key) = self.marked.get(&(id.sym.clone(), id.ctxt)) {
+            self.dynamic(key.clone(), id.span, "its value taken, not called");
+        } else if let Some(bridge) = self.unresolved.contains(&id.ctxt).then(|| self.globals.get(&id.sym)).flatten() {
+            self.escaped.entry(bridge.clone()).or_insert(id.span);
+        }
+    }
+
+    fn visit_simple_assign_target(&mut self, t: &SimpleAssignTarget) {
+        match t {
+            SimpleAssignTarget::Member(m) if self.global(&m.obj).is_some() => {
+                if let MemberProp::Computed(c) = &m.prop {
+                    c.visit_with(self);
+                }
+            }
+            other => other.visit_children_with(self),
+        }
+    }
+
+    fn visit_update_expr(&mut self, u: &UpdateExpr) {
+        if !self.written(&u.arg) {
+            u.visit_children_with(self);
+        }
+    }
+
+    fn visit_pat(&mut self, p: &Pat) {
+        match p {
+            Pat::Expr(e) if self.written(e) => {}
+            other => other.visit_children_with(self),
+        }
+    }
+}
+
 // ---- the JS lowering ------------------------------------------------------------------------------
 
 /// The JS lowering of a module's host import declarations (`import { m as a } from "host:gl"`,
@@ -1184,7 +1598,7 @@ impl Linked {
     pub fn report(&self) -> String {
         let s = &self.stats;
         let mut out = format!(
-            "host: compat rewrote {} member reads into imports ({} calls, {} other reads); left as written: {} data property reads, {} reads of members the bundle writes\n\
+            "host: compat rewrote {} member reads into imports ({} calls, {} other reads); left as written: {} data property reads, {} reads of members the bundle writes, {} reads of members the table does not name\n\
              host: presence tests: {} folded (present), {} kept\n\
              host: {} members named by the modules, {} imports ship",
             s.calls + s.reads,
@@ -1192,6 +1606,7 @@ impl Linked {
             s.reads,
             s.properties,
             s.written,
+            s.unknown,
             s.folded,
             s.kept,
             s.members,
@@ -1207,6 +1622,17 @@ impl Linked {
         out += &format!("host: {} such reads in every module, shipped or not\n", self.everywhere.len());
         for w in &self.everywhere {
             out += &format!("  {w}\n");
+        }
+        for (bridge, sh) in &self.shipped {
+            for (member, a) in &sh.args {
+                out += &format!("host: args of {bridge}.{member}: {} lists of constants{}\n", a.calls.len(), if a.dynamic { ", and dynamic" } else { "" });
+            }
+        }
+        if !self.dynamic.is_empty() {
+            out += &format!("host: {} places that make a marked member dynamic\n", self.dynamic.len());
+            for d in &self.dynamic {
+                out += &format!("  {d}\n");
+            }
         }
         out
     }

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use chisel_core::host::Host;
 use chisel_core::{Hooks, Input, Output, Resolved, Tree};
 
-mod common;
+use crate::common;
 
 fn files(list: &[(&str, &str)]) -> HashMap<String, String> {
     list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -356,11 +356,97 @@ delete (_creator as any).delete
     }
 }
 
-/// An unknown member of a global is an error at its place, as an unknown import is.
+/// A member the table does not name (`extra`, which a plugin registers on the global at run time):
+/// every read of it stays a read of the global when it runs, as with no table, each a warning of
+/// its own kind at its place; its presence tests stay; the other members of the bridge are imported
+/// and folded as ever; the tree a back end compiles has the reads as the text has them.
+const UNKNOWN: &str = "_creator.setPosition(1, 2, 3, 4)
+console.log(_creator.extra ? \"has extra\" : \"no extra\", typeof _creator.extra, _creator[\"extra\"] === undefined)
+console.log(_creator.findNode ? \"findNode\" : \"DEAD\")
+;(globalThis as any).later = () => console.log(_creator.extra(5), _creator.findNode(6))
+";
+
+/// What [`UNKNOWN`] prints when a plugin registers `extra` after the bundle has loaded and `later`
+/// is called then.
+fn run_unknown(code: &str) -> Option<String> {
+    run(&format!("{code}\n_creator.extra = __note('extra');\nlater();"), true, false)
+}
+
 #[test]
-fn an_unknown_member_of_a_global_is_an_error() {
-    let out = build(&[("/main.ts", "_creator.setPosition(1)\n_creator.nope(2)\n")], Some(table(2, true)), false);
-    assert_eq!(out.error.as_deref(), Some("/main.ts:2:10: the host bridge \"gl\" (its global `_creator`) has no member \"nope\""));
+fn an_unknown_member_of_a_global_is_read_there_and_warned() {
+    use chisel_core::ProblemKind;
+    let expect = "no extra undefined true\nfindNode\nextra5 findNode6\ncalls: setPosition(1,2,3,4) extra(5) findNode(6)\n";
+    for minify in [false, true] {
+        let before = build(&[("/main.ts", UNKNOWN)], None, minify);
+        assert_eq!(run_unknown(ok(&before)).unwrap(), expect);
+        let mut tree = None;
+        let input = Input { files: files(&[("/main.ts", UNKNOWN)]), entry: "/main.ts".into(), minify, host: Some(table(2, true)), ..Default::default() };
+        let out = chisel_core::bundle(input, Hooks { tree: Some(&mut |t: Tree| tree = Some((reads_of(t.module, "_creator", "extra"), t.host.iter().map(|i| i.member.clone()).collect::<Vec<_>>()))), ..Default::default() });
+        let code = ok(&out);
+        // Read on the global, after the plugin has registered it; its presence test not folded,
+        // where the present `findNode`'s is.
+        assert_eq!(run_unknown(code).unwrap(), expect, "{code}");
+        assert!(code.contains("has extra") && code.contains("no extra") && !code.contains("DEAD"), "{code}");
+        assert_eq!(out.host["gl"].imports, ["findNode", "setPosition"]);
+        assert!(out.host["gl"].global);
+        // The tree has the four reads of the global, and no import of `extra`.
+        assert_eq!(tree, Some((4, vec!["findNode".to_string(), "setPosition".to_string()])));
+        // A warning at each read, with its place and its kind.
+        let places: Vec<_> = out.warnings.iter().map(|w| (w.path.as_deref(), w.line, w.col, w.kind())).collect();
+        let at = |line: usize, col: usize| (Some("/main.ts"), Some(line), Some(col), Some(ProblemKind::HostUnknownMember));
+        assert_eq!(places, [at(2, 13), at(2, 63), at(2, 79), at(4, 48)], "{:?}", out.diagnostics);
+        assert_eq!(
+            out.diagnostics[0],
+            "/main.ts:2:13: host: unknown member: \"extra\" of `_creator` (the bridge \"gl\") is not in the host's table: it is read on the global at run time, not imported"
+        );
+        let wire = serde_json::to_value(&out.warnings[0]).unwrap();
+        assert_eq!(wire["kind"], "host-unknown-member", "{wire}");
+    }
+}
+
+/// How many reads of `object.member` (`.member` or `["member"]`) a tree has.
+fn reads_of(module: &swc_core::ecma::ast::Module, object: &str, member: &str) -> usize {
+    use swc_core::ecma::ast::*;
+    use swc_core::ecma::visit::{Visit, VisitWith};
+    struct Reads<'a>(&'a str, &'a str, usize);
+    impl Visit for Reads<'_> {
+        fn visit_member_expr(&mut self, m: &MemberExpr) {
+            let named = match &m.prop {
+                MemberProp::Ident(n) => n.sym == self.1,
+                MemberProp::Computed(c) => matches!(&*c.expr, Expr::Lit(Lit::Str(s)) if s.value.as_str() == Some(self.1)),
+                MemberProp::PrivateName(_) => false,
+            };
+            if named && matches!(&*m.obj, Expr::Ident(g) if g.sym == self.0) {
+                self.2 += 1;
+            }
+            m.visit_children_with(self);
+        }
+    }
+    let mut r = Reads(object, member, 0);
+    module.visit_with(&mut r);
+    r.2
+}
+
+/// An import of a member the table does not name stays an error, the compatibility mode on or
+/// off. Such a member the bundle writes: the write is warned as a member the bundle writes (as one
+/// the table names, `what_cannot_be_an_import_is_left_and_warned`), a read as unknown; a data
+/// property is no warning.
+#[test]
+fn an_unknown_import_stays_an_error_and_a_written_member_is_as_before() {
+    for compat in [false, true] {
+        let out = build(&[("/main.ts", "import { extra } from \"host:gl\"\nextra(1)\n")], Some(table(2, compat)), false);
+        assert_eq!(out.error.as_deref(), Some("/main.ts:1:10: the host bridge \"gl\" has no member \"extra\""));
+    }
+    let main = "_creator.extra = (n: number) => \"mine\" + n\nconsole.log(_creator.extra(1), _creator.backend)\n";
+    for minify in [false, true] {
+        let before = build(&[("/main.ts", main)], None, minify);
+        let out = build(&[("/main.ts", main)], Some(table(2, true)), minify);
+        let w: Vec<(Option<usize>, Option<usize>, &str)> = out.warnings.iter().map(|w| (w.line, w.col, w.message.split(" of `").next().unwrap())).collect();
+        assert_eq!(w, [(Some(1), Some(1), "host: a member the bundle writes or deletes"), (Some(2), Some(13), "host: unknown member: \"extra\"")], "{:?}", out.diagnostics);
+        assert_eq!((out.warnings[0].kind(), out.warnings[1].kind()), (None, Some(chisel_core::ProblemKind::HostUnknownMember)));
+        assert_eq!(run(ok(&out), true, false).unwrap(), run(ok(&before), true, false).unwrap());
+        assert_eq!(run(ok(&out), true, false).unwrap(), "mine1 webgl\ncalls: \n");
+    }
 }
 
 /// With a table and no host import, the compatibility mode off, the code is the code without one.
@@ -395,6 +481,261 @@ console.log(has, nav() === null)
             assert_eq!(run(code, true, nav).unwrap(), run(ok(&before), true, nav).unwrap(), "{code}");
         }
     }
+}
+
+// ---- F: the constant arguments of the members marked `args` -------------------------------------
+
+/// A table with marked members: `fetch.local` (present at min 1), `gl.builtinMaterial` (present)
+/// and `gl.probe` (optional, so its tests stay); `fetch.remote` and `gl.createScene` unmarked. With
+/// `marks` false, the same table with no mark.
+fn marked(compat: bool, marks: bool) -> Host {
+    serde_json::from_value(serde_json::json!({
+        "compat": compat,
+        "bridges": {
+            "fetch": { "global": "_creatorFetch", "min": 1, "members": {
+                "local": { "params": ["string"], "result": "i32", "args": marks },
+                "remote": {}
+            } },
+            "gl": { "global": "_creator", "min": 1, "members": {
+                "builtinMaterial": { "result": "any?", "args": marks },
+                "probe": { "optional": true, "args": marks },
+                "createScene": {}
+            } }
+        }
+    }))
+    .unwrap()
+}
+
+/// The JSON of what a build reports of a marked member (`null`: nothing).
+fn args_of(out: &Output, bridge: &str, member: &str) -> serde_json::Value {
+    assert!(out.error.is_none(), "{:?}", out.error);
+    out.host.get(bridge).and_then(|b| b.args.get(member)).map_or(serde_json::Value::Null, |a| serde_json::to_value(a).unwrap())
+}
+
+fn marked_build(list: &[(&str, &str)], compat: bool, minify: bool) -> Output {
+    build(list, Some(marked(compat, true)), minify)
+}
+
+/// Calls by imports, a renamed one and a re-export, a `?.()` call: each distinct list of constants
+/// once, in order, whatever output is made (readable, minified, a back end's tree); with no mark,
+/// the same code and the same report but `args`.
+#[test]
+fn the_constant_arguments_of_a_marked_member_are_reported() {
+    let list = [
+        ("/main.ts", "import { local } from \"host:fetch\"\nimport { material, fetchLocal, boot } from \"./sdk\"\nimport { probe } from \"host:gl\"\nlocal(\"b.glb\")\nlocal('a.glb')\nlocal(\"b.glb\")\nfetchLocal?.(`c.png`)\nboot()\nconsole.log(material(\"lit\"), material(\"unlit\", -2, true, null, 0.5), material(\"lit\"), material(), probe?.(\"p\"))\n"),
+        ("/sdk.ts", "import { local as read } from \"host:fetch\"\nexport { builtinMaterial as material } from \"host:gl\"\nexport { local as fetchLocal } from \"host:fetch\"\nexport function boot() { read(\"boot.bin\") }\n"),
+    ];
+    let mut seen = Vec::new();
+    for minify in [false, true] {
+        let out = marked_build(&list, false, minify);
+        assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [["a.glb"], ["b.glb"], ["boot.bin"], ["c.png"]] }));
+        assert_eq!(args_of(&out, "gl", "builtinMaterial"), serde_json::json!({ "calls": [[], ["lit"], ["unlit", -2, true, null, 0.5]] }));
+        // `probe` is optional: its `?.()` stays, and is a call.
+        assert_eq!(args_of(&out, "gl", "probe"), serde_json::json!({ "calls": [["p"]] }));
+        assert!(ok(&out).contains("?.("), "{}", out.code);
+        // An integer is one on the wire.
+        let wire = serde_json::to_string(&out.host["gl"]).unwrap();
+        assert!(wire.contains("[\"unlit\",-2,true,null,0.5]"), "{wire}");
+        // With no mark: the same code, the same report but `args`, and no `args` on the wire.
+        let plain = build(&list, Some(marked(false, false)), minify);
+        assert_eq!(ok(&plain), out.code);
+        let mut host = out.host.clone();
+        host.values_mut().for_each(|b| b.args.clear());
+        assert_eq!(plain.host, host);
+        assert!(!serde_json::to_string(&plain.host).unwrap().contains("args"));
+        // A back end that compiles the tree changes nothing of it.
+        let input = Input { files: files(&list), entry: "/main.ts".into(), minify, host: Some(marked(false, true)), ..Default::default() };
+        let mut trees = 0;
+        let with_tree = chisel_core::bundle(input, Hooks { tree: Some(&mut |_: Tree| trees += 1), ..Default::default() });
+        assert_eq!(trees, 1);
+        assert_eq!(with_tree.host, out.host);
+        seen.push(out.host);
+    }
+    // Readable or minified: one report.
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// The compatibility mode: a member read by name on its global and called is the import's call,
+/// in every form; the report is the one of the same program written with imports. A presence test
+/// is no use of the member's value.
+#[test]
+fn the_compatibility_mode_s_calls_are_reported() {
+    let globals = "_creator.builtinMaterial(\"lit\")
+_creator[\"builtinMaterial\"](\"unlit\")
+console.log(_creator.probe?.(\"p\"), typeof _creator.probe === \"function\", _creator.probe ? 1 : 2)
+if (_creator.probe) _creator.probe(\"q\")
+_creatorFetch.local(`x.glb`)
+";
+    let imports = "import { builtinMaterial, probe } from \"host:gl\"
+import { local } from \"host:fetch\"
+builtinMaterial(\"lit\")
+builtinMaterial(\"unlit\")
+console.log(probe?.(\"p\"), typeof probe === \"function\", probe ? 1 : 2)
+if (probe) probe(\"q\")
+local(\"x.glb\")
+";
+    for minify in [false, true] {
+        let compat = marked_build(&[("/main.ts", globals)], true, minify);
+        let imported = marked_build(&[("/main.ts", imports)], false, minify);
+        assert_eq!(args_of(&compat, "gl", "builtinMaterial"), serde_json::json!({ "calls": [["lit"], ["unlit"]] }));
+        assert_eq!(args_of(&compat, "gl", "probe"), serde_json::json!({ "calls": [["p"], ["q"]] }));
+        assert_eq!(args_of(&compat, "fetch", "local"), serde_json::json!({ "calls": [["x.glb"]] }));
+        assert_eq!(compat.host, imported.host);
+        // The calls are the imports': the text calls neither member on its global.
+        assert!(!ok(&compat).contains("_creator.builtinMaterial") && !compat.code.contains("_creatorFetch.local"), "{}", compat.code);
+    }
+}
+
+/// Every use that is no call of constants makes the member `dynamic`; the constant calls are still
+/// listed. A `const` is not followed, nor is any expression computed.
+#[test]
+fn a_use_that_is_no_call_of_constants_is_dynamic() {
+    let uses = [
+        "const f = local\nconsole.log(f)",
+        "console.log(local)",
+        "console.log({ local })",
+        "const names = [\"a\"]\nlocal(...names)",
+        "local(...[\"a\"])",
+        "const n = \"x.glb\"\nlocal(n)",
+        "local(\"a\" + \"b\")",
+        "const v = 1\nlocal(`${v}.glb`)",
+        "console.log(local.call(null, \"x\"))",
+        "console.log(local.bind(null))",
+        "console.log(new (local as any)(\"x\"))",
+        "console.log(local || null)",
+        "console.log(local ?? null)",
+        "console.log((local as any)`x`)",
+        "console.log((0, local)(\"x\"))",
+        "console.log(local(undefined))",
+        "console.log(local(1n as any))",
+        "console.log(local(1e999))",
+        "console.log(_creatorFetch.local)",
+    ];
+    for u in uses {
+        for minify in [false, true] {
+            let main = format!("import {{ local }} from \"host:fetch\"\nlocal(\"k\")\n{u}\n");
+            let out = marked_build(&[("/main.ts", &main)], true, minify);
+            assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [["k"]], "dynamic": true }), "{u}");
+        }
+    }
+    // Used only so: no constant list, and `dynamic`.
+    let out = marked_build(&[("/main.ts", "import { local } from \"host:fetch\"\nconst names = [\"a\"]\nconsole.log(names.map(local))\n")], false, false);
+    assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [], "dynamic": true }));
+}
+
+/// A test of a member's presence is no use of its value: `if`, `?:`, `!`, `&&`, `typeof`,
+/// comparisons, `void`, and `&&` / `||` / `??` inside a test.
+#[test]
+fn a_presence_test_is_not_dynamic() {
+    let main = "import { probe } from \"host:gl\"
+if (probe) probe(\"a\")
+console.log(probe ? probe(\"b\") : 0)
+console.log(typeof probe === \"function\" && probe(\"c\"))
+console.log(!probe || probe(\"d\"))
+console.log(probe != null, probe === undefined, void probe)
+if (probe || Math.random() > 2) console.log(\"either\")
+if (!(probe ?? null)) console.log(\"none\")
+";
+    for minify in [false, true] {
+        let out = marked_build(&[("/main.ts", main)], false, minify);
+        assert_eq!(args_of(&out, "gl", "probe"), serde_json::json!({ "calls": [["a"], ["b"], ["c"], ["d"]] }));
+    }
+}
+
+/// A call the tree-shaking drops is not reported: a function nothing calls, a method nothing
+/// names, a branch a `define` rules out; a `define`d value is a constant. A member whose only calls
+/// are dropped is not reported at all (nor imported).
+#[test]
+fn a_call_the_tree_shaking_drops_is_not_reported() {
+    let main = "import { local } from \"host:fetch\"
+import { builtinMaterial } from \"host:gl\"
+function unused() { return local(\"dead.glb\") }
+class Loader { load() { return local(\"method.glb\") } skip() { return local(\"dead-method.glb\") } }
+console.log(new Loader().load())
+if (DEV) local(\"dev.glb\")
+local(LEVEL)
+export function never() { return builtinMaterial(\"never\") }
+";
+    for minify in [false, true] {
+        let input = Input {
+            files: files(&[("/main.ts", main)]),
+            entry: "/main.ts".into(),
+            minify,
+            host: Some(marked(false, true)),
+            define: [("DEV".to_string(), "false".to_string()), ("LEVEL".to_string(), "3".to_string())].into(),
+            ..Default::default()
+        };
+        let out = common::bundle(input);
+        assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [[3], ["method.glb"]] }));
+        assert!(!out.code.contains("dead") && !out.code.contains("dev.glb"), "{}", out.code);
+        assert!(!out.host.contains_key("gl"), "{:?}", out.host);
+    }
+}
+
+/// The bridge's global taken as a value, or read by a computed member: any marked member of the
+/// bridge may be called through it, so each is `dynamic`, called or not. A test of the whole
+/// bridge is not; another bridge is not touched.
+#[test]
+fn the_global_taken_as_a_value_makes_every_marked_member_dynamic() {
+    for (main, compat) in [
+        ("_creator.builtinMaterial(\"lit\")\nconst g = _creator\nconsole.log(g)\n", true),
+        ("_creator.builtinMaterial(\"lit\")\nconst name = \"createScene\"\nconsole.log((_creator as any)[name]())\n", true),
+        ("import { builtinMaterial } from \"host:gl\"\nbuiltinMaterial(\"lit\")\nconsole.log(\"probe\" in _creator)\n", false),
+    ] {
+        let main = format!("{main}if (typeof _creatorFetch !== \"undefined\" && _creatorFetch) _creatorFetch.local(\"a\")\n");
+        let out = marked_build(&[("/main.ts", &main)], compat, false);
+        assert_eq!(args_of(&out, "gl", "builtinMaterial"), serde_json::json!({ "calls": [["lit"]], "dynamic": true }), "{main}");
+        assert_eq!(args_of(&out, "gl", "probe"), serde_json::json!({ "calls": [], "dynamic": true }), "{main}");
+        assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [["a"]] }), "{main}");
+    }
+}
+
+/// A member the table does not name, read and called on the global, names its member: it is no
+/// use of the global as a value, and the marked members' report is the one of the program without
+/// it (the bridge's global read besides).
+#[test]
+fn an_unknown_member_makes_no_marked_member_dynamic() {
+    let rest = "_creator.builtinMaterial(\"lit\")\n_creator.probe?.(\"p\")\nif (_creator.probe) _creatorFetch.local(\"a\")\n";
+    let unknown = format!("{rest}console.log(_creator.extra(\"x\"), _creator.extra ? 1 : 2, typeof _creator[\"extra\"], _creator.extra?.(_creator.builtinMaterial(\"unlit\")))\n");
+    let known = format!("{rest}console.log(_creator.builtinMaterial(\"unlit\"))\n");
+    for minify in [false, true] {
+        let out = marked_build(&[("/main.ts", &unknown)], true, minify);
+        assert_eq!(args_of(&out, "gl", "builtinMaterial"), serde_json::json!({ "calls": [["lit"], ["unlit"]] }));
+        assert_eq!(args_of(&out, "gl", "probe"), serde_json::json!({ "calls": [["p"]] }));
+        assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [["a"]] }));
+        assert_eq!(out.warnings.len(), 4, "{:?}", out.diagnostics);
+        let plain = marked_build(&[("/main.ts", &known)], true, minify);
+        assert!(plain.warnings.is_empty(), "{:?}", plain.diagnostics);
+        let mut host = out.host.clone();
+        host.get_mut("gl").unwrap().global = false;
+        assert!(out.host["gl"].global);
+        assert_eq!(host, plain.host);
+    }
+}
+
+/// What stays a read of the global is a call all the same: a member the bundle writes (every
+/// access of it stays on the global), and every member without the compatibility mode. The write
+/// calls nothing.
+#[test]
+fn a_call_on_the_global_is_reported() {
+    let written = "_creatorFetch.local = (n: string) => n.length\nconsole.log(_creatorFetch.local(\"w.glb\"), _creatorFetch.local(`v.glb`))\n";
+    let out = marked_build(&[("/main.ts", written)], true, false);
+    assert_eq!(args_of(&out, "fetch", "local"), serde_json::json!({ "calls": [["v.glb"], ["w.glb"]] }));
+    assert!(out.host["fetch"].imports.is_empty() && out.host["fetch"].global, "{:?}", out.host);
+    let plain = "console.log(_creator.builtinMaterial(\"lit\"), _creator?.builtinMaterial(\"unlit\"))\nconst f = _creator.builtinMaterial\nconsole.log(f)\n";
+    let out = marked_build(&[("/main.ts", plain)], false, false);
+    assert_eq!(args_of(&out, "gl", "builtinMaterial"), serde_json::json!({ "calls": [["lit"], ["unlit"]], "dynamic": true }));
+    assert!(ok(&out).contains("_creator.builtinMaterial(\"lit\")"), "{}", out.code);
+}
+
+/// `args` is for a function: on a data property it is an error of the table.
+#[test]
+fn args_on_a_property_is_an_error() {
+    let mut t = marked(true, true);
+    t.bridges.get_mut("gl").unwrap().members.get_mut("createScene").unwrap().property = true;
+    t.bridges.get_mut("gl").unwrap().members.get_mut("createScene").unwrap().args = true;
+    let e = build(&[("/main.ts", "1\n")], Some(t), false).error.unwrap();
+    assert_eq!(e, "host: the member \"createScene\" of \"gl\" is a property and has `args`: a property is read, not called");
 }
 
 /// The lowering is the script's top, inside the IIFE wrapper too; the source map still maps.

@@ -1,5 +1,5 @@
 //! The bytecode back end as a client outside this crate calls it (a runner that bundles and runs a
-//! program): `bytecode_with` and the engine's options, the debug section left out, and `table`, the
+//! program): `bytecode_with` and its options, the debug section left out, and `table`, the
 //! declared types as the engine takes them, for a caller that calls the engine itself.
 
 use chisel_core::{Hooks, Input, Tree};
@@ -25,7 +25,7 @@ fn a_file_without_its_debug_section() {
                 let full = chisel_tsundere::bytecode_with(tree, &Options::default()).unwrap();
                 let bare = chisel_tsundere::bytecode_with(tree, &Options { debug: false }).unwrap();
                 let table = chisel_tsundere::table(tree.types);
-                let direct = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &table, &Options { debug: false }).unwrap();
+                let direct = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &table, &tsundere_vm::bundler::Options { debug: false, ..Default::default() }).unwrap();
                 made = Some((full, bare, direct.0, direct.1));
             }),
             ..Default::default()

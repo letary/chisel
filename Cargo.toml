@@ -17,3 +17,8 @@ anyhow = "1"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# Test and debug builds keep line numbers only: the full debug information of the parser makes
+# every link several gigabytes.
+[profile.dev]
+debug = "line-tables-only"
