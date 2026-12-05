@@ -23,7 +23,12 @@ pub fn place(cm: &SourceMap, path: &str, span: Span) -> String {
     }
 }
 
-/// Parse one TS/TSX source into a `Module`. A syntax error is `path:line:col: <SWC's message>`.
+/// What a syntax error says after its place: `path:line:col: syntax error: <the parser's message>`
+/// (a module's TypeScript, a `.json` file's JSON). [`crate::Problem::kind`] knows one by it.
+pub const SYNTAX_ERROR: &str = "syntax error: ";
+
+/// Parse one TS/TSX source into a `Module`. A syntax error is `path:line:col: syntax error: <SWC's
+/// message>`.
 pub fn parse_module(cm: &Lrc<SourceMap>, name: &str, src: &str) -> anyhow::Result<Module> {
     let fm = cm.new_source_file(Lrc::new(FileName::Custom(name.to_string())), src.to_string());
     let syntax = Syntax::Typescript(TsSyntax {
@@ -34,25 +39,30 @@ pub fn parse_module(cm: &Lrc<SourceMap>, name: &str, src: &str) -> anyhow::Resul
     let mut parser = Parser::new_from(lexer);
     parser
         .parse_module()
-        .map_err(|e| anyhow::anyhow!("{}: {}", place(cm, name, e.span()), e.kind().msg()))
+        .map_err(|e| anyhow::anyhow!("{}: {SYNTAX_ERROR}{}", place(cm, name, e.span()), e.kind().msg()))
 }
 
 /// A module of the map: a `.json` file whose text is JSON is a JSON module, `export default
 /// <value>` (as ES's JSON modules: the value `JSON.parse` gives, the default export alone); any
 /// other is parsed as TypeScript (a `.json` key whose text is a module, `export default { … }`, as
 /// a client that translated its JSON already hands it over, is that module). A `.json` text that is
-/// neither is JSON's error at its place.
+/// neither is JSON's syntax error at its place (`syntax error: not JSON: <what>`).
 pub fn load_module(cm: &Lrc<SourceMap>, name: &str, src: &str) -> anyhow::Result<Module> {
+    load(cm, name, src).map(|(module, _)| module)
+}
+
+/// [`load_module`], and whether the module is a JSON module (the file's text JSON).
+pub fn load(cm: &Lrc<SourceMap>, name: &str, src: &str) -> anyhow::Result<(Module, bool)> {
     if !name.to_ascii_lowercase().ends_with(".json") {
-        return parse_module(cm, name, src);
+        return parse_module(cm, name, src).map(|m| (m, false));
     }
     let text = src.strip_prefix('\u{feff}').unwrap_or(src);
     match serde_json::from_str::<serde::de::IgnoredAny>(text) {
-        Ok(_) => json_module(cm, name, text),
-        Err(json) => parse_module(cm, name, src).map_err(|_| {
+        Ok(_) => json_module(cm, name, text).map(|m| (m, true)),
+        Err(json) => parse_module(cm, name, src).map(|m| (m, false)).map_err(|_| {
             let what = json.to_string();
             let what = what.strip_suffix(&format!(" at line {} column {}", json.line(), json.column())).unwrap_or(&what);
-            anyhow::anyhow!("{name}:{}:{}: not JSON: {what}", json.line(), json.column())
+            anyhow::anyhow!("{name}:{}:{}: {SYNTAX_ERROR}not JSON: {what}", json.line(), json.column())
         }),
     }
 }
@@ -63,7 +73,7 @@ pub fn load_module(cm: &Lrc<SourceMap>, name: &str, src: &str) -> anyhow::Result
 fn json_module(cm: &Lrc<SourceMap>, name: &str, text: &str) -> anyhow::Result<Module> {
     let fm = cm.new_source_file(Lrc::new(FileName::Custom(name.to_string())), text.to_string());
     let lexer = Lexer::new(Syntax::Es(Default::default()), EsVersion::Es2022, StringInput::from(&*fm), None);
-    let mut expr = Parser::new_from(lexer).parse_expr().map_err(|e| anyhow::anyhow!("{}: {}", place(cm, name, e.span()), e.kind().msg()))?;
+    let mut expr = Parser::new_from(lexer).parse_expr().map_err(|e| anyhow::anyhow!("{}: {SYNTAX_ERROR}{}", place(cm, name, e.span()), e.kind().msg()))?;
     struct OwnProto;
     impl VisitMut for OwnProto {
         fn visit_mut_prop_name(&mut self, key: &mut PropName) {

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use swc_core::atoms::{Atom, Wtf8Atom};
 use swc_core::common::sync::Lrc;
 use swc_core::common::util::take::Take;
-use swc_core::common::{Mark, SourceMap, Span, SyntaxContext, DUMMY_SP};
+use swc_core::common::{BytePos, Mark, SourceMap, Span, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::transforms::base::resolver;
 use swc_core::ecma::visit::{VisitMut, VisitMutWith};
@@ -241,6 +241,8 @@ pub struct StarReExport {
 pub struct ModuleInfo {
     pub id: usize,
     pub path: String,
+    /// A JSON module: the file's text is JSON, the module its value as the default export.
+    pub json: bool,
     pub module: Module,
     pub unresolved_ctxt: SyntaxContext,
     pub top_level_ctxt: SyntaxContext,
@@ -275,6 +277,47 @@ pub struct ModuleGraph {
     /// The entry module's id when it awaits at its top level (`tla.rs`): the linker makes its code
     /// the body of an async function.
     pub awaits: Option<usize>,
+    /// Each module's rank in the order the graph discovers them ([`discovery`]), by id: the order
+    /// a build's errors are reported in.
+    pub ranks: Vec<usize>,
+    /// The modules' ids in the order the linker puts their code in the bundle, every module of the
+    /// graph (one whose code is all dropped too); empty until it has linked.
+    pub order: Vec<usize>,
+}
+
+/// The most errors a build reports; how many more there are is its last line.
+pub const MAX_ERRORS: usize = 50;
+
+/// A build's errors as its failure, one a line: in the order of their modules' ranks
+/// ([`discovery`]), then of their places in the module (`at`); at most [`MAX_ERRORS`] of them, then
+/// `and <n> more errors`.
+pub(crate) fn failure(mut errors: Vec<(usize, BytePos, String)>) -> anyhow::Error {
+    errors.sort_by_key(|(rank, at, _)| (*rank, *at));
+    let more = errors.len().saturating_sub(MAX_ERRORS);
+    let mut lines: Vec<String> = errors.into_iter().take(MAX_ERRORS).map(|(_, _, message)| message).collect();
+    if more > 0 {
+        lines.push(format!("and {more} more error{}", if more == 1 { "" } else { "s" }));
+    }
+    anyhow::anyhow!("{}", lines.join("\n"))
+}
+
+/// The order a depth-first walk from the entries (the user's entry, then each inject entry)
+/// discovers the modules in, each module's imports and re-exports followed in the order it writes
+/// them (`edges`, by key): each key's rank. It does not depend on the order the modules are read
+/// in.
+fn discovery(entries: &[String], edges: &HashMap<String, Vec<String>>) -> HashMap<String, usize> {
+    let mut rank: HashMap<String, usize> = HashMap::new();
+    let mut stack: Vec<&str> = entries.iter().rev().map(String::as_str).collect();
+    while let Some(key) = stack.pop() {
+        if rank.contains_key(key) {
+            continue;
+        }
+        rank.insert(key.to_string(), rank.len());
+        if let Some(next) = edges.get(key) {
+            stack.extend(next.iter().rev().map(String::as_str));
+        }
+    }
+    rank
 }
 
 impl ModuleGraph {
@@ -363,7 +406,9 @@ fn specifiers(module: &Module) -> Vec<String> {
 }
 
 /// Build the graph from `entries` (the user entry first, then any SDK inject entries); each import
-/// resolved by `imports` (the client's resolver, else chisel's rules).
+/// resolved by `imports` (the client's resolver, else chisel's rules). An error (a module that does
+/// not parse, an import that does not resolve, …) does not stop the walk: every module it can
+/// reach is read, and the build fails with all of them ([`failure`]).
 pub fn build(
     cm: &Lrc<SourceMap>,
     imports: &resolve::Resolver,
@@ -387,6 +432,12 @@ pub fn build(
     let mut awaits = false;
     let mut type_info = Vec::new();
 
+    // The errors, each in its module (its key) at its place there; the modules with no text or
+    // that do not parse; what each module read imports, in the order it writes it (`discovery`).
+    let mut errors: Vec<(String, BytePos, String)> = Vec::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+
     let mut queue: Vec<String> = Vec::new();
     let enqueue = |q: &mut Vec<String>, seen: &HashMap<String, usize>, p: String| {
         if !seen.contains_key(&p) && !q.contains(&p) {
@@ -398,21 +449,32 @@ pub fn build(
     }
 
     while let Some(path) = queue.pop() {
-        if path_to_id.contains_key(&path) {
+        if path_to_id.contains_key(&path) || failed.contains(&path) {
             continue;
         }
-        let src = imports.text(&path).ok_or_else(|| anyhow::anyhow!("Module not found: {path}"))?;
+        let Some(src) = imports.text(&path) else {
+            errors.push((path.clone(), BytePos(0), format!("Module not found: {path}")));
+            failed.insert(path);
+            continue;
+        };
         let src: &str = &src;
 
-        let mut module = parse::load_module(cm, &path, src)?;
+        let (mut module, json) = match parse::load(cm, &path, src) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push((path.clone(), BytePos(0), format!("{e:#}")));
+                failed.insert(path);
+                continue;
+            }
+        };
         // The bundle is one script, so a module-scope `await` would only fail at load time
         // (SyntaxError, the whole program dead): the entry's may wait (the linker wraps it), any
         // other module's is rejected here with a source position, before any transform, so the
         // span is the user's.
         if entries.first() == Some(&path) {
             awaits |= tla::find_top_level_await(&module).is_some();
-        } else {
-            tla::check_module(cm, &path, &module)?;
+        } else if let Some(span) = tla::find_top_level_await(&module) {
+            errors.push((path.clone(), span.lo, tla::error(cm, &path, span)));
         }
         // Every specifier resolved once, before the types are stripped (a type-only import goes
         // with them): the client's resolver is asked once a module and a specifier.
@@ -428,13 +490,16 @@ pub fn build(
         let at = |span: Span| parse::place(cm, &path, span);
         // What an import of the module's values resolves to, or why it does not, at the place of
         // its specifier.
-        let target_of = |spec: &str, span: Span| -> anyhow::Result<String> {
+        let target_of = |spec: &str, span: Span| -> Result<String, (BytePos, String)> {
             match (resolved.get(spec), missed.get(spec)) {
                 (Some(t), _) => Ok(t.clone()),
-                (None, Some(miss)) => Err(anyhow::anyhow!("{}: {}", at(span), miss.message())),
-                (None, None) => Err(anyhow::anyhow!("{}: cannot find module \"{spec}\"", at(span))),
+                (None, Some(miss)) => Err((span.lo, format!("{}: {}", at(span), miss.message()))),
+                (None, None) => Err((span.lo, format!("{}: cannot find module \"{spec}\"", at(span)))),
             }
         };
+        // The module's errors, each at its place; what it imports and re-exports from, in order.
+        let mut failures: Vec<(BytePos, String)> = Vec::new();
+        let mut out: Vec<String> = Vec::new();
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         module.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
@@ -488,7 +553,8 @@ pub fn build(
                     if matches!(missed.get(spec_str), Some(resolve::Miss::NotFound(_))) && is_asset_specifier(spec_str) {
                         if let [ImportSpecifier::Default(d)] = imp.specifiers.as_slice() {
                             let Some(url) = assets.get(spec_str) else {
-                                anyhow::bail!("{}: asset not found: {spec_str} (no module of that path, and no URL in `assets`)", at(imp.src.span));
+                                failures.push((imp.src.span.lo, format!("{}: asset not found: {spec_str} (no module of that path, and no URL in `assets`)", at(imp.src.span))));
+                                continue;
                             };
                             asset_consts.push((item_idx, d.local.sym.to_string(), url.clone()));
                             continue;
@@ -512,10 +578,17 @@ pub fn build(
                             ImportSpecifier::Namespace(n) => ns_local = Some(n.local.sym.to_string()),
                         }
                     }
-                    let target = target_of(spec_str, imp.src.span)?;
+                    let target = match target_of(spec_str, imp.src.span) {
+                        Ok(t) => t,
+                        Err(miss) => {
+                            failures.push(miss);
+                            continue;
+                        }
+                    };
                     if let Some(local) = ns_local {
                         namespaces.push((local, target.clone()));
                     }
+                    out.push(target.clone());
                     enqueue(&mut queue, &path_to_id, target.clone());
                     // Record the edge even for a side-effect-only import (`import './setup'`, no
                     // specifiers) so the target stays reachable from the entry and is treated as user
@@ -531,11 +604,16 @@ pub fn build(
                     if e.type_only {
                         continue;
                     }
-                    let resolved_src = match &e.src {
-                        Some(s) => Some(target_of(as_str(&s.value), s.span)?),
+                    let resolved_src = match e.src.as_ref().map(|s| target_of(as_str(&s.value), s.span)) {
+                        Some(Ok(t)) => Some(t),
+                        Some(Err(miss)) => {
+                            failures.push(miss);
+                            continue;
+                        }
                         None => None,
                     };
                     if let Some(rs) = &resolved_src {
+                        out.push(rs.clone());
                         enqueue(&mut queue, &path_to_id, rs.clone());
                     }
                     for s in &e.specifiers {
@@ -556,11 +634,12 @@ pub fn build(
                             // `export * as name from './m'`: module `m`'s namespace object.
                             ExportSpecifier::Namespace(n) => match &resolved_src {
                                 Some(rs) => _ = exports.insert(export_name(&n.name), RawExport::Namespace { source: rs.clone() }),
-                                None => anyhow::bail!("{}: `export * as {}` names no module", at(n.span), export_name(&n.name)),
+                                None => failures.push((n.span.lo, format!("{}: `export * as {}` names no module", at(n.span), export_name(&n.name)))),
                             },
-                            ExportSpecifier::Default(d) => {
-                                anyhow::bail!("{}: `export <name> from` (a default export specifier) is not JavaScript; write `export {{ default as <name> }} from`", at(d.exported.span))
-                            }
+                            ExportSpecifier::Default(d) => failures.push((
+                                d.exported.span.lo,
+                                format!("{}: `export <name> from` (a default export specifier) is not JavaScript; write `export {{ default as <name> }} from`", at(d.exported.span)),
+                            )),
                         }
                     }
                 }
@@ -568,7 +647,14 @@ pub fn build(
                     if e.type_only {
                         continue;
                     }
-                    let rs = target_of(as_str(&e.src.value), e.src.span)?;
+                    let rs = match target_of(as_str(&e.src.value), e.src.span) {
+                        Ok(t) => t,
+                        Err(miss) => {
+                            failures.push(miss);
+                            continue;
+                        }
+                    };
+                    out.push(rs.clone());
                     enqueue(&mut queue, &path_to_id, rs.clone());
                     star_exports.push(StarReExport { source: rs });
                 }
@@ -624,6 +710,9 @@ pub fn build(
             module.body.splice(0..0, hoisted);
         }
 
+        errors.extend(failures.into_iter().map(|(at, message)| (path.clone(), at, message)));
+        edges.insert(path.clone(), out);
+
         let id = modules.len();
         path_to_id.insert(path.clone(), id);
         raw_imports.push(imports);
@@ -631,6 +720,7 @@ pub fn build(
         modules.push(ModuleInfo {
             id,
             path,
+            json,
             module,
             unresolved_ctxt,
             top_level_ctxt,
@@ -641,6 +731,14 @@ pub fn build(
             star_exports,
         });
     }
+
+    // Every module read: the build fails with all their errors.
+    let rank = discovery(entries, &edges);
+    let rank_of = |key: &str| rank.get(key).copied().unwrap_or(usize::MAX);
+    if !errors.is_empty() {
+        return Err(failure(errors.into_iter().map(|(key, at, message)| (rank_of(&key), at, message)).collect()));
+    }
+    let ranks = modules.iter().map(|m| rank_of(&m.path)).collect();
 
     // Second pass: intern import-target paths to module ids.
     for (i, raw) in raw_imports.into_iter().enumerate() {
@@ -658,7 +756,7 @@ pub fn build(
     }
 
     let awaits = entries.first().filter(|_| awaits).map(|e| path_to_id[e]);
-    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default(), typing: None, awaits };
+    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default(), typing: None, awaits, ranks, order: Vec::new() };
 
     // Reactive-UI desugaring (memoized children maps + auto-wrapped signal reads), over the WHOLE
     // graph: a signal imported from another module is a signal where it is read. Keys on free

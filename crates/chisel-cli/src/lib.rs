@@ -2,7 +2,9 @@
 //!
 //! Protocol:
 //!   stdin : { "files": { "/main.ts": "..." }, "entry": "/main.ts", "format": "esm", "minify": false }
-//!   stdout: { "code": "...", "diagnostics": [], "error": null }
+//!   stdout: { "code": "...", "diagnostics": [], "modules": [{ "path": "/main.ts" }] }
+//! `modules` are the modules the bundle is made of, in the order of their code in it, each
+//! `{ "path", "json"? }` (`json: true`: a JSON module; `chisel_core::Output::modules`).
 //! Scan mode (no bundling — per-module imports/exports facts):
 //!   stdin : { "files": { … }, "scan": true }
 //!   stdout: { "code": "", "scan": { "/main.ts": { "imports": ["/util.ts"], "hasExports": false } } }
@@ -32,11 +34,13 @@
 //! `/index.ts` tried after it):
 //!   stdin : { "files": { … }, "entry": "/main.ts", "resolved": { "/main.ts": { "lodash-es": "/node_modules/lodash-es/lodash.js" } } }
 //!
-//! Messages: `error` (the failure) and `diagnostics` (what is no error) are text, one message a
-//! line, `path:line:col: message` where it has a place (the path a key of `files`, the line and
-//! the column 1-based, of the module as written, the column in characters); `errors` and
-//! `warnings` are the same, structured, each `{ "path"?, "line"?, "col"?, "message" }` (no place:
-//! a message of the build as a whole):
+//! Messages: `error` (the failure: every error the build finds, in the module graph's order, at
+//! most 50 and then `and <n> more errors`) and `diagnostics` (what is no error) are text, one
+//! message a line, `path:line:col: message` where it has a place (the path a key of `files`, the
+//! line and the column 1-based, of the module as written, the column in characters); `errors` and
+//! `warnings` are the same, structured, each `{ "path"?, "line"?, "col"?, "message", "kind"? }`
+//! (no place: a message of the build as a whole; `kind`: `"syntax"` for a syntax error, whose
+//! message is `syntax error: <the parser's message>`):
 //!   stdout: { "code": "", "diagnostics": [], "error": "/main.ts:2:19: cannot find module \"./x\": …",
 //!             "errors": [{ "path": "/main.ts", "line": 2, "col": 19, "message": "cannot find module \"./x\": …" }] }
 //!

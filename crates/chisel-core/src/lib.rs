@@ -170,23 +170,75 @@ pub struct Output {
     /// `diagnostics`, structured.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Problem>,
+    /// The modules the bundle is made of ([`BundledModule`]), in the order the linker put their code
+    /// in it: the entry, the inject entries and every module they import, each once (a module whose
+    /// code the tree-shaking dropped too: its text was read, and a change to it may change the
+    /// bundle); not a module only types are imported from (never parsed: nothing of it is in the
+    /// bundle). Empty when the build fails, and in scan mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<BundledModule>,
     /// Scan-mode result (`Input.scan`): path → imports/hasExports per JS/TS module.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan: Option<HashMap<String, scan::ScanModule>>,
 }
 
+/// A module of a bundle ([`Output::modules`]): on the wire `{ path, json? }`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BundledModule {
+    /// Its key in the file map (`Input.files`, or what the client's loader gave).
+    pub path: String,
+    /// A JSON module: the file's text is JSON, imported as its value (absent on the wire when
+    /// false; a `.json` key whose text is a module is that module, not JSON).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub json: bool,
+}
+
 /// A message of the build, structured: where it is (a module's key in the file map, the line and
 /// the column of the module as written, both 1-based, the column in characters as an editor shows
-/// them) and what it says. A message of the build as a whole has no place.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+/// them) and what it says. A message of the build as a whole has no place. On the wire it is
+/// `{ path?, line?, col?, message, kind? }`, `kind` what [`Problem::kind`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub col: Option<usize>,
     pub message: String,
+}
+
+/// What a [`Problem`] is, for a client that acts on one kind without reading the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ProblemKind {
+    /// A module's text does not parse (its TypeScript; a `.json` file's JSON): `syntax error:
+    /// <the parser's message>`, at the place the parser stopped.
+    Syntax,
+}
+
+impl Problem {
+    /// What the message is, by the label it starts with (`syntax error: `); `None` for a message
+    /// with no label.
+    pub fn kind(&self) -> Option<ProblemKind> {
+        self.message.starts_with(parse::SYNTAX_ERROR).then_some(ProblemKind::Syntax)
+    }
+}
+
+impl Serialize for Problem {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            path: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            line: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            col: Option<usize>,
+            message: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            kind: Option<ProblemKind>,
+        }
+        Wire { path: self.path.as_deref(), line: self.line, col: self.col, message: &self.message, kind: self.kind() }.serialize(s)
+    }
 }
 
 /// The messages of `text` (chisel's, the back end's: one a line, `path:line:col: message` where it
@@ -297,9 +349,9 @@ pub fn bundle(input: Input, hooks: Hooks) -> Output {
     let keys = resolver.keys();
     let paths = || keys.iter().map(String::as_str);
     match result {
-        Ok((code, map, diagnostics)) => {
+        Ok(Built { code, map, diagnostics, modules }) => {
             let warnings = diagnostics.iter().flat_map(|d| problems(d, paths())).collect();
-            Output { code, map, diagnostics, warnings, ..Default::default() }
+            Output { code, map, diagnostics, warnings, modules, ..Default::default() }
         }
         Err(e) => {
             let error = format!("{e:#}");
@@ -308,9 +360,17 @@ pub fn bundle(input: Input, hooks: Hooks) -> Output {
     }
 }
 
-/// `(code, source map, diagnostics)`. Diagnostics are non-fatal build-time findings (a value of a
-/// `comptime` call too large to write, an evaluator that could not run) — `path:line:col: message`.
-fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>, evaluate: Option<comptime::Evaluate>) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
+/// What a bundle made: the code, the source map, the diagnostics (non-fatal build-time findings, a
+/// value of a `comptime` call too large to write, an evaluator that could not run: `path:line:col:
+/// message`) and the modules it is made of.
+struct Built {
+    code: String,
+    map: Option<String>,
+    diagnostics: Vec<String>,
+    modules: Vec<BundledModule>,
+}
+
+fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>, evaluate: Option<comptime::Evaluate>) -> anyhow::Result<Built> {
     if !resolver.has(&input.entry) {
         anyhow::bail!("Entrypoint not found: {}", input.entry);
     }
@@ -382,6 +442,7 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
             Format::Esm => code,
             Format::Iife => format!("(()=>{{{code}}})();\n"),
         };
-        Ok((code, map, diagnostics))
+        let modules = g.order.iter().map(|&id| BundledModule { path: g.modules[id].path.clone(), json: g.modules[id].json }).collect();
+        Ok(Built { code, map, diagnostics, modules })
     })
 }

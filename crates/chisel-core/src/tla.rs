@@ -24,11 +24,17 @@ pub fn find_top_level_await(module: &Module) -> Option<Span> {
 /// await …`.
 pub fn check_module(cm: &Lrc<SourceMap>, path: &str, module: &Module) -> anyhow::Result<()> {
     let Some(span) = find_top_level_await(module) else { return Ok(()) };
+    anyhow::bail!("{}", error(cm, path, span))
+}
+
+/// The error of the top-level `await` at `span` in the module `path`, not the entry:
+/// `path:line:col: top-level await …`.
+pub fn error(cm: &Lrc<SourceMap>, path: &str, span: Span) -> String {
     let pos = match cm.try_lookup_char_pos(span.lo) {
         Ok(l) => format!("{path}:{}:{}", l.line, l.col.0 + 1),
         Err(_) => path.to_string(),
     };
-    anyhow::bail!(
+    format!(
         "{pos}: top-level await in a module another one imports is not supported — the bundle is one script, where only the entry module's \
          top level can wait. Move the awaiting code into an async function and call it (e.g. `export const ready = (async () => {{ … }})()`)."
     )

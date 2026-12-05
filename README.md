@@ -326,7 +326,7 @@ echo '{"files":{"/main.ts":"..."},"entry":"/main.ts","inject":["/inject.ts"],"mi
 ```
 
 Input: `{ files: {path→source}, entry, inject: [paths], format: "esm"|"iife", minify, fuse, values, define,
-assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime, resolved }`. Output: `{ code, map?, diagnostics, error?, errors?, warnings? }`.
+assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime, resolved }`. Output: `{ code, map?, diagnostics, error?, errors?, warnings?, modules? }`.
 From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Hooks::default())`.
 
 - `resolved` — the imports a client resolves itself: `{ "<importer>": { "<specifier>": "<key>" } }`,
@@ -426,14 +426,28 @@ From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Ho
 - `diagnostics` — non-fatal build-time findings, `path:line:col: message` (a `comptime` value too
   large for its call, an evaluator that could not run).
 - `error` — the failure, one message a line, each `path:line:col: message` where it has a place: a
-  syntax error (SWC's message), an import that does not resolve (at its specifier), a name a
+  syntax error (`syntax error: <SWC's message>`; a `.json` file's, `syntax error: not JSON: …`), an
+  import that does not resolve (at its specifier), a name a
   module does not export (`/m.ts has no export "x"`, at the import) or re-exports that lead back to
   themselves, an asset not found, the declared types' check, code from text, a top-level `await`
-  outside the entry module.
+  outside the entry module. A build reports every error of its kind it finds, not the first: the
+  modules that do not parse, the imports that do not resolve (the walk goes on to every module it
+  can reach), the names not exported; in the order the module graph discovers the modules (a
+  depth-first walk from the entry, each module's imports in the order it writes them, then the
+  inject entries), and by place in a module. At most 50; then a last line, `and <n> more errors`.
   The path is the module's key in `files`, the line and the column are 1-based, of the module as
   written, the column in characters (a tab is one). `errors` and `warnings` are `error` and
-  `diagnostics` structured: `{ path?, line?, col?, message }` each (`chisel_core::Problem`; no
-  place for a message of the build as a whole), absent when empty.
+  `diagnostics` structured: `{ path?, line?, col?, message, kind? }` each (`chisel_core::Problem`;
+  no place for a message of the build as a whole), absent when empty. `kind` is what the message
+  is, for a client that acts on one kind without reading the text: `"syntax"` for a syntax error
+  (`Problem::kind`, `ProblemKind::Syntax`); absent for a message of no kind.
+- `modules` — the modules a successful bundle is made of, `{ path, json? }` each
+  (`chisel_core::BundledModule`), in the order the linker put their code in it: the entry, the
+  inject entries and every module they import, each once, by its key (`json: true` for a JSON
+  module). A module whose code the tree-shaking dropped whole is listed (its text was read: a
+  change to it may change the bundle); a module only types are imported from is not (it is never
+  parsed). What a client watches for changes, or counts, without hooking the back end's tree in.
+  Absent when the build fails (a client's loader knows what it was asked for) and in scan mode.
 - `CHISEL_COMPTIME_LOG` (environment, `1` for stderr, else a file to append to): each `comptime`
   call, folded (and its value's length) or kept and why, and the evaluations' count and time.
 - `CHISEL_INLINE_LOG` (environment, `1` for stderr, else a file to append to): what the inliner did

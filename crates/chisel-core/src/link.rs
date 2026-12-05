@@ -977,8 +977,9 @@ pub fn link(
     }
     let mut ns_maps: Vec<HashMap<Atom, usize>> = vec![HashMap::new(); n];
     // An import of a name its module does not export is an error at the import, as in ES (the
-    // binding would otherwise be a free name, a global of that name if there is one).
-    let mut missing: Vec<String> = Vec::new();
+    // binding would otherwise be a free name, a global of that name if there is one). Every one is
+    // reported, in the graph's order (`graph::failure`).
+    let mut missing: Vec<(usize, swc_core::common::BytePos, String)> = Vec::new();
     let import_maps: Vec<HashMap<Atom, Target>> = (0..n)
         .map(|i| {
             let mut map = HashMap::new();
@@ -991,10 +992,11 @@ pub fn link(
                         Err(why) => {
                             let at = crate::parse::place(cm, &graph.modules[i].path, s.span);
                             let module = &graph.modules[*target].path;
-                            missing.push(match why {
+                            let message = match why {
                                 graph::NoExport::Missing => format!("{at}: {module} has no export \"{}\"", s.imported),
                                 graph::NoExport::Cycle => format!("{at}: the export \"{}\" of {module} leads back to itself (re-exports in a circle)", s.imported),
-                            });
+                            };
+                            missing.push((graph.ranks[i], s.span.lo, message));
                         }
                     }
                 }
@@ -1006,7 +1008,7 @@ pub fn link(
         })
         .collect();
     if !missing.is_empty() {
-        anyhow::bail!("{}", missing.join("\n"));
+        return Err(graph::failure(missing));
     }
     // The entry that awaits at its top level is the body of an async function: no other module
     // can read its bindings (a cycle through it).
@@ -1134,7 +1136,8 @@ pub fn link(
         }
     }
 
-    let Shaken { body, reached } = shake_in(graph, &user, Vec::new(), keep, names, &comp_live, true, graph.awaits);
+    let Shaken { body, reached, order } = shake_in(graph, &user, Vec::new(), keep, names, &comp_live, true, graph.awaits);
+    graph.order = order;
 
     // `CHISEL_INLINE_LOG`: what the inliner did to the code that ships (`1`: on stderr, else the file
     // the report is appended to).
@@ -1202,10 +1205,12 @@ fn site_ships(graph: &ModuleGraph, user: &HashSet<usize>, reached: &HashSet<Unit
     }
 }
 
-/// What a shake keeps: the statements in dependency order, and the units it reached.
+/// What a shake keeps: the statements in dependency order, and the units it reached; the modules'
+/// ids in the order their statements are emitted (empty where it emits nothing).
 struct Shaken {
     body: Vec<ModuleItem>,
     reached: HashSet<Unit>,
+    order: Vec<usize>,
 }
 
 /// Phase B and C over a graph whose identities are unified: what is reachable from the user
@@ -1579,7 +1584,7 @@ fn shake_in(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleIte
 
     // What is reached is all a question of shipping needs: nothing to order or emit.
     if !emit {
-        return Shaken { body: Vec::new(), reached };
+        return Shaken { body: Vec::new(), reached, order: Vec::new() };
     }
 
     // --- module ordering (over-approximate deps from full item refs). ---
@@ -1678,7 +1683,7 @@ fn shake_in(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleIte
             item.visit_mut_with(&mut rewriter);
         }
     }
-    Shaken { body, reached }
+    Shaken { body, reached, order }
 }
 
 /// `(async () => { <items> })();`: the code of the entry that awaits at its top level, the body of

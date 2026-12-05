@@ -62,7 +62,8 @@ fn a_json_path_with_a_module_s_text_is_that_module() {
     }
     let out = build(&[("/main.ts", "import data from \"./data.json\"\nconsole.log(data)\n"), ("/data.json", "{\n  \"a\": 1,\n  \"b\": oops\n}")], false);
     let e = out.error.expect("not JSON");
-    assert_eq!(e, "/data.json:3:8: not JSON: expected value");
+    assert_eq!(e, "/data.json:3:8: syntax error: not JSON: expected value");
+    assert_eq!(out.errors[0].kind(), Some(chisel_core::ProblemKind::Syntax));
 }
 
 /// A `.json` import the map has no file for is an asset (its URL from `assets`), and the asset
