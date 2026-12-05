@@ -1,44 +1,53 @@
-//! The SDK's vocabulary: every SDK name a pass keys on.
+//! The vocabulary: every name of a client's SDK a pass keys on.
 //!
-//! chisel's passes are algorithms over SDK-shaped code (UI factory calls and builder chains, signal
-//! reads, date chains, component writes, the asset macro, the declared types and
-//! the struct marker the inliner keys on: `inline.rs` reads the struct classes' methods from their
-//! source, by no name; the compile-time evaluation's `comptime`). The NAMES they key
+//! Some of chisel's passes are algorithms over SDK-shaped code: UI factory calls and builder chains,
+//! signal reads, date chains, native owners' component writes, the asset macro. The NAMES they key
 //! on belong to the SDK and change with it, so the SDK declares them in one manifest (LeCodes:
-//! `sdk/src/chisel.ts`) and the bundler passes it as `Input.vocab`. A bundle with `vocab` uses the
-//! manifest's entries in place of the built-in ones — a list the manifest gives replaces the default
-//! list outright, nothing is merged. Without `vocab` (an SDK older than the manifest) the built-in
-//! defaults below apply: they are the schema-1 manifest, kept for one release as that fallback
-//! (and schema 2's `types`, the names an SDK that has them gives).
+//! `sdk/src/chisel.ts`) and the bundler passes it as `Input.vocab`; a list the manifest gives
+//! replaces the default list outright, nothing is merged. Without a manifest, and for every group
+//! or field a manifest leaves out, none of those passes keys on any name: a program's own `date`,
+//! `asset`, `UIText` or `static _comps` is plain code.
+//!
+//! The other names are chisel's own and on by default with these spellings, because each one keys
+//! only on what a program opts into by declaring it outside the bundle: `f64` / `i32` and the
+//! struct marker `Struct` and `Shared<T>` are global types (a free type name, declared in a `.d.ts`
+//! the bundle does not contain, or an inject entry's export; a module's own type of that name is
+//! not one), and `comptime` and the gates `f64(x)` / `i32(x)` are inject entries' exports. A
+//! program that declares none of them is untouched; a client that gives them (tsun's prelude, the
+//! LeCodes SDK) passes nothing more. A manifest may rename them (`types`, `comptime`), or switch
+//! one off with `""`.
 //!
 //! Schema rule: `schema` is the manifest's contract version. A NEWER schema than [`SCHEMA`] is a hard
-//! error (the SDK needs a newer chisel). A group, field or role the manifest omits takes its default
-//! — that is how a manifest of an older schema, written before a group existed, stays readable (so
-//! the defaults of a group stay as long as an older schema may lack it). A role is switched off by
-//! mapping it to `""`, never by leaving it out. An unknown field is an error. A chisel release is
-//! then needed only when a pass's algorithm changes or the schema grows; a rename in the SDK is a
-//! manifest edit.
+//! error (the SDK needs a newer chisel); one OLDER than [`MIN_SCHEMA`] is a hard error too (the SDK
+//! needs upgrading: schemas 1 and 2 named the Vec3 and particle-curve fusions and the component-write
+//! helpers, which chisel no longer has). A group, field or role the manifest omits takes its
+//! default — off for the SDK-shaped groups — which is how a manifest written before a group
+//! existed stays readable, the group off. A role is switched off by mapping it to `""`. An unknown
+//! field is an error. A chisel release is then needed only when a pass's algorithm changes or the
+//! schema grows; a rename in the SDK is a manifest edit.
 //!
 //! What is NOT vocabulary, and stays in the passes: JS builtins and language (`Math.hypot`,
 //! `Date.now`, `Float32Array`, `Object.assign`, `Array.prototype.map`, `undefined`, `typeof`
 //! strings, the `default` export), chisel's own synthesized names (`__chisel_*`), and the
-//! semantics of a lowering — the calling conventions of the helpers it emits (argument order, the
-//! `__compOp` op codes), the string values a mirrored method body interprets (date
-//! units), default arguments and native limits. Changing any of those changes what a pass computes,
-//! which is an algorithm change.
+//! semantics of a lowering — the calling conventions of the helpers it emits, the string values a
+//! mirrored method body interprets (date units), default arguments and native limits. Changing any
+//! of those changes what a pass computes, which is an algorithm change.
 
 use std::collections::HashMap;
 
 use serde::Deserialize;
 
 /// The manifest schema this chisel implements. Schema 2 added `types` (the struct marker among
-/// them), which makes `fusion.vec3` needless; schema 3 added `comptime` (`comptime.rs`), which
-/// makes `fusion.curve` needless, `types.shared` and `compWrite.read` (the owned values,
-/// `values.rs`), which make `compWrite.write` / `op` needless.
+/// them); schema 3 added `comptime` (`comptime.rs`), `types.shared` and `compWrite.read` (the
+/// owned values, `values.rs`), and dropped `fusion.vec3`, `fusion.curve` and `compWrite.write` /
+/// `op`.
 pub const SCHEMA: u64 = 3;
 
+/// The oldest manifest schema this chisel reads: its fields are all this chisel's.
+pub const MIN_SCHEMA: u64 = 3;
+
 /// The whole manifest. Every group is optional on the wire: a missing one takes its default.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Vocab {
     /// The manifest's contract version (checked by [`Vocab::from_input`] before anything else).
@@ -53,11 +62,12 @@ pub struct Vocab {
 }
 
 impl Vocab {
-    /// The vocabulary of one bundle: `Input.vocab` when present, else the built-in defaults. The
-    /// schema is read first, so a newer manifest fails with an upgrade message rather than whatever
-    /// shape error its new fields would produce.
+    /// The vocabulary of one bundle: `Input.vocab` when present, else the defaults (no SDK's
+    /// names; chisel's own, see the module comment). The schema is read first, so a manifest of
+    /// another schema fails with what to upgrade rather than whatever shape error its fields would
+    /// produce.
     pub fn from_input(raw: Option<&serde_json::Value>) -> anyhow::Result<Vocab> {
-        let Some(raw) = raw else { return Ok(Vocab::builtin()) };
+        let Some(raw) = raw else { return Ok(Vocab::default()) };
         let Some(given) = raw.get("schema") else {
             anyhow::bail!("vocab: missing `schema` (the manifest's integer contract version)");
         };
@@ -66,47 +76,20 @@ impl Vocab {
             .ok_or_else(|| anyhow::anyhow!("vocab: `schema` must be a non-negative integer, got {given}"))?;
         if schema > SCHEMA {
             anyhow::bail!(
-                "vocab: the SDK's vocabulary manifest is schema {schema}, this chisel implements schema {SCHEMA} — upgrade @letary/chisel"
+                "vocab: the vocabulary manifest is schema {schema}, this chisel implements schema {SCHEMA} — upgrade @letary/chisel"
             );
         }
-        let mut v: Vocab = serde_json::from_value(raw.clone()).map_err(|e| anyhow::anyhow!("vocab: {e}"))?;
-        // Schema 1's Vec3 class, its default when the manifest omits the group. A schema-2 manifest
-        // needs none (its classes implement the marker); one that still names it (an SDK written
-        // before schema 2 dropped the group) is read the same, the class a struct class already.
-        if schema < 2 {
-            v.fusion.vec3 = Some(v.fusion.vec3.take().unwrap_or_default());
+        if schema < MIN_SCHEMA {
+            anyhow::bail!(
+                "vocab: the vocabulary manifest is schema {schema}, this chisel reads schemas {MIN_SCHEMA} to {SCHEMA} — upgrade the SDK (its manifest names passes chisel no longer has)"
+            );
         }
-        Ok(v)
+        serde_json::from_value(raw.clone()).map_err(|e| anyhow::anyhow!("vocab: {e}"))
     }
 }
 
-impl Default for Vocab {
-    fn default() -> Self {
-        Vocab {
-            schema: SCHEMA,
-            ui: Ui::default(),
-            signals: Signals::default(),
-            fusion: Fusion::default(),
-            comp_write: CompWrite::default(),
-            assets: Assets::default(),
-            types: Types::default(),
-            comptime: Comptime::default(),
-        }
-    }
-}
-
-impl Vocab {
-    /// The built-in defaults, as an SDK without a manifest needs them: schema 1's, its Vec3 class
-    /// among them.
-    pub fn builtin() -> Vocab {
-        let mut v = Vocab::default();
-        v.fusion.vec3 = Some(LegacyVec3::default());
-        v
-    }
-}
-
-/// `flatten_ui` + `reactive_ui`: the UI factories and the builder API.
-#[derive(Debug, Clone, Deserialize)]
+/// `flatten_ui` + `reactive_ui`: the UI factories and the builder API (none by default).
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Ui {
     /// Every factory whose runtime goes through the SDK's variadic `buildUI` dispatch (plus
@@ -146,35 +129,8 @@ impl Ui {
     }
 }
 
-impl Default for Ui {
-    fn default() -> Self {
-        const CONTAINERS: &[&str] = &["UIColumn", "UIRow", "UIBox", "UIButton", "UIScrollable", "UIScreen", "UIWidget"];
-        Ui {
-            factories: strings(&[
-                "UIColumn", "UIRow", "UIBox", "UIButton", "UIScrollable", "UIScreen", "UIWidget",
-                "UIModal", "UIPopover", "UIBottomSheet", "UIPager",
-            ]),
-            raw: CONTAINERS.iter().map(|f| (f.to_string(), format!("__{f}"))).collect(),
-            leaves: strings(&["UIText", "UIImage", "UIVideo", "UIInput", "UITextArea", "UISpacer"]),
-            containers: strings(CONTAINERS),
-            text: "UIText".into(),
-            chain: strings(&[
-                "style", "animateTo", "animateFrom", "class", "named",
-                "onClick", "onTouchStart", "onLongPress", "onMouseEnter", "onLayout", "onOpen", "onClose", "onBack",
-                "onScroll", "onScrollRelease", "onOverscroll", "onRefresh", "onSubmit",
-                "onSelect", "onChange", "onFocus", "onBlur", "onOverlayTap", "onDetent",
-                "onEndReached", "onStartReached",
-                "append", "insert", "remove", "setContent", "keepAlive",
-            ]),
-            set_content: "setContent".into(),
-            binding_methods: strings(&["style", "class"]),
-            map_helper: "__uiMap".into(),
-        }
-    }
-}
-
-/// `reactive_ui`'s signal-type inference.
-#[derive(Debug, Clone, Deserialize)]
+/// `reactive_ui`'s signal-type inference (none by default).
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Signals {
     /// Free calls that root the inference (`signal(…)`, `computed(…)`).
@@ -186,50 +142,15 @@ pub struct Signals {
     pub value: String,
 }
 
-impl Default for Signals {
-    fn default() -> Self {
-        Signals { factories: strings(&["signal", "computed"]), chain: vec![], value: "value".into() }
-    }
-}
-
-/// The chain fuser (`fusion.rs`: date chains), and schema 1's Vec3 class.
+/// The chain fuser (`fusion.rs`: date chains).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Fusion {
-    /// Schema 1's (see [`LegacyVec3`]); schema 2 has no need of it, and reads it where it is given.
-    pub vec3: Option<LegacyVec3>,
     pub date: Date,
-    /// Schemas 1 and 2 named the particle curve builders here, whose chains chisel lowered by role.
-    /// They are `comptime` functions since schema 3, their chains evaluated (`comptime.rs`): a
-    /// manifest that still names them is read, and the group ignored.
-    pub curve: Option<serde_json::Value>,
 }
 
-/// Schema 1's `fusion.vec3`: the Vec3 class and the role map of the chain fusion that lowered its
-/// methods by role. chisel no longer has role lowerings: it inlines the methods of struct classes
-/// and replaces their objects by their fields (`inline.rs`), a class being one by what it
-/// implements (`types.struct`, schema 2). An SDK of schema 1 predates the marker; the class it
-/// names here is taken as a struct class by the inliner (not by the engine, which it is never
-/// handed to), so its chains stay fused. Only `class` is read; the other fields are accepted and
-/// ignored. Without a manifest (an SDK older than it) the class is `Vec3`, as before.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LegacyVec3 {
-    pub class: String,
-    pub fields: serde_json::Value,
-    pub statics: serde_json::Value,
-    pub returning: serde_json::Value,
-    pub methods: serde_json::Value,
-}
-
-impl Default for LegacyVec3 {
-    fn default() -> Self {
-        LegacyVec3 { class: "Vec3".into(), fields: Default::default(), statics: Default::default(), returning: Default::default(), methods: Default::default() }
-    }
-}
-
-/// `date()` chain fusion (single scalar: epoch ms).
-#[derive(Debug, Clone, Deserialize)]
+/// `date()` chain fusion (single scalar: epoch ms); off by default.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Date {
     /// The factory global (`date(value?)`, an inject export).
@@ -251,21 +172,6 @@ pub struct Date {
     pub methods: DateMethods,
 }
 
-impl Default for Date {
-    fn default() -> Self {
-        Date {
-            factory: "date".into(),
-            class: "DateValue".into(),
-            to_ms: "toMs".into(),
-            format_impl: "formatImpl".into(),
-            time_ago_impl: "timeAgoImpl".into(),
-            field: "t".into(),
-            returning: strings(&["add", "subtract", "startOf", "endOf"]),
-            methods: DateMethods::default(),
-        }
-    }
-}
-
 /// A date method the fuser lowers (the lowering of each role mirrors that method's body in the SDK:
 /// the algorithm; the manifest only names it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,7 +189,7 @@ pub enum DateOp {
 }
 
 /// The SDK name of each [`DateOp`].
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct DateMethods {
     pub add: String,
@@ -320,34 +226,13 @@ impl DateMethods {
     }
 }
 
-impl Default for DateMethods {
-    fn default() -> Self {
-        DateMethods {
-            add: "add".into(),
-            subtract: "subtract".into(),
-            format: "format".into(),
-            time_ago: "timeAgo".into(),
-            value_of: "valueOf".into(),
-            unix: "unix".into(),
-            diff: "diff".into(),
-            is_before: "isBefore".into(),
-            is_after: "isAfter".into(),
-            is_same: "isSame".into(),
-        }
-    }
-}
-
 /// The owners whose values live in the native engine (`values.rs`): a class that lists vector
 /// properties its accessors answer from native storage, and the hooks that read and write one
-/// component of them. (Owned values of every other class are chisel's, by the declared types.)
+/// component of them (none by default). (Owned values of every other class are chisel's, by the
+/// declared types.)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CompWrite {
-    /// Schemas 1 and 2: the SDK's helpers `__compWrite` / `__compOp`, which the component writes
-    /// were lowered to. The helpers are chisel's own since schema 3 (`values.rs`): a manifest that
-    /// names them is read, and the names ignored.
-    pub write: String,
-    pub op: String,
     /// The owner's instance hook that writes one component (`_writeComp(prop, axis, v)`).
     pub hook: String,
     /// The owner's instance hook that reads one (`_readComp(prop, axis)`), if it has one: without
@@ -360,20 +245,15 @@ pub struct CompWrite {
 }
 
 impl Default for CompWrite {
+    /// No owner: no hook and no list name. The axes are the lowering's, inert without them.
     fn default() -> Self {
-        CompWrite {
-            write: "__compWrite".into(),
-            op: "__compOp".into(),
-            hook: "_writeComp".into(),
-            read: "_readComp".into(),
-            list: "_comps".into(),
-            axes: strings(&["x", "y", "z", "w"]),
-        }
+        CompWrite { hook: String::new(), read: String::new(), list: String::new(), axes: strings(&["x", "y", "z", "w"]) }
     }
 }
 
-/// The asset macro (`graph.rs`).
-#[derive(Debug, Clone, Deserialize)]
+/// The asset macro (`graph.rs`); none by default (an asset is then imported: `import x from
+/// "./x.png"`).
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Assets {
     /// `asset("./x")` → the asset's URL string, at compile time.
@@ -381,18 +261,12 @@ pub struct Assets {
     pub macro_name: String,
 }
 
-impl Default for Assets {
-    fn default() -> Self {
-        Assets { macro_name: "asset".into() }
-    }
-}
-
-/// The declared number types (`types.rs`): the SDK's names of `f64` and `i32`, each both a type
-/// (an alias of `number`, global to the app's code) and a value, the gate function that
-/// converts to it (an inject export, `+x` / `x | 0`); of the struct marker (`structs.rs`), an
-/// empty interface a struct class implements; and (schema 3) of the alias that keeps a field of a
+/// The declared number types (`types.rs`): the names of `f64` and `i32`, each both a type (an
+/// alias of `number`, global to the program's code) and a value, the gate function that converts
+/// to it (an inject export, `+x` / `x | 0`); of the struct marker (`structs.rs`), an empty
+/// interface a struct class implements; and (schema 3) of the alias that keeps a field of a
 /// struct class's type a reference, `type Shared<T> = T` (`values.rs`: any other such field is a
-/// value its object owns).
+/// value its object owns). On by default with these spellings (the module comment says why).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Types {
@@ -409,8 +283,9 @@ impl Default for Types {
     }
 }
 
-/// Compile-time evaluation (`comptime.rs`): the SDK's marker function, identity at run time, and
-/// the name of the symbol a class's method is keyed by to say what its instance is as data.
+/// Compile-time evaluation (`comptime.rs`): the marker function, identity at run time (an inject
+/// entry's export: without one nothing is evaluated), and the name of the symbol a class's method
+/// is keyed by to say what its instance is as data. On by default with these spellings.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Comptime {

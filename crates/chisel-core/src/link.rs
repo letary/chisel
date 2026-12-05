@@ -2,7 +2,18 @@
 //!
 //! Phase A — **unify identities.** Rewrite each `import`-local and injected free SDK reference to the
 //! origin binding's `(name, SyntaxContext)`, so every reference to a logical binding shares one
-//! identity across modules.
+//! identity across modules. A **namespace** (`import * as ns`, `export * as ns from`, an import
+//! of either) is read the same way through its members: `ns.name` (or `ns["name"]`, nested ones
+//! `ns.sub.name`) read by a name known at build is the binding `name` resolves to, so the
+//! tree-shaking and the passes after see a plain reference; any other use of `ns` (a value passed
+//! on, a computed member, a write, `Object.keys(ns)`) is the module's namespace object, made once
+//! for the bundle (`namespace_object`) and emitted before every module: a frozen object of
+//! null prototype with a getter for each export (live bindings, a TDZ read throwing as in ES),
+//! its keys sorted as ES sorts them, and `Symbol.toStringTag` "Module". What differs from ES: a
+//! call `ns.f()` has `this` undefined (as with esbuild and Rollup), not the namespace; the object's
+//! properties are accessors (ES: writable data properties whose writes fail), so
+//! `Object.getOwnPropertyDescriptor` shows `get` and `Object.isFrozen(ns)` is true; and two
+//! `export *` sources of one name are not an ambiguity (the first one wins, as for a named import).
 //! Phase B — **member-aware reachability.** Each class splits into a *core* unit (constructor +
 //! instance fields + static fields + superclass), one unit per *static method*, and one per
 //! *instance method*. Statics are pulled by `Class.name`; instance methods are pulled by *name
@@ -45,7 +56,7 @@ use swc_core::ecma::ast::*;
 use swc_core::ecma::transforms::base::hygiene::hygiene;
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use crate::graph::{self, ModuleGraph};
+use crate::graph::{self, ModuleGraph, Origin};
 use crate::vocab::Vocab;
 
 /// `Input.names`: what a run-time string selects (see the module docs). Not part of the vocabulary
@@ -86,11 +97,35 @@ struct Target {
 
 // ---- Phase A: identity unification -------------------------------------------------------------
 
+/// The namespaces the bundle names: for each module whose namespace a name stands for, what each
+/// of its exports is, and the binding of its namespace object.
+struct Namespaces {
+    members: HashMap<usize, HashMap<String, Origin>>,
+    /// Each module's top-level context: the binding an origin names is `(name, ctxts[module])`.
+    ctxts: Vec<SyntaxContext>,
+}
+
+/// The name of a module's namespace object, in the module's top-level context.
+const NAMESPACE_OBJECT: &str = "__chisel_ns";
+
+impl Namespaces {
+    fn object(&self, module: usize) -> Key {
+        (Atom::from(NAMESPACE_OBJECT), self.ctxts[module])
+    }
+}
+
 struct Relinker<'a> {
     top_ctxt: SyntaxContext,
     unresolved_ctxt: SyntaxContext,
     import_map: &'a HashMap<Atom, Target>,
     sdk_map: &'a HashMap<Atom, Target>,
+    /// The module's names that are namespaces (by the module whose namespace), and the inject
+    /// entries' (free names).
+    ns_map: &'a HashMap<Atom, usize>,
+    sdk_ns: &'a HashMap<Atom, usize>,
+    namespaces: &'a Namespaces,
+    /// The modules whose namespace object a use needs.
+    escaped: &'a mut BTreeSet<usize>,
 }
 
 impl Relinker<'_> {
@@ -103,13 +138,79 @@ impl Relinker<'_> {
             None
         }
     }
+
+    /// The module whose namespace `id` is.
+    fn namespace_of(&self, id: &Ident) -> Option<usize> {
+        if id.ctxt == self.top_ctxt {
+            self.ns_map.get(&id.sym).copied()
+        } else if id.ctxt == self.unresolved_ctxt {
+            self.sdk_ns.get(&id.sym).copied()
+        } else {
+            None
+        }
+    }
+
+    /// What `e` is when it is a namespace's member read by a name known at build, nested ones
+    /// too (`ns.sub.name`): a binding, or another namespace. A name the namespace does not have is
+    /// none (the object answers it: `undefined`).
+    fn member(&self, e: &Expr) -> Option<Origin> {
+        let Expr::Member(m) = e else { return None };
+        let t = match &*m.obj {
+            Expr::Ident(id) => self.namespace_of(id)?,
+            obj @ Expr::Member(_) => match self.member(obj)? {
+                Origin::Namespace(t) => t,
+                Origin::Binding(..) => return None,
+            },
+            _ => return None,
+        };
+        let name = match &m.prop {
+            MemberProp::Ident(n) => n.sym.as_str(),
+            MemberProp::Computed(c) => str_lit(&c.expr)?,
+            MemberProp::PrivateName(_) => return None,
+        };
+        self.namespaces.members.get(&t)?.get(name).cloned()
+    }
+
+    /// The namespace object of module `t`, at `span`.
+    fn object(&mut self, t: usize, span: swc_core::common::Span) -> Ident {
+        self.escaped.insert(t);
+        let (sym, ctxt) = self.namespaces.object(t);
+        Ident::new(sym, span, ctxt)
+    }
+
+    /// An expression written to (`ns.x = 1`, `ns.x++`, `delete ns.x`, a destructuring target):
+    /// its member stays the object's, whose write fails as a namespace's does.
+    fn write_target(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Paren(p) => self.write_target(&mut p.expr),
+            Expr::Member(m) => {
+                m.obj.visit_mut_with(self);
+                m.prop.visit_mut_with(self);
+            }
+            other => other.visit_mut_with(self),
+        }
+    }
 }
 
 impl VisitMut for Relinker<'_> {
+    fn visit_mut_expr(&mut self, e: &mut Expr) {
+        if let Some(o) = self.member(e) {
+            let span = swc_core::common::Spanned::span(&*e);
+            *e = Expr::Ident(match o {
+                Origin::Binding(m, local) => Ident::new(Atom::from(local.as_str()), span, self.namespaces.ctxts[m]),
+                Origin::Namespace(t) => self.object(t, span),
+            });
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+
     fn visit_mut_ident(&mut self, id: &mut Ident) {
         if let Some(t) = self.target_for(id) {
             id.sym = t.sym.clone();
             id.ctxt = t.ctxt;
+        } else if let Some(t) = self.namespace_of(id) {
+            *id = self.object(t, id.span);
         }
     }
 
@@ -117,7 +218,7 @@ impl VisitMut for Relinker<'_> {
     /// Expand to `user: <origin>` so only the value side is rewritten.
     fn visit_mut_prop(&mut self, p: &mut Prop) {
         if let Prop::Shorthand(id) = p {
-            if self.target_for(id).is_some() {
+            if self.target_for(id).is_some() || self.namespace_of(id).is_some() {
                 let key = PropName::Ident(IdentName::new(id.sym.clone(), id.span));
                 let mut value = id.clone();
                 self.visit_mut_ident(&mut value);
@@ -127,6 +228,81 @@ impl VisitMut for Relinker<'_> {
         }
         p.visit_mut_children_with(self);
     }
+
+    fn visit_mut_update_expr(&mut self, u: &mut UpdateExpr) {
+        self.write_target(&mut u.arg);
+    }
+
+    fn visit_mut_unary_expr(&mut self, u: &mut UnaryExpr) {
+        if u.op == UnaryOp::Delete {
+            self.write_target(&mut u.arg);
+        } else {
+            u.visit_mut_children_with(self);
+        }
+    }
+
+    fn visit_mut_pat(&mut self, p: &mut Pat) {
+        match p {
+            Pat::Expr(e) => self.write_target(e),
+            other => other.visit_mut_children_with(self),
+        }
+    }
+
+    fn visit_mut_simple_assign_target(&mut self, t: &mut SimpleAssignTarget) {
+        match t {
+            SimpleAssignTarget::Paren(p) => self.write_target(&mut p.expr),
+            other => other.visit_mut_children_with(self),
+        }
+    }
+}
+
+/// Whether a top-level property name can be written as an identifier.
+fn ident_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// `const __chisel_ns = Object.freeze(Object.defineProperty({ __proto__: null, get a() { return a; },
+/// … }, Symbol.toStringTag, { value: "Module" }))`: the namespace object of a module whose
+/// `members` (its exports, in their order, each with the value its getter reads) are given; `key`
+/// is its binding, `globals` a context in which `Object` and `Symbol` are the global ones.
+fn namespace_object(key: &Key, members: Vec<(String, Expr)>, globals: SyntaxContext) -> ModuleItem {
+    let sp = DUMMY_SP;
+    let name = |n: &str| if ident_name(n) { PropName::Ident(IdentName::new(Atom::from(n), sp)) } else { PropName::Str(Str { span: sp, value: n.into(), raw: None }) };
+    let mut props = vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+        key: PropName::Ident(IdentName::new(Atom::from("__proto__"), sp)),
+        value: Box::new(Expr::Lit(Lit::Null(Null { span: sp }))),
+    })))];
+    for (n, value) in members {
+        let body = FunctionBody { span: sp, stmts: vec![Stmt::Return(ReturnStmt { span: sp, arg: Some(Box::new(value)) })] };
+        props.push(PropOrSpread::Prop(Box::new(Prop::Getter(GetterProp { span: sp, key: name(&n), function: Box::new(Function { body: Some(body), ..Default::default() }) }))));
+    }
+    let global = |n: &str| Expr::Ident(Ident::new(Atom::from(n), sp, globals));
+    let member = |obj: Expr, prop: &str| Expr::Member(MemberExpr { span: sp, obj: Box::new(obj), prop: MemberProp::Ident(IdentName::new(Atom::from(prop), sp)) });
+    let call = |callee: Expr, args: Vec<Expr>| {
+        Expr::Call(CallExpr { span: sp, ctxt: SyntaxContext::empty(), callee: Callee::Expr(Box::new(callee)), args: args.into_iter().map(|e| ExprOrSpread { spread: None, expr: Box::new(e) }).collect(), type_args: None })
+    };
+    let tag = Expr::Object(ObjectLit {
+        span: sp,
+        props: vec![PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+            key: PropName::Ident(IdentName::new(Atom::from("value"), sp)),
+            value: Box::new(Expr::Lit(Lit::Str(Str { span: sp, value: "Module".into(), raw: None }))),
+        })))],
+    });
+    let defined = call(member(global("Object"), "defineProperty"), vec![Expr::Object(ObjectLit { span: sp, props }), member(global("Symbol"), "toStringTag"), tag]);
+    let init = call(member(global("Object"), "freeze"), vec![defined]);
+    ModuleItem::Stmt(Stmt::Decl(Decl::Var(Box::new(VarDecl {
+        span: sp,
+        ctxt: SyntaxContext::empty(),
+        kind: VarDeclKind::Const,
+        declare: false,
+        decls: vec![VarDeclarator { span: sp, name: Pat::Ident(BindingIdent { id: Ident::new(key.0.clone(), sp, key.1), type_ann: None }), init: Some(Box::new(init)), definite: false }],
+    }))))
+}
+
+/// A namespace object (`namespace_object`): emitted before every module, whatever module it is in.
+fn is_namespace_object(v: &VarDecl) -> bool {
+    v.kind == VarDeclKind::Const && v.decls.len() == 1 && matches!(&v.decls[0].name, Pat::Ident(b) if b.id.sym == NAMESPACE_OBJECT)
 }
 
 // ---- reference classification ------------------------------------------------------------------
@@ -676,7 +852,7 @@ fn classify_decl(d: &Decl, is_user: bool) -> ItemKind {
         // is only droppable when it's a simple binding with a side-effect-free initializer; otherwise
         // its evaluation might matter, so keep it unconditionally.
         Decl::Var(v) => {
-            if !is_user || var_is_pure(v) || is_comptime_value(v) {
+            if !is_user || var_is_pure(v) || is_comptime_value(v) || is_namespace_object(v) {
                 ItemKind::PureDecl
             } else {
                 ItemKind::SideEffect
@@ -788,35 +964,100 @@ pub fn link(
 
     // --- SDK global map and per-module import maps (for Phase A). ---
     let mut sdk_map: HashMap<Atom, Target> = HashMap::new();
+    let mut sdk_ns: HashMap<Atom, usize> = HashMap::new();
     for &ij in inject_ids {
         let names: Vec<String> = graph.modules[ij].exports.keys().cloned().collect();
         for name in names {
-            if let Some((om, oname)) = graph::resolve_export(graph, ij, &name) {
-                sdk_map.insert(name.into(), Target { sym: oname.into(), ctxt: graph.modules[om].top_level_ctxt });
+            match graph::resolve_origin(graph, ij, &name) {
+                Ok(Origin::Binding(om, oname)) => _ = sdk_map.insert(name.into(), Target { sym: oname.into(), ctxt: graph.modules[om].top_level_ctxt }),
+                Ok(Origin::Namespace(t)) => _ = sdk_ns.insert(name.into(), t),
+                Err(_) => {}
             }
         }
     }
+    let mut ns_maps: Vec<HashMap<Atom, usize>> = vec![HashMap::new(); n];
+    // An import of a name its module does not export is an error at the import, as in ES (the
+    // binding would otherwise be a free name, a global of that name if there is one).
+    let mut missing: Vec<String> = Vec::new();
     let import_maps: Vec<HashMap<Atom, Target>> = (0..n)
         .map(|i| {
             let mut map = HashMap::new();
             let edges = graph.modules[i].imports.clone();
             for (target, specs) in &edges {
                 for s in specs {
-                    if let Some((om, oname)) = graph::resolve_export(graph, *target, &s.imported) {
-                        map.insert(s.local.clone().into(), Target { sym: oname.into(), ctxt: graph.modules[om].top_level_ctxt });
+                    match graph::resolve_origin(graph, *target, &s.imported) {
+                        Ok(Origin::Binding(om, oname)) => _ = map.insert(s.local.clone().into(), Target { sym: oname.into(), ctxt: graph.modules[om].top_level_ctxt }),
+                        Ok(Origin::Namespace(t)) => _ = ns_maps[i].insert(s.local.clone().into(), t),
+                        Err(why) => {
+                            let at = crate::parse::place(cm, &graph.modules[i].path, s.span);
+                            let module = &graph.modules[*target].path;
+                            missing.push(match why {
+                                graph::NoExport::Missing => format!("{at}: {module} has no export \"{}\"", s.imported),
+                                graph::NoExport::Cycle => format!("{at}: the export \"{}\" of {module} leads back to itself (re-exports in a circle)", s.imported),
+                            });
+                        }
                     }
                 }
+            }
+            for (local, t) in &graph.modules[i].namespaces {
+                ns_maps[i].insert(local.clone().into(), *t);
             }
             map
         })
         .collect();
+    if !missing.is_empty() {
+        anyhow::bail!("{}", missing.join("\n"));
+    }
+    // The entry that awaits at its top level is the body of an async function: no other module
+    // can read its bindings (a cycle through it).
+    if let Some(e) = graph.awaits {
+        for m in &graph.modules {
+            if m.id != e && m.imports.iter().any(|(t, _)| *t == e) {
+                anyhow::bail!("{}: imports {}, the entry module, which awaits at its top level: its code runs as an async function's, whose bindings no other module reads", m.path, graph.modules[e].path);
+            }
+        }
+    }
+    // What each export of a module some name stands for the namespace of is, nested ones too.
+    let mut namespaces = Namespaces { members: HashMap::new(), ctxts: graph.modules.iter().map(|m| m.top_level_ctxt).collect() };
+    let mut todo: Vec<usize> = ns_maps.iter().flat_map(|m| m.values().copied()).chain(sdk_ns.values().copied()).collect();
+    while let Some(t) = todo.pop() {
+        if namespaces.members.contains_key(&t) {
+            continue;
+        }
+        let members: HashMap<String, Origin> = graph::export_names(graph, t).into_iter().filter_map(|name| Some((name.clone(), graph::resolve_origin(graph, t, &name).ok()?))).collect();
+        todo.extend(members.values().filter_map(|o| if let Origin::Namespace(t2) = o { Some(*t2) } else { None }));
+        namespaces.members.insert(t, members);
+    }
 
     // --- Phase A. ---
+    let mut escaped: BTreeSet<usize> = BTreeSet::new();
     for i in 0..n {
         let top_ctxt = graph.modules[i].top_level_ctxt;
         let unresolved_ctxt = graph.modules[i].unresolved_ctxt;
-        let mut relinker = Relinker { top_ctxt, unresolved_ctxt, import_map: &import_maps[i], sdk_map: &sdk_map };
+        let mut relinker = Relinker { top_ctxt, unresolved_ctxt, import_map: &import_maps[i], sdk_map: &sdk_map, ns_map: &ns_maps[i], sdk_ns: &sdk_ns, namespaces: &namespaces, escaped: &mut escaped };
         graph.modules[i].module.visit_mut_with(&mut relinker);
+    }
+    // The namespace objects a use needs (and the ones a getter of theirs reads), each in its
+    // module, which the tree-shaking keeps whole once one is reached.
+    let mut made: BTreeSet<usize> = BTreeSet::new();
+    while let Some(t) = escaped.pop_first() {
+        if !made.insert(t) {
+            continue;
+        }
+        let mut members: Vec<(String, Expr)> = Vec::new();
+        for name in graph::export_names(graph, t) {
+            let value = match &namespaces.members[&t][&name] {
+                Origin::Binding(m, local) => Ident::new(Atom::from(local.as_str()), DUMMY_SP, namespaces.ctxts[*m]),
+                Origin::Namespace(t2) => {
+                    escaped.insert(*t2);
+                    let (sym, ctxt) = namespaces.object(*t2);
+                    Ident::new(sym, DUMMY_SP, ctxt)
+                }
+            };
+            members.push((name, Expr::Ident(value)));
+        }
+        let item = namespace_object(&namespaces.object(t), members, graph.modules[t].unresolved_ctxt);
+        graph.modules[t].module.body.push(item);
     }
 
     // --- owned values (`values.rs`): a field declared with a struct class's type is its object's
@@ -824,12 +1065,11 @@ pub fn link(
     // class's binding), before `comptime` (which evaluates the program as it runs) and the
     // inliner (which dissolves the copies it makes). The accessors it makes stay live by name. ---
     let comp_live: crate::values::Live = if passes.values {
-        let legacy = vocab.fusion.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
         // The classes the program reaches as it stands: a name only they own is no owner's in what
         // ships, and its sites stay as written where the owner is not known.
         let reached = shake(graph, &reachable_from(graph, entry_id), Vec::new(), keep, names, &Default::default(), false).reached;
         let ships = |k: &Key| reached.contains(&Unit::Core(k.clone()));
-        crate::values::run(graph, entry_id, &vocab.comp_write, legacy, cm, &ships, diagnostics)?.live
+        crate::values::run(graph, entry_id, &vocab.comp_write, cm, &ships, diagnostics)?.live
     } else {
         Default::default()
     };
@@ -839,8 +1079,7 @@ pub fn link(
     // dissolve) and the tree-shaking (a function all of whose calls folded is dead). ---
     let user: HashSet<usize> = reachable_from(graph, entry_id);
     if let Some(t) = sdk_map.get(&Atom::from(vocab.comptime.function.as_str())) {
-        let legacy = vocab.fusion.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
-        let ctx = crate::comptime::Ctx { comptime: (t.sym.clone(), t.ctxt), emit: &vocab.comptime.emit, evaluate: comptime.1, options: comptime.0, cm, legacy };
+        let ctx = crate::comptime::Ctx { comptime: (t.sym.clone(), t.ctxt), emit: &vocab.comptime.emit, evaluate: comptime.1, options: comptime.0, cm };
         let shaker = LinkShaker { user: &user, keep, names, comp_live: &comp_live, reached: std::cell::OnceCell::new() };
         let report = crate::comptime::run(graph, &ctx, &shaker, diagnostics)?;
         if let Some(log) = std::env::var_os("CHISEL_COMPTIME_LOG") {
@@ -859,8 +1098,7 @@ pub fn link(
     let mut inlined = None;
     if passes.fuse {
         let names = &vocab.fusion;
-        let legacy = names.vec3.as_ref().and_then(|v| sdk_map.get(&Atom::from(v.class.as_str()))).map(|t| (t.sym.clone(), t.ctxt));
-        inlined = Some(crate::inline::run(graph, legacy));
+        inlined = Some(crate::inline::run(graph));
         // Date chains: the `date()` value type. Enabled only when its module still declares the
         // internal helpers the lowering emits references to (so it degrades safely if datetime.ts
         // is refactored). All date-module top-levels share `date`'s top_level_ctxt.
@@ -896,7 +1134,7 @@ pub fn link(
         }
     }
 
-    let Shaken { body, reached } = shake(graph, &user, Vec::new(), keep, names, &comp_live, true);
+    let Shaken { body, reached } = shake_in(graph, &user, Vec::new(), keep, names, &comp_live, true, graph.awaits);
 
     // `CHISEL_INLINE_LOG`: what the inliner did to the code that ships (`1`: on stderr, else the file
     // the report is appended to).
@@ -977,6 +1215,13 @@ struct Shaken {
 /// it is the smallest program that defines what those roots need (`comptime.rs`). Without `emit`,
 /// only what it reached.
 fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>, keep: &[String], names: &Names, comp_live: &crate::values::Live, emit: bool) -> Shaken {
+    shake_in(graph, user, roots_of, keep, names, comp_live, emit, None)
+}
+
+/// [`shake`], the entry that awaits at its top level (`wrap`) run last as the body of an async
+/// function the bundle calls (`async_body`).
+#[allow(clippy::too_many_arguments)]
+fn shake_in(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>, keep: &[String], names: &Names, comp_live: &crate::values::Live, emit: bool, wrap: Option<usize>) -> Shaken {
     let n = graph.modules.len();
     // --- catalog every top-level binding + per-class member names. ---
     let mut binding_keys: HashSet<Key> = HashSet::new();
@@ -1349,7 +1594,9 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
     let mut module_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for (mid, m) in graph.modules.iter().enumerate() {
         for item in m.module.body.iter() {
-            if !item_is_kept(item, mid, m.top_level_ctxt, &user, &reached) {
+            // A namespace object comes before every module, and reads its bindings only when its
+            // getters run: it orders nothing.
+            if !item_is_kept(item, mid, m.top_level_ctxt, &user, &reached) || matches!(item_decl(item), Some(Decl::Var(v)) if is_namespace_object(v)) {
                 continue;
             }
             let mut rc = RefCollector { keys: &binding_keys, out: Vec::new() };
@@ -1363,14 +1610,24 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
             }
         }
     }
-    let order = topo_order(&module_deps, n);
+    let mut order = topo_order(&module_deps, n);
+    // The entry that awaits runs last, as ES runs a module nothing imports: every other module's
+    // code before it.
+    if let Some(e) = wrap {
+        order.retain(|m| *m != e);
+        order.push(e);
+    }
 
     // --- Phase C: emit. ---
     let mut body: Vec<ModuleItem> = Vec::new();
+    // The namespace objects, first: they read nothing until a getter runs, and code anywhere may
+    // use one (a module that a cycle evaluates before the one whose namespace it is).
+    let mut front: Vec<ModuleItem> = Vec::new();
     for &mid in &order {
         let m = &graph.modules[mid];
         let is_user = user.contains(&mid);
         let ctxt = m.top_level_ctxt;
+        let start = body.len();
         for item in &m.module.body {
             match classify_item(item, is_user, ctxt) {
                 ItemKind::Drop => continue,
@@ -1387,6 +1644,11 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
                             body.push(emit_class(item, &key, &reached));
                         }
                     }
+                    Some(Decl::Var(v)) if is_namespace_object(v) => {
+                        if binding_keys_of_decl(item_decl(item).unwrap(), ctxt).iter().any(|k| reached.contains(&Unit::Decl(k.clone()))) {
+                            front.push(unwrap_export(item));
+                        }
+                    }
                     Some(d) => {
                         let present = binding_keys_of_decl(d, ctxt).iter().any(|k| reached.contains(&Unit::Decl(k.clone())));
                         if present {
@@ -1400,7 +1662,14 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
                 },
             }
         }
+        if wrap == Some(mid) {
+            let items = body.split_off(start);
+            body.extend(async_body(items));
+        }
     }
+
+    front.append(&mut body);
+    let mut body = front;
 
     // A closed gate: its function was not emitted — every reference to it names the stand-in.
     if !closed_gates.is_empty() {
@@ -1410,6 +1679,41 @@ fn shake(graph: &ModuleGraph, user: &HashSet<usize>, roots_of: Vec<&ModuleItem>,
         }
     }
     Shaken { body, reached }
+}
+
+/// `(async () => { <items> })();`: the code of the entry that awaits at its top level, the body of
+/// an async function, which runs to its first `await` at once, as the module would. chisel's own
+/// helpers among the items (`values.rs`: functions of globals alone, which other modules call)
+/// stay at the top level, before it.
+fn async_body(items: Vec<ModuleItem>) -> Vec<ModuleItem> {
+    let helper = |i: &ModuleItem| matches!(i, ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) if f.ident.sym.starts_with("__chisel_"));
+    let (mut out, inside): (Vec<ModuleItem>, Vec<ModuleItem>) = items.into_iter().partition(helper);
+    let stmts = inside
+        .into_iter()
+        .filter_map(|i| match i {
+            ModuleItem::Stmt(s) => Some(s),
+            ModuleItem::ModuleDecl(_) => None,
+        })
+        .collect();
+    let arrow = Expr::Arrow(ArrowExpr {
+        span: DUMMY_SP,
+        ctxt: SyntaxContext::empty(),
+        params: Vec::new(),
+        body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span: DUMMY_SP, stmts })),
+        is_async: true,
+        is_generator: false,
+        type_params: None,
+        return_type: None,
+    });
+    let call = Expr::Call(CallExpr {
+        span: DUMMY_SP,
+        ctxt: SyntaxContext::empty(),
+        callee: Callee::Expr(Box::new(Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(arrow) }))),
+        args: Vec::new(),
+        type_args: None,
+    });
+    out.push(ModuleItem::Stmt(Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(call) })));
+    out
 }
 
 fn edge_task(e: &Edge, class_statics: &HashMap<Key, HashSet<Atom>>, obj_members: &HashMap<Key, Vec<Atom>>, work: &mut Vec<Task>) {

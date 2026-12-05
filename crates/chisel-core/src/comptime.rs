@@ -221,8 +221,6 @@ pub struct Ctx<'a> {
     pub evaluate: Option<Evaluate<'a>>,
     pub options: &'a Options,
     pub cm: &'a Lrc<SourceMap>,
-    /// Schema 1's Vec3 class (`inline::rebuildable`).
-    pub legacy: Option<Key>,
 }
 
 // ---- the scan -----------------------------------------------------------------------------------
@@ -1267,7 +1265,7 @@ fn program(graph: &ModuleGraph, shaker: &dyn Shaker, ctx: &Ctx, thunks: &[Expr])
     let mut classes = Vec::new();
     for item in &body {
         if let ModuleItem::Stmt(Stmt::Decl(Decl::Class(c))) = item {
-            if graph.types.structs.contains_key(&c.class.span.lo) || ctx.legacy.as_ref() == Some(&key(&c.ident)) {
+            if graph.types.structs.contains_key(&c.class.span.lo) {
                 classes.push(key(&c.ident));
             }
         }
@@ -1355,7 +1353,7 @@ impl Report {
 
 fn loc(cm: &Lrc<SourceMap>, span: Span) -> String {
     match cm.try_lookup_char_pos(span.lo) {
-        Ok(l) => format!("{}:{}:{}", l.file.name, l.line, l.col_display + 1),
+        Ok(l) => format!("{}:{}:{}", l.file.name, l.line, l.col.0 + 1),
         Err(_) => "<unknown>".into(),
     }
 }
@@ -1467,7 +1465,7 @@ pub fn run(graph: &mut ModuleGraph, ctx: &Ctx, shaker: &dyn Shaker, diagnostics:
             classes_in(r, &mut cs);
             instances |= !cs.is_empty();
         }
-        let rebuildable = if instances { crate::inline::rebuildable(graph, ctx.legacy.clone()) } else { HashMap::new() };
+        let rebuildable = if instances { crate::inline::rebuildable(graph) } else { HashMap::new() };
         let classes_of: Vec<Vec<(Key, Option<Vec<Atom>>)>> = classes_of
             .into_iter()
             .map(|cs| cs.into_iter().map(|k| {

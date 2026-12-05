@@ -6,7 +6,21 @@ its [tsundere](https://github.com/letary/tsundere) bytecode file, when the reque
 is its thin `main`, and a tool that bundles a project and runs it (chisel's core with the engine)
 depends on the library: `chisel_tsundere::bundle(input, true)` gives the bundle and its file as the
 binary does, `bytecode` and `check` are what it hooks into `chisel_core::bundle`
-(`chisel_core::Hooks`). chisel hands the engine the tree it prints the bundle from
+(`chisel_core::Hooks`). `bytecode_with(tree, &Options { debug: false })` writes the file with the
+engine's options (`chisel_tsundere::Options` is `tsundere_vm::bundler::Options`: at the pinned
+engine, `debug`, the debug section of positions and real names, on by default), and `table` is
+chisel's table of the declared types as the engine takes it, for a caller that calls
+`tsundere_vm::bundler` itself:
+
+```rust
+let mut file = None;
+let out = chisel_core::bundle(input, Hooks {
+    check: Some(&chisel_tsundere::check),
+    comptime: Some(&chisel_tsundere::comptime::evaluate),
+    tree: Some(&mut |tree| file = Some(chisel_tsundere::bytecode_with(tree, &Options { debug: false }))),
+    ..Default::default()
+});
+``` chisel hands the engine the tree it prints the bundle from
 (`chisel_core::Tree`: after linking and minifying, before printing), so the text is not parsed
 again; a host loads the file with `tsun_eval`, which verifies it.
 

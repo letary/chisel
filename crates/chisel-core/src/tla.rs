@@ -1,6 +1,9 @@
-//! Top-level-await rejection. Hosts run the bundle as a plain script (QuickJS `JS_EVAL_TYPE_GLOBAL`,
-//! `new Function(code)` on the web), where `await` at module scope is a SyntaxError that takes the
-//! whole app down at load time. Catch it at compile time instead, per module, with a source position.
+//! Top-level `await`. The bundle is one script with no module around it (hosts run it as one:
+//! QuickJS `JS_EVAL_TYPE_GLOBAL`, `new Function(code)` on the web, the tsundere engine), where
+//! `await` at the top level is a SyntaxError. The entry module's may wait: the linker makes its
+//! code the body of an async function the bundle calls last (`link.rs`), which is what ES does
+//! with a module nothing imports. Any other module's would have to make the modules that import it
+//! wait for it, which a script cannot: it is an error of the build, with a source position.
 //!
 //! Runs on the parsed module before any transform, so spans still point at the user's source.
 
@@ -17,16 +20,17 @@ pub fn find_top_level_await(module: &Module) -> Option<Span> {
     v.found
 }
 
-/// Reject a module with a top-level `await`: `path:line:col: top-level await …`.
+/// Reject a module other than the entry with a top-level `await`: `path:line:col: top-level
+/// await …`.
 pub fn check_module(cm: &Lrc<SourceMap>, path: &str, module: &Module) -> anyhow::Result<()> {
     let Some(span) = find_top_level_await(module) else { return Ok(()) };
     let pos = match cm.try_lookup_char_pos(span.lo) {
-        Ok(l) => format!("{path}:{}:{}", l.line, l.col_display + 1),
+        Ok(l) => format!("{path}:{}:{}", l.line, l.col.0 + 1),
         Err(_) => path.to_string(),
     };
     anyhow::bail!(
-        "{pos}: top-level await is not supported — the app bundle runs as a plain script, not a module. \
-         Move the awaiting code into an async function and call it (e.g. `const main = async () => {{ … }}; main()`)."
+        "{pos}: top-level await in a module another one imports is not supported — the bundle is one script, where only the entry module's \
+         top level can wait. Move the awaiting code into an async function and call it (e.g. `export const ready = (async () => {{ … }})()`)."
     )
 }
 

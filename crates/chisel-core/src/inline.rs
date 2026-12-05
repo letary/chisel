@@ -3,9 +3,8 @@
 //! chisel knows nothing of vectors. A class is a **struct class** when it implements the SDK's
 //! `Struct` (`structs.rs`: the vocabulary's `types.struct`, resolved through the modules): its
 //! prototype's methods are not replaced at run time and nothing extends it, so a call whose
-//! receiver is known to be an instance can only reach the class's own method. (A schema-1 manifest
-//! names one more such class, the Vec3 its old chain fusion was keyed on: `vocab::LegacyVec3`.) This
-//! pass changes the program into another ordinary program, the same expressions in the same order:
+//! receiver is known to be an instance can only reach the class's own method. This pass changes
+//! the program into another ordinary program, the same expressions in the same order:
 //!
 //! - **Inlining.** `recv.m(args)` where `recv` is known to be an instance of a struct class `C`
 //!   (`new C(...)`, `this` in `C`'s methods, a binding or a result or a field or an array's elements
@@ -404,7 +403,7 @@ struct Body {
 #[derive(Clone, Debug)]
 struct Field {
     name: Atom,
-    /// Declared a number (`f64`, `i32`, or `number` on a schema-1 class).
+    /// Declared a number (`f64` or `i32`).
     num: bool,
     /// Declared `i32`: the engine stores `x | 0`.
     int: bool,
@@ -977,7 +976,7 @@ impl Visit for Disqualify<'_> {
 }
 
 impl Registry {
-    fn build(graph: &ModuleGraph, legacy: Option<&Key>, g: &Global) -> Registry {
+    fn build(graph: &ModuleGraph, g: &Global) -> Registry {
         let mut r = Registry {
             classes: HashMap::new(),
             by_pos: HashMap::new(),
@@ -1039,13 +1038,8 @@ impl Registry {
         for c in decls {
             let pos = c.class.span.lo;
             let k = key(&c.ident);
-            let fields = if let Some(fs) = graph.types.structs.get(&pos) {
-                fs.iter().map(|(n, t)| Field { name: Atom::from(n.as_str()), num: t.is_some(), int: *t == Some(NumType::I32) }).collect()
-            } else if legacy == Some(&k) {
-                legacy_fields(c, graph.declared.number_fields.get(&pos))
-            } else {
-                continue;
-            };
+            let Some(fs) = graph.types.structs.get(&pos) else { continue };
+            let fields = fs.iter().map(|(n, t)| Field { name: Atom::from(n.as_str()), num: t.is_some(), int: *t == Some(NumType::I32) }).collect();
             let class = class_of(c, fields, &graph.declared, &r.any_class);
             r.by_pos.insert(pos, k.clone());
             r.classes.insert(k, class);
@@ -1215,42 +1209,6 @@ impl Registry {
 }
 
 
-
-/// A schema-1 class's fields: its declared properties, or, without any, the fields its
-/// constructor stores at its top (`constructor(public x: number)` after TypeScript's strip).
-fn legacy_fields(c: &ClassDecl, numbers: Option<&HashSet<String>>) -> Vec<Field> {
-    let mut fields: Vec<Field> = c
-        .class
-        .body
-        .iter()
-        .filter_map(|m| match m {
-            ClassMember::ClassProp(p) if !p.is_static => match &p.key {
-                PropName::Ident(n) => Some(Field { name: n.sym.clone(), num: numbers.is_some_and(|s| s.contains(n.sym.as_str())), int: false }),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    if fields.is_empty() {
-        for m in &c.class.body {
-            let ClassMember::Constructor(k) = m else { continue };
-            for s in k.body.iter().flat_map(|b| b.stmts.iter()) {
-                if let Stmt::Expr(es) = s {
-                    if let Expr::Assign(a) = unparen(&es.expr) {
-                        if let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left {
-                            if let (Expr::This(_), MemberProp::Ident(n)) = (unparen(&m.obj), &m.prop) {
-                                if !fields.iter().any(|f| f.name == n.sym) {
-                                    fields.push(Field { name: n.sym.clone(), num: false, int: false });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fields
-}
 
 fn class_of(c: &ClassDecl, fields: Vec<Field>, declared: &Declared, classes: &HashMap<Key, BytePos>) -> Class {
     let mut cls = Class {
@@ -5777,11 +5735,11 @@ impl Visit for Preds<'_> {
 }
 
 /// Runs the pass over every module of `graph` (after the linker's identities are unified, before
-/// tree-shaking): `legacy` is schema 1's Vec3 class. The bindings left holding an instance of a
-/// struct class the engine is handed become its predictions (`Types::predicted`).
-pub fn run(graph: &mut ModuleGraph, legacy: Option<Key>) -> Stats {
+/// tree-shaking). The bindings left holding an instance of a struct class the engine is handed
+/// become its predictions (`Types::predicted`).
+pub fn run(graph: &mut ModuleGraph) -> Stats {
     let g = Global::scan(graph);
-    let reg = Registry::build(graph, legacy.as_ref(), &g);
+    let reg = Registry::build(graph, &g);
     let mut stats = Stats { classes: reg.classes.iter().map(|(k, c)| (k.clone(), c.name.clone())).collect(), ..Default::default() };
     if reg.classes.is_empty() {
         return stats;
@@ -5821,9 +5779,9 @@ pub fn run(graph: &mut ModuleGraph, legacy: Option<Key>) -> Stats {
 /// field (what the scalar replacement checks before it builds an escaping object from its locals). By class,
 /// its name and its fields in the order the constructor takes them. `comptime.rs` writes a struct
 /// instance a build computed so.
-pub fn rebuildable(graph: &ModuleGraph, legacy: Option<Key>) -> HashMap<Key, (String, Vec<Atom>)> {
+pub fn rebuildable(graph: &ModuleGraph) -> HashMap<Key, (String, Vec<Atom>)> {
     let g = Global::scan(graph);
-    let reg = Registry::build(graph, legacy.as_ref(), &g);
+    let reg = Registry::build(graph, &g);
     let (mut facts, mut stats) = (Facts::default(), Stats::default());
     let mut dis = Dissolver {
         reg: &reg,

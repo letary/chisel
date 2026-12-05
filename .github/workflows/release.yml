@@ -31,8 +31,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin,        os: macos-latest }     # mac arm64 (native)
-          - { target: x86_64-apple-darwin,         os: macos-latest }     # mac x64 (cross from arm64)
+          # The mac binaries are linked on Linux by zig (cargo-zigbuild): chisel is Rust only and links
+          # nothing of macOS but libSystem and libiconv, so no Apple SDK is needed, and no macOS runner
+          # (their queue held releases up). zig signs the arm64 binary ad hoc, which macOS requires.
+          - { target: aarch64-apple-darwin,        os: ubuntu-latest, zig: true } # mac arm64 (cross, zig)
+          - { target: x86_64-apple-darwin,         os: ubuntu-latest, zig: true } # mac x64 (cross, zig)
           - { target: x86_64-unknown-linux-musl,   os: ubuntu-latest }    # linux x64 (static)
           - { target: aarch64-unknown-linux-musl,  os: ubuntu-24.04-arm } # linux arm64 (static, native)
           - { target: x86_64-pc-windows-msvc,      os: windows-latest }   # windows x64
@@ -47,9 +50,17 @@ jobs:
       - name: Install musl tools
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          set -euo pipefail
+          curl -sSfL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          mkdir -p "$RUNNER_TEMP/zig" && tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild@0.24.1
       - name: Build
         working-directory: crates/chisel-tsundere
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo ${{ matrix.zig && 'zigbuild' || 'build' }} --release --locked --target ${{ matrix.target }}
 
       - name: Archive + upload to the GitHub release
         shell: bash

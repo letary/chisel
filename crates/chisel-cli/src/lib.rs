@@ -25,14 +25,33 @@
 //! the modules that declare them by the engine's rules, on every bundle, asked for the file or
 //! not; an error fails the build (`error`, `path:line:col: message`, one a line). A chisel without
 //! the back end checks nothing.
+//! Imports a client resolves itself (`chisel_core::Hooks::resolve`, for a client that cannot hook
+//! a function in): the request's `resolved` table names, by importer and specifier as written,
+//! the key in `files` of the module each import is; an import the table does not name is
+//! resolved by chisel's rules (a relative or absolute path in the map, `.ts` / `.js` /
+//! `/index.ts` tried after it):
+//!   stdin : { "files": { … }, "entry": "/main.ts", "resolved": { "/main.ts": { "lodash-es": "/node_modules/lodash-es/lodash.js" } } }
+//!
+//! Messages: `error` (the failure) and `diagnostics` (what is no error) are text, one message a
+//! line, `path:line:col: message` where it has a place (the path a key of `files`, the line and
+//! the column 1-based, of the module as written, the column in characters); `errors` and
+//! `warnings` are the same, structured, each `{ "path"?, "line"?, "col"?, "message" }` (no place:
+//! a message of the build as a whole):
+//!   stdout: { "code": "", "diagnostics": [], "error": "/main.ts:2:19: cannot find module \"./x\": …",
+//!             "errors": [{ "path": "/main.ts", "line": 2, "col": 19, "message": "cannot find module \"./x\": …" }] }
 //!
 //! Exit codes: 0 ok · 1 compile error (error field set) · 2 bad invocation / unreadable input.
 
+use std::collections::HashMap;
 use std::io::Read;
 
 use chisel_core::comptime::{Data, Failure, Sandbox};
 use chisel_core::types::Checks;
-use chisel_core::{bundle, Hooks, Input, Output, Tree};
+use chisel_core::{bundle, Hooks, Input, Output, Resolved, Tree};
+
+/// A request's `resolved` table: importer → specifier as written → the key in `files` of the
+/// module it names.
+pub type Resolutions = HashMap<String, HashMap<String, String>>;
 
 /// The bytecode back end.
 #[derive(Clone, Copy)]
@@ -65,13 +84,21 @@ pub fn run(back_end: Option<BackEnd>) -> ! {
         Some(serde_json::Value::String(_)) => true,
         Some(_) => bad("invalid input json: `bytecode` is the name of the bundle".into()),
     };
+    // The imports the caller resolved itself.
+    let resolved: Option<Resolutions> = match request.get_mut("resolved").map(serde_json::Value::take) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match serde_json::from_value(v) {
+            Ok(t) => Some(t),
+            Err(e) => bad(format!("invalid input json: `resolved` is {{ importer: {{ specifier: path }} }}: {e}")),
+        },
+    };
 
     let input: Input = match serde_json::from_value(request) {
         Ok(i) => i,
         Err(e) => bad(format!("invalid input json: {e}")),
     };
 
-    let (out, compiled) = build(input, back_end, asked);
+    let (out, compiled) = build(input, back_end, asked, resolved.as_ref());
     let failed = out.error.is_some();
     match serde_json::to_value(&out) {
         Ok(mut v) => {
@@ -89,8 +116,9 @@ pub fn run(back_end: Option<BackEnd>) -> ! {
 /// checked by the back end's rules when there is a back end (an error fails the build), and with
 /// `bytecode` the bundle's bytecode file, compiled from the tree the bundle is printed from. Code the
 /// back end cannot compile is a diagnostic (`bytecode: <why>`) and no file: the bundle is good
-/// either way; a build that fails has no file either.
-pub fn build(input: Input, back_end: Option<BackEnd>, bytecode: bool) -> (Output, Option<Vec<u8>>) {
+/// either way; a build that fails has no file either. `resolved` are the imports the caller
+/// resolved itself (the request's table).
+pub fn build(input: Input, back_end: Option<BackEnd>, bytecode: bool, resolved: Option<&Resolutions>) -> (Output, Option<Vec<u8>>) {
     let mut result: Option<Result<Vec<u8>, String>> = None;
     let slot = &mut result;
     let check = back_end.map(|b| b.check);
@@ -98,12 +126,17 @@ pub fn build(input: Input, back_end: Option<BackEnd>, bytecode: bool) -> (Output
     let mut compile = back_end.filter(|_| bytecode).map(|b| move |tree: Tree| *slot = Some((b.bytecode)(tree)));
     let check = check.as_ref().map(|f| f as &dyn Fn(&Checks) -> Vec<String>);
     let comptime = evaluate.as_ref().map(|f| f as &dyn Fn(&Sandbox) -> Result<Vec<Result<Data, Failure>>, String>);
-    let mut out = bundle(input, Hooks { check, tree: compile.as_mut().map(|f| f as &mut dyn FnMut(Tree)), comptime });
+    let table = resolved.map(|t| move |importer: &str, spec: &str| t.get(importer).and_then(|m| m.get(spec)).map_or(Resolved::Default, |key| Resolved::File(key.clone())));
+    let resolve = table.as_ref().map(|f| f as &dyn Fn(&str, &str) -> Resolved);
+    // The paths a message of the back end's names, for its structured form.
+    let paths: Vec<String> = input.files.keys().cloned().collect();
+    let mut out = bundle(input, Hooks { check, tree: compile.as_mut().map(|f| f as &mut dyn FnMut(Tree)), comptime, resolve, load: None });
     drop(compile);
     let failed = out.error.is_some();
     let compiled = match result {
         Some(Ok(bytes)) if !failed => Some(bytes),
         Some(Err(e)) if !failed => {
+            out.warnings.extend(chisel_core::problems(&e, paths.iter().map(String::as_str)).into_iter().map(|p| chisel_core::Problem { message: format!("bytecode: {}", p.message), ..p }));
             out.diagnostics.push(format!("bytecode: {e}"));
             None
         }
@@ -114,7 +147,8 @@ pub fn build(input: Input, back_end: Option<BackEnd>, bytecode: bool) -> (Output
 
 /// A request that cannot be served: the error on stdout, exit code 2.
 fn bad(error: String) -> ! {
-    emit(&Output { error: Some(error), ..Default::default() });
+    let errors = vec![chisel_core::Problem { path: None, line: None, col: None, message: error.clone() }];
+    emit(&Output { error: Some(error), errors, ..Default::default() });
     std::process::exit(2);
 }
 
@@ -144,6 +178,25 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The request's `resolved` table is the client's resolver: a bare specifier it names is the
+    /// module of the map under that key, one it does not name goes to chisel's rules.
+    #[test]
+    fn the_resolved_table_resolves() {
+        let files = [("/main.ts", "import { a } from \"pkg\"
+import { b } from \"./b\"
+console.log(a, b)
+"), ("/lib/pkg.mjs", "export const a = 1
+"), ("/b.ts", "export const b = 2
+")];
+        let input = || chisel_core::Input { files: files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), entry: "/main.ts".into(), ..Default::default() };
+        let table: super::Resolutions = [("/main.ts".to_string(), [("pkg".to_string(), "/lib/pkg.mjs".to_string())].into())].into();
+        let (out, _) = super::build(input(), None, false, Some(&table));
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.code.contains("const a = 1") && out.code.contains("const b = 2"), "{}", out.code);
+        let (out, _) = super::build(input(), None, false, None);
+        assert!(out.error.is_some());
+    }
+
     #[test]
     fn base64_pads() {
         for (bytes, text) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {

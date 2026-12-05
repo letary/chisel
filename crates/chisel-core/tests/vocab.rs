@@ -1,6 +1,7 @@
 //! The vocabulary contract (`Input.vocab`, `vocab.rs`): the passes key on the names the SDK declares
-//! and use ONLY them; without a manifest the built-in defaults apply; a newer schema is a hard error;
-//! a group an older manifest lacks takes its default.
+//! and use ONLY them; without a manifest no pass keys on an SDK's name and a program is bundled as
+//! the plain code it is; a newer schema and an older one than this chisel reads are hard errors; a
+//! group a manifest lacks is off.
 
 use std::collections::HashMap;
 
@@ -81,14 +82,6 @@ const UI_MAIN: &str = "console.log(UIColumn([UIText('a')]), Col([UIText('b')]))"
 const VEC_MAIN: &str = "console.log(new Vec3(1, 2, 3).dot(new Vec3(4, 5, 6)), new Vec3(1, 2, 3).inner(new Vec3(4, 5, 6)), new Vec(1, 2).dot(new Vec(3, 4)))";
 const DATE_MAIN: &str = "console.log(date(1).isBefore(date(2)), date(1).isAfter(date(2)))";
 
-/// The fixture as a schema-1 manifest (the published SDK's, before `types` and the struct marker).
-fn schema_1() -> Value {
-    let mut v = common::sdk_vocab().unwrap();
-    v["schema"] = json!(1);
-    v.as_object_mut().unwrap().remove("types");
-    v
-}
-
 /// The fixture with `ui` renamed: `Col` is the only factory, `rawCol` its raw builder.
 fn renamed_ui() -> Value {
     let mut v = common::sdk_vocab().unwrap();
@@ -101,21 +94,31 @@ fn renamed_ui() -> Value {
 fn the_fixture_is_a_complete_manifest_of_this_schema() {
     let v = common::sdk_vocab().unwrap();
     assert_eq!(v["schema"].as_u64(), Some(chisel_core::vocab::SCHEMA), "fixtures/vocab.json is not this chisel's schema");
-    for group in ["ui", "signals", "fusion", "compWrite", "assets", "types"] {
+    for group in ["ui", "signals", "fusion", "compWrite", "assets", "types", "comptime"] {
         assert!(v.get(group).is_some(), "fixtures/vocab.json lacks `{group}` — the tests would run on a default");
     }
     chisel_core::vocab::Vocab::from_input(Some(&v)).expect("the fixture parses");
 }
 
+/// Without a manifest no pass keys on an SDK's name: the UI factories, the date chain, a class
+/// named `Vec3` (no struct class: it implements no `Struct`) stay the calls they are, with fusion
+/// on. The UI rewrites asked for with no manifest are an error (an SDK that predates the manifest).
 #[test]
-fn without_a_manifest_the_builtin_defaults_apply() {
-    let code = ok(UI_MAIN, None);
-    assert!(has(&code, "__UIColumn([UIText('a')])"), "the default factories were not lowered:\n{code}");
-    assert!(has(&code, "Col([UIText('b')])") && !has(&code, "rawCol("), "a non-default name was touched:\n{code}");
-    // Schema 1's Vec3 class is a struct class to the inliner: every method of it is inlined.
-    let code = ok(VEC_MAIN, None);
-    assert!(!code.contains(".dot(new Vec3") && !code.contains(".inner("), "the default Vec3 was not inlined:\n{code}");
-    assert!(code.contains(".dot(new Vec("), "another class was inlined:\n{code}");
+fn without_a_manifest_no_sdk_name_is_keyed_on() {
+    let plain = |main: &str| {
+        let files = [("/main.ts", main), ("/sdk/inject.ts", SDK)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+        let out = bundle(Input { files, entry: "/main.ts".into(), inject: vec!["/sdk/inject.ts".into()], fuse: true, ..Default::default() });
+        assert!(out.error.is_none(), "{:?}", out.error);
+        out.code
+    };
+    let code = plain(UI_MAIN);
+    assert!(has(&code, "UIColumn([UIText('a')])") && !code.contains("__UIColumn"), "a default factory was touched:\n{code}");
+    let code = plain(VEC_MAIN);
+    assert!(code.contains(".dot(new Vec3") && code.contains(".inner("), "a class named Vec3 was inlined:\n{code}");
+    let code = plain(DATE_MAIN);
+    assert!(code.contains(".isBefore(") && code.contains(".isAfter("), "a date chain was lowered:\n{code}");
+    let err = run(UI_MAIN, None).error.expect("flatten_ui without a manifest must fail");
+    assert!(err.contains("pass the SDK's manifest"), "{err}");
 }
 
 #[test]
@@ -126,24 +129,21 @@ fn a_manifest_is_used_alone() {
     assert!(has(&code, "rawCol([UIText('b')])"), "the manifest's factory was not lowered:\n{code}");
     assert!(has(&code, "UIColumn([UIText('a')])") && !code.contains("__UIColumn"), "a default name was used:\n{code}");
 
-    // A schema-1 manifest's Vec3 class is the class it names; a schema-2 one names none (a struct
-    // class is one that implements `types.struct`, which neither class of this SDK does).
-    let mut v = schema_1();
-    v["fusion"]["vec3"] = json!({ "class": "Vec", "fields": ["x", "y", "z"], "methods": { "dot": "dot" } });
-    let code = ok(VEC_MAIN, Some(v));
-    assert!(code.contains(".dot(new Vec3") && !code.contains(".dot(new Vec("), "the manifest's class was not the one inlined:\n{code}");
+    // A struct class is one that implements `types.struct`, which neither class of this SDK does.
     let code = ok(VEC_MAIN, common::sdk_vocab());
     assert!(code.contains(".dot(new Vec3") && code.contains(".inner("), "a schema-2 manifest inlined a class that is no struct:\n{code}");
 }
 
+/// A manifest older than this chisel reads (schemas 1 and 2 named the fusions and helpers chisel
+/// no longer has) is an error that says to upgrade the SDK, not a bundle without them.
 #[test]
-fn a_schema_2_manifest_that_still_names_a_vec3_class_is_read() {
-    // An SDK of schema 2 written before the group was dropped: the class it names is taken as a
-    // struct class, as from schema 1.
-    let mut v = common::sdk_vocab().unwrap();
-    v["fusion"]["vec3"] = json!({ "class": "Vec", "fields": ["x", "y", "z"], "methods": { "dot": "dot" } });
-    let code = ok(VEC_MAIN, Some(v));
-    assert!(!code.contains(".dot(new Vec(") && code.contains(".dot(new Vec3"), "{code}");
+fn an_older_schema_is_a_hard_error() {
+    for old in [1, 2] {
+        let mut v = common::sdk_vocab().unwrap();
+        v["schema"] = json!(old);
+        let err = run(UI_MAIN, Some(v)).error.expect("an older schema must fail");
+        assert!(err.contains("upgrade the SDK") && err.contains(&format!("schema {old}")), "{err}");
+    }
 }
 
 #[test]
@@ -207,17 +207,61 @@ fn a_role_mapped_to_nothing_is_off() {
     assert!(code.contains(".isBefore(") && !code.contains(".isAfter("), "a role mapped to \"\" still lowered:\n{code}");
 }
 
+/// A group a manifest leaves out is off: its `ui` renamed and no `fusion`, the manifest's factory
+/// is lowered and the date chain stays the calls it is.
 #[test]
-fn a_missing_group_takes_its_default() {
-    // A schema-1 manifest without `fusion` (what a manifest of a schema older than the group looks
-    // like): the UI group is the manifest's, the Vec3 class the default.
+fn a_missing_group_is_off() {
     let mut v = renamed_ui();
-    v["schema"] = json!(1);
     v.as_object_mut().unwrap().remove("fusion");
-    v.as_object_mut().unwrap().remove("types");
-    let code = ok(&format!("{UI_MAIN}\n{VEC_MAIN}"), Some(v));
+    let code = ok(&format!("{UI_MAIN}\n{DATE_MAIN}"), Some(v));
     assert!(has(&code, "rawCol([UIText('b')])"), "the manifest's ui group was not used:\n{code}");
-    assert!(!code.contains(".dot(new Vec3"), "the missing fusion group did not fall back to the default:\n{code}");
+    assert!(code.contains(".isBefore(") && code.contains(".isAfter("), "the missing fusion group lowered:\n{code}");
+}
+
+/// A program of its own names, given as globals (an inject entry, as a runner's prelude gives
+/// them): a `Vec3`, an `asset` function, a `date` with `add` / `format`, a `UIText`, a class with
+/// `static _comps` and `_writeComp`, `f64` and `comptime` too. With no manifest it is bundled as
+/// the plain code it is: run on node, it prints what the same code prints as one module, readable
+/// and minified, fusion and owned values on. (With the SDK's manifest the same names are the SDK's:
+/// the asset macro and the native owner's writes change what it prints.)
+#[test]
+fn a_program_with_sdk_shaped_names_of_its_own_runs_as_written() {
+    let prelude = "export class Vec3 {\n  constructor(public x = 0, public y = 0, public z = 0) {}\n  add(v: Vec3): Vec3 { return new Vec3(this.x + v.x, this.y + v.y, this.z + v.z) }\n}\n\
+export function asset(path: string): string { return \"asset:\" + path }\n\
+export class DateValue {\n  constructor(public t: number) {}\n  add(n: number, unit: string): DateValue { return new DateValue(this.t + n * (unit === \"day\" ? 10 : 1)) }\n  format(p: string): string { return p + this.t }\n}\n\
+export const date = (t: number): DateValue => new DateValue(t)\nexport const toMs = (v: DateValue): number => v.t\nexport const formatImpl = (ms: number, p: string): string => \"fused\" + ms\nexport const timeAgoImpl = (ms: number): string => \"ago\" + ms\n\
+export const UIText = (...parts: unknown[]): string => parts.join(\"|\")\nexport const UIColumn = (...children: unknown[]): string => \"[\" + children.join(\",\") + \"]\"\n\
+export function f64(x: number): number { return +x }\nexport const comptime = <F>(f: F): F => f\n";
+    let main = "class Body {\n  static _comps = [\"velocity\"]\n  v = [1, 2, 3]\n  writes = 0\n  get velocity() { return { x: this.v[0], y: this.v[1], z: this.v[2] } }\n  _writeComp(_p: string, a: string, x: number) { this.writes += 100 }\n}\n\
+const b = new Body()\nb.velocity.y = 7\nconsole.log(b.velocity.y, b.writes, String(Body._comps))\n\
+console.log(asset(\"./logo.png\"), date(1).add(2, \"day\").format(\"t=\"), UIColumn(UIText(\"a\", \"b\"), UIText(`${1 + 1}`)))\n\
+const v = new Vec3(1, 2, 3).add(new Vec3(1, 1, 1))\nconst half = comptime((x: number) => x / 2)\nconst k: f64 = f64(half(5))\nconsole.log(v.x, v.y, v.z, k)\n";
+    let want = "2 0 velocity\nasset:./logo.png t=21 [a|b,2]\n2 3 4 2.5\n";
+    let files = |main: &str| [("/main.ts", main), ("/prelude.ts", prelude)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+    for minify in [false, true] {
+        let input = Input { files: files(main), entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], minify, fuse: true, ..Default::default() };
+        let out = bundle(input);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        if let Some(got) = common::node(&out.code) {
+            assert_eq!(got, want, "minify {minify}:\n{}", out.code);
+        }
+    }
+    // The same code as one module, on node, is what it prints.
+    let one = Input { files: [("/one.ts".to_string(), format!("{prelude}\n{main}"))].into(), entry: "/one.ts".into(), values: false, ..Default::default() };
+    let out = bundle(one);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    if let Some(got) = common::node(&out.code) {
+        assert_eq!(got, want, "{}", out.code);
+    }
+    // With the SDK's manifest the names are the SDK's: `asset("./logo.png")` is a URL, `b.velocity.y`
+    // is the owner's write.
+    let input = Input { files: files(main), entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], fuse: true, vocab: common::sdk_vocab(), assets: [("./logo.png".to_string(), "https://x/logo.png".to_string())].into(), ..Default::default() };
+    let out = bundle(input);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    if let Some(got) = common::node(&out.code) {
+        assert_ne!(got, want, "{}", out.code);
+        assert!(got.contains("https://x/logo.png") && got.starts_with("2 100 "), "{got}");
+    }
 }
 
 #[test]

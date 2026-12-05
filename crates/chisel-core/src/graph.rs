@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use swc_core::atoms::{Atom, Wtf8Atom};
 use swc_core::common::sync::Lrc;
 use swc_core::common::util::take::Take;
-use swc_core::common::{Mark, SourceMap, SyntaxContext, DUMMY_SP};
+use swc_core::common::{Mark, SourceMap, Span, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::transforms::base::resolver;
 use swc_core::ecma::visit::{VisitMut, VisitMutWith};
@@ -23,7 +23,8 @@ use crate::tla;
 use crate::types::{self, Types};
 use crate::vocab::Vocab;
 
-/// A specifier that imports a non-JS/TS file is an asset (`./hero.png`, `./model.glb`, `./font.ttf`).
+/// A specifier that imports a non-JS/TS file is an asset (`./hero.png`, `./model.glb`, `./font.ttf`)
+/// when the map has no file of that path (one it has is a module: a `.json`'s text a JSON module).
 fn is_asset_specifier(spec: &str) -> bool {
     let file = spec.rsplit('/').next().unwrap_or(spec);
     match file.rfind('.') {
@@ -216,6 +217,8 @@ impl VisitMut for AssetDesugar<'_> {
 pub struct ImportSpec {
     pub local: String,
     pub imported: String,
+    /// The specifier's place in its module (`{ x }`'s `x`), where an error of the import is.
+    pub span: Span,
 }
 
 /// One export entry, before cross-module origin resolution.
@@ -225,6 +228,8 @@ pub enum RawExport {
     Local { local: String },
     /// `export { imported as name } from "./x"` — re-export from another module (resolved path).
     ReExport { source: String, imported: String },
+    /// `export * as name from "./x"` — the namespace object of another module (resolved path).
+    Namespace { source: String },
 }
 
 /// `export * from "./x"` (resolved path).
@@ -239,8 +244,15 @@ pub struct ModuleInfo {
     pub module: Module,
     pub unresolved_ctxt: SyntaxContext,
     pub top_level_ctxt: SyntaxContext,
+    /// What each specifier the module writes resolved to (the key of a file of the map): those of
+    /// its imports and re-exports of values and of types alike (the struct classes' types follow
+    /// a type-only import, `structs.rs`). One that did not resolve is not here.
+    pub resolved: HashMap<String, String>,
     /// Resolved import edges: (target module id, specifiers).
     pub imports: Vec<(usize, Vec<ImportSpec>)>,
+    /// `import * as ns from "./x"`: the local name and the id of the module whose namespace it is
+    /// (its edge is in `imports` too, with no specifier).
+    pub namespaces: Vec<(String, usize)>,
     /// exportName → where it comes from.
     pub exports: HashMap<String, RawExport>,
     /// `export * from` sources (resolved paths).
@@ -260,6 +272,9 @@ pub struct ModuleGraph {
     /// The declared types as the owned values' sites read them (`structs::Typing`), made of
     /// `type_info` once the struct classes are resolved.
     pub typing: Option<crate::structs::Typing>,
+    /// The entry module's id when it awaits at its top level (`tla.rs`): the linker makes its code
+    /// the body of an async function.
+    pub awaits: Option<usize>,
 }
 
 impl ModuleGraph {
@@ -327,10 +342,31 @@ fn decl_names(decl: &Decl) -> Vec<String> {
     }
 }
 
-/// Build the graph from `entries` (the user entry first, then any SDK inject entries).
+/// The specifiers of a module's import and export declarations, each once, in order: values'
+/// and types' alike.
+fn specifiers(module: &Module) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in &module.body {
+        let src = match item {
+            ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => Some(&i.src),
+            ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) => e.src.as_ref(),
+            ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) => Some(&e.src),
+            _ => None,
+        };
+        if let Some(s) = src.map(|s| as_str(&s.value)) {
+            if !out.iter().any(|o| o == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Build the graph from `entries` (the user entry first, then any SDK inject entries); each import
+/// resolved by `imports` (the client's resolver, else chisel's rules).
 pub fn build(
     cm: &Lrc<SourceMap>,
-    files: &HashMap<String, String>,
+    imports: &resolve::Resolver,
     entries: &[String],
     assets: &HashMap<String, String>,
     define: &HashMap<String, String>,
@@ -338,16 +374,17 @@ pub fn build(
     flatten_ui: bool,
     vocab: &Vocab,
 ) -> anyhow::Result<ModuleGraph> {
-    let exists = |p: &str| files.contains_key(p);
     let define_exprs = parse_define(define);
 
     let mut modules: Vec<ModuleInfo> = Vec::new();
     let mut path_to_id: HashMap<String, usize> = HashMap::new();
     // Each entry holds the raw (string-source) imports/exports until all paths are interned.
     let mut raw_imports: Vec<Vec<(String, Vec<ImportSpec>)>> = Vec::new();
+    let mut raw_namespaces: Vec<Vec<(String, String)>> = Vec::new();
 
     let mut types = Types::default();
     let mut typed = HashSet::new();
+    let mut awaits = false;
     let mut type_info = Vec::new();
 
     let mut queue: Vec<String> = Vec::new();
@@ -364,15 +401,40 @@ pub fn build(
         if path_to_id.contains_key(&path) {
             continue;
         }
-        let src = files
-            .get(&path)
-            .ok_or_else(|| anyhow::anyhow!("Module not found: {path}"))?;
+        let src = imports.text(&path).ok_or_else(|| anyhow::anyhow!("Module not found: {path}"))?;
+        let src: &str = &src;
 
-        let mut module = parse::parse_module(cm, &path, src)?;
-        // Hosts eval the bundle as a plain script, so a module-scope `await` would only fail at
-        // load time (SyntaxError, whole app dead). Reject it here with a source position — before
-        // any transform, so the span is the user's.
-        tla::check_module(cm, &path, &module)?;
+        let mut module = parse::load_module(cm, &path, src)?;
+        // The bundle is one script, so a module-scope `await` would only fail at load time
+        // (SyntaxError, the whole program dead): the entry's may wait (the linker wraps it), any
+        // other module's is rejected here with a source position, before any transform, so the
+        // span is the user's.
+        if entries.first() == Some(&path) {
+            awaits |= tla::find_top_level_await(&module).is_some();
+        } else {
+            tla::check_module(cm, &path, &module)?;
+        }
+        // Every specifier resolved once, before the types are stripped (a type-only import goes
+        // with them): the client's resolver is asked once a module and a specifier.
+        let mut resolved: HashMap<String, String> = HashMap::new();
+        let mut missed: HashMap<String, resolve::Miss> = HashMap::new();
+        for spec in specifiers(&module) {
+            match imports.resolve(&path, &spec) {
+                Ok(target) => _ = resolved.insert(spec, target),
+                Err(miss) => _ = missed.insert(spec, miss),
+            }
+        }
+        // Where a message of the module is: `path:line:col`.
+        let at = |span: Span| parse::place(cm, &path, span);
+        // What an import of the module's values resolves to, or why it does not, at the place of
+        // its specifier.
+        let target_of = |spec: &str, span: Span| -> anyhow::Result<String> {
+            match (resolved.get(spec), missed.get(spec)) {
+                (Some(t), _) => Ok(t.clone()),
+                (None, Some(miss)) => Err(anyhow::anyhow!("{}: {}", at(span), miss.message())),
+                (None, None) => Err(anyhow::anyhow!("{}: cannot find module \"{spec}\"", at(span))),
+            }
+        };
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         module.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
@@ -399,6 +461,7 @@ pub fn build(
         }
 
         let mut imports: Vec<(String, Vec<ImportSpec>)> = Vec::new();
+        let mut namespaces: Vec<(String, String)> = Vec::new();
         let mut exports: HashMap<String, RawExport> = HashMap::new();
         let mut star_exports: Vec<StarReExport> = Vec::new();
         // Asset default-imports (`import hero from './hero.png'`) with no backing module become
@@ -415,44 +478,44 @@ pub fn build(
                         continue;
                     }
                     let spec_str = as_str(&imp.src.value);
-                    let resolved = resolve::resolve(&exists, &path, spec_str).ok();
                     // An asset specifier with NO backing module, but a URL in the caller's `assets`
                     // map (standalone / local testing) → a compile-time URL constant. In production
                     // the asset is a real `export default "<url>"` module (resolved below as a
                     // normal default import). With NEITHER, the asset simply isn't there — that's
                     // an error, not a fallback: baking the raw specifier in as a string produced a
-                    // reference nothing resolves at runtime, and no diagnostic anywhere.
-                    if resolved.is_none() && is_asset_specifier(spec_str) {
+                    // reference nothing resolves at runtime, and no diagnostic anywhere. (A
+                    // specifier the client's resolver refused is no asset: its error stands.)
+                    if matches!(missed.get(spec_str), Some(resolve::Miss::NotFound(_))) && is_asset_specifier(spec_str) {
                         if let [ImportSpecifier::Default(d)] = imp.specifiers.as_slice() {
                             let Some(url) = assets.get(spec_str) else {
-                                anyhow::bail!("{path}: asset not found: {spec_str}");
+                                anyhow::bail!("{}: asset not found: {spec_str} (no module of that path, and no URL in `assets`)", at(imp.src.span));
                             };
                             asset_consts.push((item_idx, d.local.sym.to_string(), url.clone()));
                             continue;
                         }
                     }
                     let mut specs = Vec::new();
+                    let mut ns_local = None;
                     for s in &imp.specifiers {
                         match s {
                             ImportSpecifier::Named(n) if !n.is_type_only => {
                                 let imported = n.imported.as_ref().map(export_name).unwrap_or_else(|| n.local.sym.to_string());
-                                specs.push(ImportSpec { local: n.local.sym.to_string(), imported });
+                                specs.push(ImportSpec { local: n.local.sym.to_string(), imported, span: n.span });
                             }
                             ImportSpecifier::Named(_) => {}
                             // `import x from './m'` → bind `x` to module `m`'s default export.
                             ImportSpecifier::Default(d) => {
-                                specs.push(ImportSpec { local: d.local.sym.to_string(), imported: "default".to_string() });
+                                specs.push(ImportSpec { local: d.local.sym.to_string(), imported: "default".to_string(), span: d.span });
                             }
-                            ImportSpecifier::Namespace(_) => {
-                                anyhow::bail!("{path}: namespace imports (`import * as ns`) are not supported: {}", spec_str)
-                            }
+                            // `import * as ns from './m'` → `ns` is module `m`'s namespace object
+                            // (the linker reads `ns.name` as the binding, `link.rs`).
+                            ImportSpecifier::Namespace(n) => ns_local = Some(n.local.sym.to_string()),
                         }
                     }
-                    // `resolved` is Some unless the specifier is bare/unknown — re-run to surface the error.
-                    let target = match resolved {
-                        Some(t) => t,
-                        None => resolve::resolve(&exists, &path, spec_str)?,
-                    };
+                    let target = target_of(spec_str, imp.src.span)?;
+                    if let Some(local) = ns_local {
+                        namespaces.push((local, target.clone()));
+                    }
                     enqueue(&mut queue, &path_to_id, target.clone());
                     // Record the edge even for a side-effect-only import (`import './setup'`, no
                     // specifiers) so the target stays reachable from the entry and is treated as user
@@ -468,9 +531,8 @@ pub fn build(
                     if e.type_only {
                         continue;
                     }
-                    let src = e.src.as_ref().map(|s| as_str(&s.value).to_string());
-                    let resolved_src = match &src {
-                        Some(s) => Some(resolve::resolve(&exists, &path, s)?),
+                    let resolved_src = match &e.src {
+                        Some(s) => Some(target_of(as_str(&s.value), s.span)?),
                         None => None,
                     };
                     if let Some(rs) = &resolved_src {
@@ -491,8 +553,13 @@ pub fn build(
                                 }
                             }
                             ExportSpecifier::Named(_) => {}
-                            ExportSpecifier::Namespace(_) | ExportSpecifier::Default(_) => {
-                                anyhow::bail!("{path}: namespace/default export specifiers are not supported")
+                            // `export * as name from './m'`: module `m`'s namespace object.
+                            ExportSpecifier::Namespace(n) => match &resolved_src {
+                                Some(rs) => _ = exports.insert(export_name(&n.name), RawExport::Namespace { source: rs.clone() }),
+                                None => anyhow::bail!("{}: `export * as {}` names no module", at(n.span), export_name(&n.name)),
+                            },
+                            ExportSpecifier::Default(d) => {
+                                anyhow::bail!("{}: `export <name> from` (a default export specifier) is not JavaScript; write `export {{ default as <name> }} from`", at(d.exported.span))
                             }
                         }
                     }
@@ -501,7 +568,7 @@ pub fn build(
                     if e.type_only {
                         continue;
                     }
-                    let rs = resolve::resolve(&exists, &path, as_str(&e.src.value))?;
+                    let rs = target_of(as_str(&e.src.value), e.src.span)?;
                     enqueue(&mut queue, &path_to_id, rs.clone());
                     star_exports.push(StarReExport { source: rs });
                 }
@@ -560,13 +627,16 @@ pub fn build(
         let id = modules.len();
         path_to_id.insert(path.clone(), id);
         raw_imports.push(imports);
+        raw_namespaces.push(namespaces);
         modules.push(ModuleInfo {
             id,
             path,
             module,
             unresolved_ctxt,
             top_level_ctxt,
+            resolved,
             imports: Vec::new(),
+            namespaces: Vec::new(),
             exports,
             star_exports,
         });
@@ -583,8 +653,12 @@ pub fn build(
         }
         modules[i].imports = resolved;
     }
+    for (i, raw) in raw_namespaces.into_iter().enumerate() {
+        modules[i].namespaces = raw.into_iter().map(|(local, src)| (local, path_to_id[&src])).collect();
+    }
 
-    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default(), typing: None };
+    let awaits = entries.first().filter(|_| awaits).map(|e| path_to_id[e]);
+    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default(), typing: None, awaits };
 
     // Reactive-UI desugaring (memoized children maps + auto-wrapped signal reads), over the WHOLE
     // graph: a signal imported from another module is a signal where it is read. Keys on free
@@ -605,50 +679,119 @@ pub fn build(
     Ok(graph)
 }
 
-/// If `local` is an imported name in `m`, return its (target module id, imported name).
-fn import_origin(m: &ModuleInfo, local: &str) -> Option<(usize, String)> {
+/// What a local name of `m` imports: a binding another module exports (its id and the name it
+/// exports it as), or a module's namespace (`import * as ns`).
+enum Imported<'a> {
+    Name(usize, &'a str),
+    Namespace(usize),
+}
+
+fn import_origin<'a>(m: &'a ModuleInfo, local: &str) -> Option<Imported<'a>> {
     for (tid, specs) in &m.imports {
         for s in specs {
             if s.local == local {
-                return Some((*tid, s.imported.clone()));
+                return Some(Imported::Name(*tid, &s.imported));
             }
         }
     }
-    None
+    m.namespaces.iter().find(|(l, _)| l == local).map(|(_, t)| Imported::Namespace(*t))
+}
+
+/// What a module's export is, followed through the imports and re-exports that pass it on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// A top-level binding: its module's id and its name there.
+    Binding(usize, String),
+    /// The namespace object of a module (`import * as ns`, `export * as ns from`), by its id.
+    Namespace(usize),
+}
+
+/// Why a module has no export of a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoExport {
+    /// Nothing exports it.
+    Missing,
+    /// Its re-exports lead back to themselves (`export { x } from "./b"` in `a`, and the same of
+    /// `a` in `b`).
+    Cycle,
 }
 
 /// Follow `export`/re-export chains to the concrete binding that defines `name` in `module`.
-/// Returns `(module_id, local_name)` — a real top-level binding.
+/// Returns `(module_id, local_name)` — a real top-level binding (a namespace is none: see
+/// [`resolve_origin`]).
 pub fn resolve_export(graph: &ModuleGraph, module: usize, name: &str) -> Option<(usize, String)> {
-    resolve_export_inner(graph, module, name, 0)
+    match resolve_origin(graph, module, name) {
+        Ok(Origin::Binding(m, local)) => Some((m, local)),
+        _ => None,
+    }
 }
 
-fn resolve_export_inner(graph: &ModuleGraph, module: usize, name: &str, depth: usize) -> Option<(usize, String)> {
-    if depth > 64 {
-        return None; // cycle guard
+/// What `module` exports as `name`, as ES resolves an export: its own binding, an import it passes
+/// on, an explicit re-export, a namespace, else the first `export *` source that has it (never for
+/// `default`, which `export *` does not pass on). Two `export *` sources of different bindings of
+/// one name are not an ambiguity here: the first one in the module wins.
+pub fn resolve_origin(graph: &ModuleGraph, module: usize, name: &str) -> Result<Origin, NoExport> {
+    resolve_origin_in(graph, module, name, &mut Vec::new())
+}
+
+fn resolve_origin_in(graph: &ModuleGraph, module: usize, name: &str, seen: &mut Vec<(usize, String)>) -> Result<Origin, NoExport> {
+    if seen.iter().any(|(m, n)| *m == module && n == name) {
+        return Err(NoExport::Cycle);
     }
+    seen.push((module, name.to_string()));
     let m = &graph.modules[module];
     if let Some(exp) = m.exports.get(name) {
         return match exp {
-            RawExport::Local { local } => {
+            RawExport::Local { local } => match import_origin(m, local) {
                 // `export { x }` where `x` is itself imported (`import { x } from "./y"`): follow on.
-                if let Some((tid, imported)) = import_origin(m, local) {
-                    return resolve_export_inner(graph, tid, &imported, depth + 1);
-                }
-                Some((module, local.clone()))
-            }
+                Some(Imported::Name(tid, imported)) => resolve_origin_in(graph, tid, imported, seen),
+                Some(Imported::Namespace(t)) => Ok(Origin::Namespace(t)),
+                None => Ok(Origin::Binding(module, local.clone())),
+            },
             RawExport::ReExport { source, imported } => {
-                let src_id = *graph.path_to_id.get(source)?;
-                resolve_export_inner(graph, src_id, imported, depth + 1)
+                let src_id = *graph.path_to_id.get(source).ok_or(NoExport::Missing)?;
+                resolve_origin_in(graph, src_id, imported, seen)
             }
+            RawExport::Namespace { source } => graph.path_to_id.get(source).map(|t| Origin::Namespace(*t)).ok_or(NoExport::Missing),
         };
     }
-    // Fall back to `export *` sources.
+    if name == "default" {
+        return Err(NoExport::Missing);
+    }
+    // Fall back to `export *` sources; a source that leads back here has nothing to add.
     for star in &m.star_exports {
-        let src_id = *graph.path_to_id.get(&star.source)?;
-        if let Some(found) = resolve_export_inner(graph, src_id, name, depth + 1) {
-            return Some(found);
+        let Some(&src_id) = graph.path_to_id.get(&star.source) else { continue };
+        let depth = seen.len();
+        if let Ok(found) = resolve_origin_in(graph, src_id, name, seen) {
+            return Ok(found);
+        }
+        seen.truncate(depth);
+    }
+    Err(NoExport::Missing)
+}
+
+/// Every name `module` exports (an `export *` source's too, but its `default`), as the keys of its
+/// namespace object are: sorted by their UTF-16 code units, as `Array.prototype.sort` sorts.
+pub fn export_names(graph: &ModuleGraph, module: usize) -> Vec<String> {
+    fn add(graph: &ModuleGraph, module: usize, star: bool, seen: &mut HashSet<usize>, out: &mut Vec<String>) {
+        if !seen.insert(module) {
+            return;
+        }
+        let m = &graph.modules[module];
+        for name in m.exports.keys() {
+            if !(star && name == "default") && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        for s in &m.star_exports {
+            if let Some(&src) = graph.path_to_id.get(&s.source) {
+                add(graph, src, true, seen, out);
+            }
         }
     }
-    None
+    let mut out = Vec::new();
+    add(graph, module, false, &mut HashSet::new(), &mut out);
+    out.retain(|n| resolve_origin(graph, module, n).is_ok());
+    out.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    out
 }

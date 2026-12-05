@@ -32,6 +32,12 @@ use chisel_core::types::{self, Checks, Hint, NumType, Signature, TypedArray};
 use chisel_core::{Input, Output, Tree};
 use tsundere_vm::bundler as engine;
 
+/// How [`bytecode_with`] writes a file: the engine's own options (`tsundere_vm::bundler::Options`).
+/// At the engine this crate pins, `debug`: the debug section, the functions' positions in the
+/// modules and their real names, which a stack reads (`true` by default; without it the file is
+/// smaller and a stack names a function by its place in the file).
+pub use tsundere_vm::bundler::Options;
+
 /// The back end as chisel-cli takes it: the `chisel` binary of this crate is
 /// `chisel_cli::run(Some(BACK_END))`.
 pub const BACK_END: chisel_cli::BackEnd = chisel_cli::BackEnd { bytecode, check, evaluate: comptime::evaluate };
@@ -42,7 +48,7 @@ pub const BACK_END: chisel_cli::BackEnd = chisel_cli::BackEnd { bytecode, check,
 /// bundle is printed from. Code the engine cannot compile is a diagnostic (`bytecode: <why>`) and
 /// no file; the bundle is good either way.
 pub fn bundle(input: Input, file: bool) -> (Output, Option<Vec<u8>>) {
-    chisel_cli::build(input, Some(BACK_END), file)
+    chisel_cli::build(input, Some(BACK_END), file, None)
 }
 
 fn num(t: NumType) -> engine::NumType {
@@ -77,8 +83,9 @@ fn hint(h: &Hint) -> engine::Hint {
     }
 }
 
-/// chisel's table as the engine's.
-fn table(t: &types::Types) -> engine::TypeTable {
+/// chisel's table of the declared types (`Tree::types`) as the engine's, what [`bytecode_with`]
+/// hands the engine beside the tree: for a caller that calls `tsundere_vm::bundler` itself.
+pub fn table(t: &types::Types) -> engine::TypeTable {
     let each = |m: &HashMap<_, NumType>| m.iter().map(|(at, t)| (*at, num(*t))).collect();
     let structs = t.structs.iter().map(|(at, fields)| (*at, fields.iter().map(|(n, k)| (n.clone(), k.map(num))).collect())).collect();
     engine::TypeTable {
@@ -102,7 +109,13 @@ fn signature(s: &Signature) -> engine::Signature {
 /// (`<file>:<line>:<column>: <what>`, the place in the module it came from): what
 /// `chisel_core::Hooks::tree` hands over, compiled by the engine.
 pub fn bytecode(tree: Tree) -> Result<Vec<u8>, String> {
-    let (bytes, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &table(tree.types), &engine::Options::default()).map_err(|e| e.to_string())?;
+    bytecode_with(tree, &Options::default())
+}
+
+/// [`bytecode`] with the engine's options: `Options { debug: false }` writes the file without its
+/// debug section.
+pub fn bytecode_with(tree: Tree, options: &Options) -> Result<Vec<u8>, String> {
+    let (bytes, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &table(tree.types), options).map_err(|e| e.to_string())?;
     // `CHISEL_TYPES_LOG=1`: the report on stderr; any other value is a file it is appended to.
     if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG").filter(|_| tree.types.declared()) {
         let text = report(&tree, &used);
@@ -218,7 +231,7 @@ mod tests {
     /// file.
     fn checked(files: &[(&str, &str)]) -> (Output, Option<Result<Vec<u8>, String>>) {
         let mut file = None;
-        let out = chisel_core::bundle(input(files, true), Hooks { check: Some(&super::check), tree: Some(&mut |tree: Tree| file = Some(super::bytecode(tree))), comptime: None });
+        let out = chisel_core::bundle(input(files, true), Hooks { check: Some(&super::check), tree: Some(&mut |tree: Tree| file = Some(super::bytecode(tree))), ..Default::default() });
         (out, file)
     }
 
@@ -230,12 +243,16 @@ mod tests {
     const MAIN: &str = "import { Player } from \"./player\";\nfunction runGame(p: Player, n: number) {\n  for (let i = 0; i < n; i++) p.update(i);\n}\nconst p = new Player();\nrunGame(p, 2);\nrunGame(p, 5);\n";
 
     /// The file names the modules and the functions' real names in its debug section, and only
-    /// there: the file without it holds none of them. (A class member's is given as its class's
-    /// name, `Player` for `Player.update`, which the module part has as well.)
+    /// there: the file without it (`bytecode_with`, `debug: false`) holds none of them. (A class
+    /// member's is given as its class's name, `Player` for `Player.update`, which the module part
+    /// has as well.)
     #[test]
     fn a_bundle_becomes_a_file_with_its_modules_and_real_names() {
         let (code, (file, bare)) = build(&[("/main.ts", MAIN), ("/player.ts", PLAYER)], |tree| {
-            let (bare, _) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options { debug: false }).unwrap();
+            let bare = super::bytecode_with(tree, &super::Options { debug: false }).unwrap();
+            // What the engine writes of the same tree and table, called directly.
+            let direct = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options { debug: false }).unwrap().0;
+            assert_eq!(bare, direct);
             (super::bytecode(tree).unwrap(), bare)
         });
         assert!(tsundere_vm::file::is_bytecode(&file));
@@ -269,7 +286,7 @@ mod tests {
     fn declared_types_reach_the_engine() {
         let files = [("/main.ts", TYPED_MAIN), ("/sum.ts", SUM), ("/sdk/inject.ts", SDK_INJECT), ("/sdk/typed.ts", TYPED_SDK)];
         let mut seen = None;
-        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
+        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             let (typed, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap();
             let (untyped, _) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &engine::TypeTable::default(), &engine::Options::default()).unwrap();
             let declared = tree.types.bindings.len() + tree.types.results.len();
@@ -349,7 +366,7 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
     fn struct_classes_reach_the_engine() {
         let files = struct_files();
         let mut seen = None;
-        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
+        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             let (_, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap();
             let fields: Vec<Vec<(String, Option<chisel_core::types::NumType>)>> = tree.types.structs.values().cloned().collect();
             seen = Some((used, fields, tree.types.predicted.len(), tree.types.predicted_results.len()));
@@ -389,7 +406,7 @@ console.log(f(1, out), f(2, out), out.length);
         let mut i = input(&files, true);
         i.fuse = true;
         let mut seen = None;
-        let out = chisel_core::bundle(i, Hooks { comptime: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
+        let out = chisel_core::bundle(i, Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             seen = Some(engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap().1);
         }) });
         assert!(out.error.is_none(), "{:?}", out.error);
@@ -449,7 +466,7 @@ console.log(sum(zeros, 3), sum(m.m, 4), JSON.stringify(m.m), Array.from(img).joi
     fn dense_hints_reach_the_engine() {
         let files = dense_files();
         let mut seen = None;
-        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
+        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             let (_, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap();
             let text = super::report(&tree, &used);
             seen = Some((used, tree.types.hints.clone(), tree.types.fields.clone(), chisel_core::structs::hints_present(tree.module, tree.types), text));
@@ -486,7 +503,7 @@ export class V implements Struct {\n  x: f64;\n  y: f64;\n\
 const ps: V[] = [new V(1, 2), new V(3, 4).scaled(0.5)];\nconsole.log(spread(ps, new V(0, 1)));\n";
         let files = [("/main.ts", main), ("/sdk/inject.ts", inject), ("/sdk/typed.ts", STRUCT_TYPED), ("/sdk/vec.ts", vec)];
         let mut seen = None;
-        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
+        let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             seen = Some(engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap().1);
         }) });
         assert!(out.error.is_none(), "{:?}", out.error);

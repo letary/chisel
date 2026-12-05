@@ -33,11 +33,11 @@ pub fn check(cm: &Lrc<SourceMap>, body: &[ModuleItem], unresolved: &HashSet<Synt
         .iter()
         .map(|(span, what)| {
             let pos = match cm.try_lookup_char_pos(span.lo) {
-                Ok(l) if !span.is_dummy() => format!("{}:{}:{}", l.file.name, l.line, l.col_display + 1),
+                Ok(l) if !span.is_dummy() => format!("{}:{}:{}", l.file.name, l.line, l.col.0 + 1),
                 _ => "<generated>".to_string(),
             };
             format!(
-                "{pos}: {what} is not supported — the app's code is compiled ahead, and no code is made from text at run time. \
+                "{pos}: {what} is not supported — the bundle's code is compiled ahead, and no code is made from text at run time. \
                  Write the code as a function, or select one from a table of functions by the string."
             )
         })

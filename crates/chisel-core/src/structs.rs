@@ -348,22 +348,21 @@ pub struct Structs {
 type Origin = (usize, String);
 
 struct Resolver<'a> {
-    paths: Vec<&'a str>,
+    /// What each module's specifiers resolved to (`graph::ModuleInfo::resolved`), by module id.
+    resolved: Vec<&'a HashMap<String, String>>,
     ids: &'a HashMap<String, usize>,
     infos: &'a [ModuleTypes],
     inject: &'a [usize],
-    exists: &'a dyn Fn(&str) -> bool,
 }
 
 impl<'a> Resolver<'a> {
-    fn of(graph: &'a ModuleGraph, infos: &'a [ModuleTypes], inject: &'a [usize], exists: &'a dyn Fn(&str) -> bool) -> Resolver<'a> {
-        Resolver { paths: graph.modules.iter().map(|m| m.path.as_str()).collect(), ids: &graph.path_to_id, infos, inject, exists }
+    fn of(graph: &'a ModuleGraph, infos: &'a [ModuleTypes], inject: &'a [usize]) -> Resolver<'a> {
+        Resolver { resolved: graph.modules.iter().map(|m| &m.resolved).collect(), ids: &graph.path_to_id, infos, inject }
     }
 
     /// The module a specifier of module `m` names.
     fn target(&self, m: usize, spec: &str) -> Option<usize> {
-        let path = crate::resolve::resolve(self.exists, self.paths[m], spec).ok()?;
-        self.ids.get(&path).copied()
+        self.ids.get(self.resolved.get(m)?.get(spec)?).copied()
     }
 
     /// What the name `name` refers to in module `m` (`free`: a global's, the inject entries').
@@ -498,10 +497,9 @@ fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
 }
 
 /// The struct classes and the predictions of the bundle (see the module comment): `infos` are the
-/// modules' collected types, by module id; `inject` the inject entries; `exists` whether a path
-/// is a file of the bundle's.
-pub fn resolve(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types, exists: &dyn Fn(&str) -> bool) -> Structs {
-    let r = Resolver::of(graph, infos, inject, exists);
+/// modules' collected types, by module id; `inject` the inject entries.
+pub fn resolve(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types) -> Structs {
+    let r = Resolver::of(graph, infos, inject);
     let marker = |name: &str| (!name.is_empty()).then(|| inject.iter().find_map(|i| r.export(*i, name, 0))).flatten();
     let (struct_marker, f64_marker, i32_marker) = (marker(&names.struct_name), marker(&names.f64), marker(&names.i32));
     let mut out = Structs::default();
@@ -713,8 +711,8 @@ impl Resolver<'_> {
 
 /// The declarations the inliner reads ([`Declared`]), resolved across the modules as [`resolve`]
 /// resolves the struct classes.
-pub fn declared(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types, exists: &dyn Fn(&str) -> bool) -> Declared {
-    let r = Resolver::of(graph, infos, inject, exists);
+pub fn declared(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types) -> Declared {
+    let r = Resolver::of(graph, infos, inject);
     let marker = |name: &str| (!name.is_empty()).then(|| inject.iter().find_map(|i| r.export(*i, name, 0))).flatten();
     let (f64_marker, i32_marker) = (marker(&names.f64), marker(&names.i32));
     let shared_marker = marker(&names.shared);
@@ -869,9 +867,8 @@ pub fn present(module: &Module, types: &crate::types::Types) -> (usize, usize, u
 /// with (the modules' paths and types), so the pass may hold it while it changes the modules.
 #[derive(Default)]
 pub struct Typing {
-    paths: Vec<String>,
+    resolved: Vec<HashMap<String, String>>,
     ids: HashMap<String, usize>,
-    files: HashSet<String>,
     inject: Vec<usize>,
     infos: Vec<ModuleTypes>,
     bindings: HashMap<BytePos, (usize, usize)>,
@@ -897,12 +894,11 @@ pub struct Members {
 
 impl Typing {
     /// The table of `graph` (its `type_info`, which it takes).
-    pub fn take(graph: &mut ModuleGraph, inject: &[usize], files: HashSet<String>) -> Typing {
+    pub fn take(graph: &mut ModuleGraph, inject: &[usize]) -> Typing {
         let infos = std::mem::take(&mut graph.type_info);
         let mut t = Typing {
-            paths: graph.modules.iter().map(|m| m.path.clone()).collect(),
+            resolved: graph.modules.iter().map(|m| m.resolved.clone()).collect(),
             ids: graph.path_to_id.clone(),
-            files,
             inject: inject.to_vec(),
             infos,
             bindings: HashMap::new(),
@@ -924,8 +920,7 @@ impl Typing {
     }
 
     fn with<R>(&self, f: impl FnOnce(&Resolver) -> R) -> R {
-        let exists = |p: &str| self.files.contains(p);
-        let r = Resolver { paths: self.paths.iter().map(|p| p.as_str()).collect(), ids: &self.ids, infos: &self.infos, inject: &self.inject, exists: &exists };
+        let r = Resolver { resolved: self.resolved.iter().collect(), ids: &self.ids, infos: &self.infos, inject: &self.inject };
         f(&r)
     }
 

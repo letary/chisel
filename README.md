@@ -326,11 +326,36 @@ echo '{"files":{"/main.ts":"..."},"entry":"/main.ts","inject":["/inject.ts"],"mi
 ```
 
 Input: `{ files: {path→source}, entry, inject: [paths], format: "esm"|"iife", minify, fuse, values, define,
-assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Output: `{ code, map?, diagnostics, error? }`.
+assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime, resolved }`. Output: `{ code, map?, diagnostics, error?, errors?, warnings? }`.
+From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Hooks::default())`.
 
+- `resolved` — the imports a client resolves itself: `{ "<importer>": { "<specifier>": "<key>" } }`,
+  the importer and the target by their keys in `files`, the specifier as written (`"lodash-es"`,
+  `"./util"` naming `/src/util.mts`). An import the table does not name is resolved by chisel's
+  rules: a relative or absolute path in the map, the path itself, then with `.ts`, `.js`,
+  `/index.ts`; a bare specifier is an error. From Rust the same is a function,
+  `Hooks::resolve: Fn(importer, specifier) -> Resolved` (`File(key)`, `Default` for chisel's rules,
+  `Error(message)`, which fails the build at the import), asked once for each specifier a module
+  writes, a type-only import's too (the struct classes' types follow those). The specifiers stay
+  as written, so every place chisel reports is the module's own line and column. A module the
+  host provides (a runner's built-in `"tsun"`) is a file the client puts in the map, whose source
+  reads what the host gives it, and the resolver names its key: the bundle is one script with no
+  imports, so there is no external module to leave for later. An inject entry is a key of the map
+  like any other, its own imports resolved the same way. `Hooks::load: Fn(key) -> Option<text>`
+  (Rust) reads the modules as the bundle needs them: a key the map does not have (the entry's, a
+  key the resolver names, a path chisel's rules try) is asked of it once, so a client hands over the
+  entry alone and never parses a module itself.
 - `inject` — every export of these entries becomes an ambient global (esbuild `inject:` semantics).
 - `define` — compile-time global substitutions (numeric, e.g. `DEG2RAD` → `0.0174…`).
-- `assets` — `path → URL` map for `asset('./x')` / `import x from './x.png'`.
+- `assets` — `path → URL` map for `asset('./x')` / `import x from './x.png'`: an import of a path the
+  map of files does not have (any extension but code's), and the asset macro (the vocabulary's
+  `assets.macro`) whether or not it has it.
+- **JSON modules**: `import data from "./data.json"`, where `files` has `/data.json` and its text is
+  JSON, is the value `JSON.parse` gives (as ES's JSON modules: the default export alone, a
+  `__proto__` key an own property), written into the bundle as a literal (tree-shaken like any
+  binding). A `.json` key whose text is a module (a client that translated its JSON, `export
+  default { … }`, as the LeCodes SDK does) is that module; text that is neither is JSON's error at
+  its place.
 - `sourcemap` — emit a v3 map in `Output.map` (`sources` are the original module paths).
 - `keep` — instance-method names the **host calls by name** (no in-bundle caller, so DCE can't see
   them). Kept on any *reached* class that defines them. An entry ending in `*` is a prefix, so
@@ -342,7 +367,7 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Out
   (``UIText("Total: ", `${t.value} ₽`)`` → `UIText("Total: ", () => …)`, a reactive run), and a
   signal-reading template child of a container becomes a reactive text
   (``UIColumn(`${n.value} items`)`` → `UIColumn(UIText(() => …))`). Keys on free references to the
-  injected globals, so SDK-internal code is inert. Off by default.
+  injected globals, so SDK-internal code is inert. Off by default; needs the SDK's `vocab`.
 - `flatten_ui` — two rewrites over UI factory calls. (1) Splice literal array arguments into
   variadic arguments (`UIColumn([a, b])` → `UIColumn(a, b)`; the SDK runtime flattens array args
   one level anyway — drops an array allocation per call site). Guards: spreads, holes, nested
@@ -357,34 +382,39 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Out
   too — a lone literal closure `UIColumn(() => […])` becomes `__UIColumn(() => […])` (the Element
   constructor branches on `typeof`), composing with `reactive_ui`'s `__uiMap` memoization on the
   same call. Anything unproven falls back to the normal call. Requires an SDK with variadic
-  factory dispatch + `__UI*` raw builders. Off by default.
-- `vocab` — the SDK's **vocabulary manifest**: every SDK name the passes key on. The passes are
+  factory dispatch + `__UI*` raw builders. Off by default; needs the SDK's `vocab`.
+- `vocab` — the SDK's **vocabulary manifest**: every SDK name a pass keys on. Some passes are
   algorithms over SDK-shaped code; the names they look for (the UI factories and their raw
   builders, the builder methods that keep a chain a node, the signal factories and `.value`, the
   date names and the methods the fusion lowers, the native owners' hooks and list, the asset
-  macro, the number types and the struct marker, `comptime`) belong to the SDK, which declares them in one
-  object and passes it here.
-  With `vocab`, its entries **replace** the built-in ones (a list is never merged); without, the
-  built-in defaults apply (the schema-1 manifest, the fallback for an older SDK). Shape and docs:
-  [`crates/chisel-core/src/vocab.rs`](crates/chisel-core/src/vocab.rs); the LeCodes SDK's manifest
-  (`sdk/src/chisel.ts`) is copied to [`fixtures/vocab.json`](fixtures/vocab.json), which the pass
-  tests run on. Groups: `ui`, `signals`, `fusion` (`date`; schema 1: `vec3`; schemas 1 and 2:
-  `curve`, read and ignored), `compWrite` (the native owners; schema 3: `read`, the read hook,
-  and `write` / `op` read and ignored), `assets`, `types` (schema 2: the declared number types and
-  their gates, below, and the struct marker; schema 3: `shared`), `comptime` (schema 3: the marker
-  function and its emit symbol's name). Role maps (`fusion.date.methods`) name the SDK method each lowering mirrors
-  — the lowering itself stays in chisel. The math types have none: they are struct
-  classes, whose methods chisel reads from their source, so schema 2 needs no `fusion.vec3`. A
-  manifest that names one (schema 1's role map of the old Vec3 fusion, or a schema-2 manifest
-  written before the group was dropped) has its `class` taken as a struct class by the inliner, so
-  an SDK published before the marker keeps its chains fused; its other fields are read and ignored.
-  `schema` is the manifest's contract version: a **newer** schema than this chisel implements is a
-  hard error (upgrade chisel); a group, field or role a manifest omits takes its default (how an
-  older schema stays readable — a role is switched off by mapping it to `""`, not by omitting it);
-  an unknown field is an error. So an SDK rename is a manifest edit, and a chisel release is needed
-  only when a pass's algorithm changes or the schema grows. Not vocabulary (stays in chisel): JS
-  builtins, chisel's own `__chisel_*` names, the helpers' calling conventions, and the values a
-  mirrored method body interprets (date units, default arguments).
+  macro) belong to the SDK, which declares them in one object and passes it here. Its entries
+  **replace** the defaults (a list is never merged), and **without a manifest none of those passes
+  keys on any name**: a program's own `date`, `asset`, `UIText`, `Vec3` or `static _comps` is the
+  plain code it is (`reactive_ui` / `flatten_ui` asked for without a manifest are an error: such a
+  request is an SDK's that predates the manifest, which would be bundled without its native
+  owners' component writes). chisel's own names are on by default as spelled, `types` (`f64`,
+  `i32`, `Struct`, `Shared`) and `comptime` (`comptime`, its `emit`), because each keys only on what
+  a program opts into: a global type declared outside the bundle (a free type name; a module's
+  own type of that name is not one) or an inject entry's export. A client that declares them (a
+  prelude of `f64`, `Struct`, `comptime`) passes nothing; a manifest may rename them or switch one
+  off with `""`. Shape and docs: [`crates/chisel-core/src/vocab.rs`](crates/chisel-core/src/vocab.rs);
+  the LeCodes SDK's manifest (`sdk/src/chisel.ts`) is copied to
+  [`fixtures/vocab.json`](fixtures/vocab.json), which the pass tests run on. Groups: `ui`,
+  `signals`, `fusion` (`date`), `compWrite` (the native owners: `hook`, `read`, `list`, `axes`),
+  `assets`, `types` (the declared number types and their gates, below, the struct marker,
+  `shared`), `comptime` (the marker function and its emit symbol's name). Role maps
+  (`fusion.date.methods`) name the SDK method each lowering mirrors — the lowering itself stays in
+  chisel. The math types have none: they are struct classes, whose methods chisel reads from their
+  source. `schema` is the manifest's contract version: a **newer** schema than this chisel
+  implements is a hard error (upgrade chisel), and so is one older than the oldest it reads (3:
+  schemas 1 and 2 named the Vec3 and curve fusions and the component-write helpers, which are
+  gone; upgrade the SDK); a group, field or role a manifest omits takes its default, off for the
+  SDK's groups (how a manifest written before a group existed stays readable — a role is
+  switched off by mapping it to `""`); an unknown field is an error. So an SDK rename is a
+  manifest edit, and a chisel release is needed only when a pass's algorithm changes or the schema
+  grows. Not vocabulary (stays in chisel): JS builtins, chisel's own `__chisel_*` names, the
+  helpers' calling conventions, and the values a mirrored method body interprets (date units,
+  default arguments).
 - `scan: true` — no bundling: parse every JS/TS module in `files` (`.d.ts` skipped) and return
   `Output.scan = { path: { imports: [resolved paths], hasExports } }` — the dependency facts entry
   detection needs before an entry is known. `entry` is not required in this mode; per-file parse
@@ -395,6 +425,15 @@ assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime }`. Out
   chisel with the engine; the wrappers go either way.
 - `diagnostics` — non-fatal build-time findings, `path:line:col: message` (a `comptime` value too
   large for its call, an evaluator that could not run).
+- `error` — the failure, one message a line, each `path:line:col: message` where it has a place: a
+  syntax error (SWC's message), an import that does not resolve (at its specifier), a name a
+  module does not export (`/m.ts has no export "x"`, at the import) or re-exports that lead back to
+  themselves, an asset not found, the declared types' check, code from text, a top-level `await`
+  outside the entry module.
+  The path is the module's key in `files`, the line and the column are 1-based, of the module as
+  written, the column in characters (a tab is one). `errors` and `warnings` are `error` and
+  `diagnostics` structured: `{ path?, line?, col?, message }` each (`chisel_core::Problem`; no
+  place for a message of the build as a whole), absent when empty.
 - `CHISEL_COMPTIME_LOG` (environment, `1` for stderr, else a file to append to): each `comptime`
   call, folded (and its value's length) or kept and why, and the evaluations' count and time.
 - `CHISEL_INLINE_LOG` (environment, `1` for stderr, else a file to append to): what the inliner did
@@ -431,6 +470,37 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
   core, not its statics.
 - **Identity unification** rewrites each `import`-local and injected global to its origin binding's
   `(name, SyntaxContext)`, so all references to a logical binding share one identity.
+- **Namespaces** (`import * as ns`, `export * as ns from`, an import of either, an inject entry's):
+  `ns.name` and `ns["name"]` (`ns.sub.name` through nested ones) are the binding the name
+  resolves to, like a named import, so the tree-shaking, the inliner and `comptime` see through
+  them and an export no name reads is dropped. Any other use of `ns` (a value passed on or
+  stored, a computed member, `Object.keys(ns)`, a write) is the module's namespace object, one for
+  the bundle, emitted before every module (a cycle may use it before its module has run): a
+  frozen object of null prototype with a getter for each export, so its bindings are live and a
+  read before its module has run throws as ES's does, its keys sorted by their UTF-16 code units,
+  `Symbol.toStringTag` `"Module"` (not enumerable), and every export of the module and of its
+  `export *` sources (their `default` not) kept. `export * from` passes on every name but
+  `default`. What differs from ES: `ns.f()` calls `f` with `this` undefined (as esbuild and
+  Rollup do), not the namespace; the object's properties are accessors where ES has writable data
+  properties whose writes fail, so `Object.getOwnPropertyDescriptor(ns, "x")` shows a `get` and
+  `Object.isFrozen(ns)` is true (in both a write throws in strict code, and is ignored in a sloppy
+  script); two `export *` sources of one name are no ambiguity, the first one wins; a type written
+  through a namespace (`ns.Vec3` as a type) is not followed for the struct classes and hints.
+- **Top-level `await`** in the entry module: the bundle is one script, so the entry's code (what
+  ships of it) is the body of an async function the bundle calls, `(async () => { … })();`, after
+  every other module's code: what ES does with a module nothing imports, which runs last and to its
+  first `await` at once. Its declarations are the function's (a `var` of the entry is no global of
+  a script), chisel's own helpers stay at the top level. A rejection it does not catch is the
+  promise's, unhandled (ES: the module's evaluation fails; a host reports both). A top-level
+  `await` in any other module is an error at its place (its importers would have to wait for it,
+  which one script cannot), and so is a module that imports the entry that awaits (a cycle through
+  it: the entry's bindings are the function's).
+- **Module order** is not ES's: a module's code comes after the code of the modules whose
+  bindings it reads, and modules that read nothing of each other come in an order of chisel's
+  own. A module imported only for its side effects (`import "./setup"`) can run after its importer,
+  and in a cycle the module ES runs first may run second (a read of a binding before its module
+  has run then gives its value where ES throws, or the other way round). A program that needs an
+  order says it with a reference (`import { ready } from "./setup"`, read at the top level).
 - **Member-aware reachability** splits each class into a *core* unit, one unit per *static method*, and
   one per *instance method*. Statics are pulled by `Class.name`; instance methods by name presence
   (`.name(...)` anywhere reachable; a dynamic `obj[expr]` call keeps all — a numeric index `v[0]` does

@@ -36,9 +36,15 @@ fn as_str(a: &swc_core::atoms::Wtf8Atom) -> &str {
     a.as_str().unwrap_or("")
 }
 
+/// The facts of every module of `files`, each import resolved by chisel's rules.
 pub fn scan(files: &HashMap<String, String>) -> HashMap<String, ScanModule> {
+    scan_with(files, &resolve::Resolver::new(files, None, None))
+}
+
+/// The facts of every module of `files`, each import resolved by `resolver` (the client's
+/// resolver, else chisel's rules).
+pub fn scan_with(files: &HashMap<String, String>, resolver: &resolve::Resolver) -> HashMap<String, ScanModule> {
     let cm = parse::source_map();
-    let exists = |p: &str| files.contains_key(p);
     let mut out = HashMap::new();
 
     for (path, src) in files {
@@ -55,8 +61,8 @@ pub fn scan(files: &HashMap<String, String>) -> HashMap<String, ScanModule> {
 
         let mut imports: Vec<String> = Vec::new();
         let mut has_exports = false;
-        let mut add = |imports: &mut Vec<String>, spec: &str| {
-            if let Ok(target) = resolve::resolve(&exists, path, spec) {
+        let add = |imports: &mut Vec<String>, spec: &str| {
+            if let Ok(target) = resolver.resolve(path, spec) {
                 if is_code(&target) && !imports.contains(&target) {
                     imports.push(target);
                 }

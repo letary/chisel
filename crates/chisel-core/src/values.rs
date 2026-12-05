@@ -794,7 +794,7 @@ pub struct Outcome {
 
 // ---- building the model ----------------------------------------------------------------------------
 
-fn build_model(graph: &mut ModuleGraph, vocab: &CompWrite, legacy: Option<&Key>, ships: &dyn Fn(&Key) -> bool, diagnostics: &mut Vec<String>, errors: &mut Vec<String>) -> Model {
+fn build_model(graph: &mut ModuleGraph, vocab: &CompWrite, ships: &dyn Fn(&Key) -> bool, diagnostics: &mut Vec<String>, errors: &mut Vec<String>) -> Model {
     let mut classes = HashMap::new();
     let mut class_by_key = HashMap::new();
     for (mid, m) in graph.modules.iter().enumerate() {
@@ -859,7 +859,7 @@ fn build_model(graph: &mut ModuleGraph, vocab: &CompWrite, legacy: Option<&Key>,
         }
         Some(out)
     }
-    let rebuild = crate::inline::rebuildable(graph, legacy.cloned());
+    let rebuild = crate::inline::rebuildable(graph);
     let mut vtypes: HashMap<BytePos, VType> = HashMap::new();
     let mut vt_by_key = HashMap::new();
     let positions: Vec<BytePos> = cand.keys().copied().collect();
@@ -2004,7 +2004,7 @@ impl Rw<'_, '_, '_> {
             return self.path.clone();
         }
         let loc = self.gen.cm.lookup_char_pos(pos);
-        format!("{}:{}:{}", self.path, loc.line, loc.col_display + 1)
+        format!("{}:{}:{}", self.path, loc.line, loc.col.0 + 1)
     }
 
     fn known(&mut self, what: &'static str) {
@@ -2796,11 +2796,11 @@ impl VisitMut for Xf<'_, '_, '_, '_> {
 
 /// Runs the pass over every module of `graph` (after the linker's identities are unified, before
 /// `comptime`, the struct inliner and tree-shaking): `entry` is the entry module (where chisel's
-/// helpers go), `legacy` schema 1's Vec3 class. An error of the build (an owned field that cannot
-/// be initialised, a subclass that redeclares an owned field otherwise) is `Err`.
-pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, legacy: Option<Key>, cm: &Lrc<SourceMap>, ships: &dyn Fn(&Key) -> bool, diagnostics: &mut Vec<String>) -> anyhow::Result<Outcome> {
+/// helpers go). An error of the build (an owned field that cannot be initialised, a subclass that
+/// redeclares an owned field otherwise) is `Err`.
+pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<SourceMap>, ships: &dyn Fn(&Key) -> bool, diagnostics: &mut Vec<String>) -> anyhow::Result<Outcome> {
     let mut errors = Vec::new();
-    let model = build_model(graph, vocab, legacy.as_ref(), ships, diagnostics, &mut errors);
+    let model = build_model(graph, vocab, ships, diagnostics, &mut errors);
     let mut out = Outcome::default();
     let any_hook = model.classes.values().any(|a| a.hook);
     if model.owned.is_empty() && !any_hook {
@@ -3405,7 +3405,7 @@ fn report(graph: &ModuleGraph, cm: &Lrc<SourceMap>, know: Know) -> String {
     for s in &sites {
         let loc = if s.at.is_dummy() { graph.modules[s.module].path.clone() } else {
             let l = cm.lookup_char_pos(s.at);
-            format!("{}:{}:{}", graph.modules[s.module].path, l.line, l.col_display + 1)
+            format!("{}:{}:{}", graph.modules[s.module].path, l.line, l.col.0 + 1)
         };
         out += &format!("{}\t{}\t{}\t{}\n", s.kind, if s.known { "known" } else { "by-name" }, loc, s.what);
         let c = counts.entry(s.kind).or_default();

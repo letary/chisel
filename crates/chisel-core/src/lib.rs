@@ -102,11 +102,12 @@ pub struct Input {
     #[serde(default)]
     pub flatten_ui: bool,
     /// The SDK's vocabulary manifest — every SDK name the passes key on (UI factories and builder
-    /// methods, signal factories, the date names, `comptime`, the struct marker, the component-write helpers, the
-    /// asset macro). When present, its entries replace the built-in ones (a group or field it omits
-    /// takes the default — how an older schema stays readable); absent, the built-in defaults (an
-    /// SDK older than the manifest). A manifest with a newer `schema` than this chisel implements is
-    /// a hard error. Shape and rules: [`vocab::Vocab`].
+    /// methods, signal factories, the date names, the native owners' hooks, the asset macro) and
+    /// chisel's own names it may rename (`f64` / `i32`, the struct marker, `Shared`, `comptime`).
+    /// A group or field it omits takes the default, and absent, the defaults: no SDK's name (those
+    /// passes key on nothing) and chisel's own names as spelled. A manifest of a schema this chisel
+    /// does not read is a hard error; `reactive_ui` / `flatten_ui` without one too. Shape and
+    /// rules: [`vocab::Vocab`].
     #[serde(default)]
     pub vocab: Option<serde_json::Value>,
     /// What a run-time string selects in the SDK: the name tables whose members are kept by string
@@ -125,6 +126,32 @@ fn on() -> bool {
     true
 }
 
+impl Default for Input {
+    /// A bundle of nothing yet, with every option at its default (as the JSON protocol's are when a
+    /// request leaves them out): `Input { files, entry, ..Default::default() }`.
+    fn default() -> Input {
+        Input {
+            files: HashMap::new(),
+            entry: String::new(),
+            scan: false,
+            inject: Vec::new(),
+            format: Format::default(),
+            minify: false,
+            fuse: false,
+            values: true,
+            assets: HashMap::new(),
+            define: HashMap::new(),
+            sourcemap: false,
+            keep: Vec::new(),
+            reactive_ui: false,
+            flatten_ui: false,
+            vocab: None,
+            names: None,
+            comptime: comptime::Options::default(),
+        }
+    }
+}
+
 /// Bundler output. `error` is `Some` on a hard failure (and `code` is empty).
 #[derive(Debug, Serialize, Default)]
 pub struct Output {
@@ -132,17 +159,73 @@ pub struct Output {
     /// Source map JSON (present only when `Input.sourcemap` was set).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map: Option<String>,
+    /// The build's findings that are no error, each `path:line:col: message` where it has a place.
     pub diagnostics: Vec<String>,
+    /// The failure: its messages one a line, each `path:line:col: message` where it has a place.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `error`'s messages, structured ([`Problem`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<Problem>,
+    /// `diagnostics`, structured.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Problem>,
     /// Scan-mode result (`Input.scan`): path → imports/hasExports per JS/TS module.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan: Option<HashMap<String, scan::ScanModule>>,
 }
 
+/// A message of the build, structured: where it is (a module's key in the file map, the line and
+/// the column of the module as written, both 1-based, the column in characters as an editor shows
+/// them) and what it says. A message of the build as a whole has no place.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Problem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
+    pub message: String,
+}
+
+/// The messages of `text` (chisel's, the back end's: one a line, `path:line:col: message` where it
+/// has a place, the path one of `paths`, the files' keys), structured. An indented line that names
+/// no place goes on the message before it (a stack under a message); any other is a message with
+/// no place.
+pub fn problems<'p>(text: &str, paths: impl IntoIterator<Item = &'p str>) -> Vec<Problem> {
+    let mut paths: Vec<&str> = paths.into_iter().collect();
+    paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    let place = |line: &str| -> Option<Problem> {
+        paths.iter().find_map(|p| {
+            let rest = line.strip_prefix(p)?.strip_prefix(':')?;
+            let (l, rest) = rest.split_once(':')?;
+            let (c, message) = rest.split_once(':')?;
+            Some(Problem { path: Some(p.to_string()), line: Some(l.parse().ok()?), col: Some(c.parse().ok()?), message: message.trim_start().to_string() })
+        })
+    };
+    let mut out: Vec<Problem> = Vec::new();
+    for line in text.lines() {
+        match place(line) {
+            Some(p) => out.push(p),
+            None if line.trim().is_empty() => {}
+            None => match out.last_mut() {
+                Some(last) if line.starts_with(char::is_whitespace) => {
+                    last.message.push('\n');
+                    last.message.push_str(line);
+                }
+                _ => out.push(Problem { path: None, line: None, col: None, message: line.to_string() }),
+            },
+        }
+    }
+    out
+}
+
 /// The bundle as a tree, for a back end that compiles it in place of its text ([`Hooks::tree`]):
 /// what the printer prints, after the minifier; for a bundle with declared number types, a
-/// minification of its own that keeps their functions' calls ([`types`], `emit.rs`).
+/// minification of its own that keeps their functions' calls ([`types`], `emit.rs`). References
+/// only: a back end may hand it on and keep it.
+#[derive(Clone, Copy)]
 pub struct Tree<'a> {
     /// The program: the linked modules' statements, minified when `Input.minify` is. The text of
     /// `Format::Iife` wraps these in `(()=>{…})();`, which changes nothing a script observes: the
@@ -163,6 +246,16 @@ pub struct Tree<'a> {
 /// errors it returns (`path:line:col: message`) fail the build.
 pub type Check<'a> = &'a dyn Fn(&types::Checks) -> Vec<String>;
 
+/// A client's resolver ([`Hooks::resolve`]): `(importer, specifier)`, the key of the importing
+/// module in `Input.files` and the specifier as written, to the module it names.
+pub type Resolve<'a> = &'a dyn Fn(&str, &str) -> resolve::Resolved;
+
+/// A client's loader ([`Hooks::load`]): the text of the file under a key `Input.files` does not
+/// have, or `None` when there is none.
+pub type Load<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+pub use resolve::Resolved;
+
 /// What a back end hooks into a bundle ([`bundle`]); `Hooks::default()` hooks nothing, a plain
 /// bundle.
 #[derive(Default)]
@@ -178,33 +271,64 @@ pub struct Hooks<'a> {
     /// gives each expression's value as data. Without it nothing is evaluated at build, and the
     /// program is the same, computed at run time.
     pub comptime: Option<comptime::Evaluate<'a>>,
+    /// The client's resolver: asked once for each specifier a module writes (the imports and
+    /// re-exports of values and of types; the scan's too), with the importer's key in the file
+    /// map. [`Resolved::File`] names the module by its key (which the map must have),
+    /// [`Resolved::Default`] leaves the import to chisel's own rules (a relative or absolute path
+    /// in the map, `.ts` / `.js` / `/index.ts` tried after it; an asset), [`Resolved::Error`]
+    /// fails the build at the import with the client's message. Without it, chisel's rules alone,
+    /// and a bare specifier is an error.
+    pub resolve: Option<Resolve<'a>>,
+    /// The client's loader: asked, once, for the text of a file the map (`Input.files`) does not
+    /// have, the entry's, an inject entry's, a key the resolver named or chisel's rules try, so a
+    /// client hands over the entry alone and the bundle reads what it imports. A key it gives no
+    /// text for is no file.
+    pub load: Option<Load<'a>>,
 }
 
 /// Bundle a project, with what a back end hooks in (`Hooks::default()`: nothing). Never panics on
 /// user error — failures surface in `Output::error`.
 pub fn bundle(input: Input, hooks: Hooks) -> Output {
+    let resolver = resolve::Resolver::new(&input.files, hooks.resolve, hooks.load);
     if input.scan {
-        return Output { scan: Some(scan::scan(&input.files)), ..Default::default() };
+        return Output { scan: Some(scan::scan_with(&input.files, &resolver)), ..Default::default() };
     }
-    match bundle_inner(&input, hooks.check, hooks.tree, hooks.comptime) {
-        Ok((code, map, diagnostics)) => Output { code, map, diagnostics, ..Default::default() },
-        Err(e) => Output { error: Some(format!("{e:#}")), ..Default::default() },
+    let result = bundle_inner(&input, &resolver, hooks.check, hooks.tree, hooks.comptime);
+    let keys = resolver.keys();
+    let paths = || keys.iter().map(String::as_str);
+    match result {
+        Ok((code, map, diagnostics)) => {
+            let warnings = diagnostics.iter().flat_map(|d| problems(d, paths())).collect();
+            Output { code, map, diagnostics, warnings, ..Default::default() }
+        }
+        Err(e) => {
+            let error = format!("{e:#}");
+            Output { errors: problems(&error, paths()), error: Some(error), ..Default::default() }
+        }
     }
 }
 
 /// `(code, source map, diagnostics)`. Diagnostics are non-fatal build-time findings (a value of a
 /// `comptime` call too large to write, an evaluator that could not run) — `path:line:col: message`.
-fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>, evaluate: Option<comptime::Evaluate>) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
-    if !input.files.contains_key(&input.entry) {
+fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>, evaluate: Option<comptime::Evaluate>) -> anyhow::Result<(String, Option<String>, Vec<String>)> {
+    if !resolver.has(&input.entry) {
         anyhow::bail!("Entrypoint not found: {}", input.entry);
     }
     for ij in &input.inject {
-        if !input.files.contains_key(ij) {
+        if !resolver.has(ij) {
             anyhow::bail!("Inject entry not found: {ij}");
         }
     }
 
     let vocab = vocab::Vocab::from_input(input.vocab.as_ref())?;
+    // The UI rewrites key on an SDK's names alone: asked for with no manifest to name them, the
+    // request is an SDK's that predates the manifest, which the defaults (no SDK's names) would
+    // bundle without its native owners' component writes.
+    if input.vocab.is_none() && (input.reactive_ui || input.flatten_ui) {
+        anyhow::bail!(
+            "`reactive_ui` and `flatten_ui` rewrite an SDK's UI calls by the names of its vocabulary manifest (`vocab`), and the request has none: pass the SDK's manifest (an SDK that predates the manifest is to be upgraded)"
+        );
+    }
     let cm = parse::source_map();
 
     // The whole graph build + link runs inside one GLOBALS scope so every module's marks/contexts
@@ -213,17 +337,17 @@ fn bundle_inner(input: &Input, check: Option<Check>, back_end: Option<&mut dyn F
         let mut entries = vec![input.entry.clone()];
         entries.extend(input.inject.iter().cloned());
 
-        let mut g = graph::build(&cm, &input.files, &entries, &input.assets, &input.define, input.reactive_ui, input.flatten_ui, &vocab)?;
+        let mut g = graph::build(&cm, resolver, &entries, &input.assets, &input.define, input.reactive_ui, input.flatten_ui, &vocab)?;
         let entry_id = g.path_to_id[&input.entry];
         let inject_ids: Vec<usize> = input.inject.iter().map(|p| g.path_to_id[p]).collect();
         // The declared number types: the gates are the inject entries' functions; the modules as
         // parsed are checked before the linker merges them.
         g.types.gates = types::gates(&g, &inject_ids, &vocab.types);
         // The struct classes and the predictions, resolved across the modules.
-        let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
+        let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types);
         // What the inliner trusts of the declarations (`inline.rs`).
-        g.declared = structs::declared(&g, &g.type_info, &inject_ids, &vocab.types, &|p: &str| input.files.contains_key(p));
-        g.typing = Some(structs::Typing::take(&mut g, &inject_ids, input.files.keys().cloned().collect()));
+        g.declared = structs::declared(&g, &g.type_info, &inject_ids, &vocab.types);
+        g.typing = Some(structs::Typing::take(&mut g, &inject_ids));
         (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
         (g.types.hints, g.types.hint_results, g.types.fields) = (s.hints, s.hint_results, s.fields);
         for (at, n) in s.numbers {
