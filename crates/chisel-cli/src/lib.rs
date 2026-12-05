@@ -34,6 +34,13 @@
 //! `/index.ts` tried after it):
 //!   stdin : { "files": { … }, "entry": "/main.ts", "resolved": { "/main.ts": { "lodash-es": "/node_modules/lodash-es/lodash.js" } } }
 //!
+//! Host imports (`chisel_core::host`): the request's `host` names the bridges a module imports from
+//! (`import { setPosition } from "host:gl"`) and, with `compat`, reads a member of a bridge's
+//! global (`_creator.setPosition`) as its import; the answer's `host` says what the bundle uses of
+//! each bridge:
+//!   stdin : { …, "host": { "compat": true, "bridges": { "gl": { "global": "_creator", "min": 1, "members": { "setPosition": {} } } } } }
+//!   stdout: { "code": "…", …, "host": { "gl": { "imports": ["setPosition"] } } }
+//!
 //! Messages: `error` (the failure: every error the build finds, in the module graph's order, at
 //! most 50 and then `and <n> more errors`) and `diagnostics` (what is no error) are text, one
 //! message a line, `path:line:col: message` where it has a place (the path a key of `files`, the

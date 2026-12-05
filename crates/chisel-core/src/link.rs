@@ -1062,6 +1062,13 @@ pub fn link(
         graph.modules[t].module.body.push(item);
     }
 
+    // --- the host imports' presence tests a level decides (`host.rs`): every reference of a member
+    // is its binding's identity now, an import's, a re-export's or a read of a global's alike. ---
+    crate::host::fold(graph);
+    if std::env::var_os("CHISEL_HOST_LOG").is_some() && graph.host.as_ref().is_some_and(|h| h.table.compat) {
+        crate::host::scan_all(cm, graph);
+    }
+
     // --- owned values (`values.rs`): a field declared with a struct class's type is its object's
     // value, written through the owner; after the identities are unified (a `new C` names its
     // class's binding), before `comptime` (which evaluates the program as it runs) and the
@@ -1136,7 +1143,7 @@ pub fn link(
         }
     }
 
-    let Shaken { body, reached, order } = shake_in(graph, &user, Vec::new(), keep, names, &comp_live, true, graph.awaits);
+    let Shaken { mut body, reached, order } = shake_in(graph, &user, Vec::new(), keep, names, &comp_live, true, graph.awaits);
     graph.order = order;
 
     // `CHISEL_INLINE_LOG`: what the inliner did to the code that ships (`1`: on stderr, else the file
@@ -1157,13 +1164,34 @@ pub fn link(
     let unresolved: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
     crate::text_code::check(cm, &body, &unresolved)?;
 
+    // The host imports that ship: the bundle's import declarations, at its top; what still reads a
+    // bridge's global, a warning at its place in the compatibility mode (`host.rs`).
+    if let Some(l) = graph.host.as_mut() {
+        let warn = l.table.compat;
+        crate::host::scan(cm, &body, &unresolved, l, warn);
+        crate::host::hoist(&mut body, l);
+        diagnostics.extend(l.warnings.iter().cloned());
+        if let Some(log) = std::env::var_os("CHISEL_HOST_LOG") {
+            let text = l.report();
+            if log == "1" {
+                eprint!("{text}");
+            } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = std::io::Write::write_all(&mut f, text.as_bytes());
+            }
+        }
+    }
+
     let mut merged = Module { span: DUMMY_SP, body, shebang: None };
     let mut program = Program::Module(std::mem::take(&mut merged));
     program.mutate(hygiene());
-    Ok(match program {
+    let mut module = match program {
         Program::Module(m) => m,
         Program::Script(_) => unreachable!(),
-    })
+    };
+    if let Some(l) = &graph.host {
+        crate::host::unmark(&mut module, l);
+    }
+    Ok(module)
 }
 
 /// The linker's tree-shaking as `comptime.rs` asks it: what ships of the bundle as it stands

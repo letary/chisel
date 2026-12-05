@@ -115,7 +115,18 @@ pub fn bytecode(tree: Tree) -> Result<Vec<u8>, String> {
 /// [`bytecode`] with the engine's options: `Options { debug: false }` writes the file without its
 /// debug section.
 pub fn bytecode_with(tree: Tree, options: &Options) -> Result<Vec<u8>, String> {
-    let (bytes, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &table(tree.types), options).map_err(|e| e.to_string())?;
+    // The engine this crate pins has no import table: a bundle's host imports reach it lowered, as
+    // the text has them (`chisel_core::host::lower`: each read once from its bridge's global).
+    let lowered;
+    let module = if tree.host.is_empty() {
+        tree.module
+    } else {
+        let mut m = tree.module.clone();
+        chisel_core::host::lower(&mut m, &chisel_core::host::globals_of(tree.host), true);
+        lowered = m;
+        &lowered
+    };
+    let (bytes, used) = engine::bytecode_tree(module, tree.cm, tree.names, &table(tree.types), options).map_err(|e| e.to_string())?;
     // `CHISEL_TYPES_LOG=1`: the report on stderr; any other value is a file it is appended to.
     if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG").filter(|_| tree.types.declared()) {
         let text = report(&tree, &used);
@@ -216,7 +227,7 @@ mod tests {
     fn input(files: &[(&str, &str)], minify: bool) -> Input {
         let files = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
         let inject = if files.contains_key("/sdk/inject.ts") { vec!["/sdk/inject.ts".to_string()] } else { vec![] };
-        Input { files, entry: "/main.ts".into(), scan: false, inject, format: Format::Esm, minify, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: None, names: None, comptime: Default::default() }
+        Input { files, entry: "/main.ts".into(), scan: false, inject, format: Format::Esm, minify, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: None, names: None, comptime: Default::default(), host: None }
     }
 
     /// The bundle of `files` (minified, as a build ships it) and what `compile` makes of its tree.
@@ -514,6 +525,28 @@ const ps: V[] = [new V(1, 2), new V(3, 4).scaled(0.5)];\nconsole.log(spread(ps, 
         assert!(used.converting_reads >= 4, "{used:?}");
         let (plain, _) = build(&files, |_| ());
         assert_eq!(out.code, plain);
+    }
+
+    /// A bundle with host imports (here through the compatibility mode) compiles: the engine this
+    /// crate pins gets them lowered, read once from the bridges' globals, as the text has them.
+    #[test]
+    fn host_imports_reach_the_engine_lowered() {
+        let host: chisel_core::host::Host = serde_json::from_value(serde_json::json!({ "compat": true, "bridges": {
+            "gl": { "global": "_creator", "min": 1, "members": { "setPosition": { "params": ["u32", "f32", "f32", "f32"] }, "getLayer": { "since": 2 } } }
+        } }))
+        .unwrap();
+        let main = "_creator.setPosition(1, 2, 3, 4)
+if (_creator.getLayer) console.log(_creator.getLayer(1))
+";
+        let mut i = input(&[("/main.ts", main)], true);
+        i.host = Some(host);
+        let mut seen = None;
+        let out = chisel_core::bundle(i, Hooks { tree: Some(&mut |tree: Tree| seen = Some((tree.host.len(), super::bytecode(tree)))), ..Default::default() });
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let (imports, file) = seen.unwrap();
+        assert_eq!(imports, 2);
+        let file = file.unwrap();
+        assert!(has(&file, "_creator") && has(&file, "setPosition") && has(&file, "getLayer"));
     }
 
     /// A dense array's hole-makers and a literal with something else than numbers fail the build

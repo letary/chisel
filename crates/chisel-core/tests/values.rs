@@ -47,7 +47,7 @@ fn input(main: &str, values: bool, fuse: bool, minify: bool) -> Input {
         flatten_ui: false,
         vocab: common::sdk_vocab(),
         names: None,
-        comptime: Default::default(),
+        comptime: Default::default(), host: None,
     }
 }
 

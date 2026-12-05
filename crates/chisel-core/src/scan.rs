@@ -61,7 +61,11 @@ pub fn scan_with(files: &HashMap<String, String>, resolver: &resolve::Resolver) 
 
         let mut imports: Vec<String> = Vec::new();
         let mut has_exports = false;
+        // (A host import, `host:<bridge>`, is no file: never resolved.)
         let add = |imports: &mut Vec<String>, spec: &str| {
+            if crate::host::bridge_of(spec).is_some() {
+                return;
+            }
             if let Ok(target) = resolver.resolve(path, spec) {
                 if is_code(&target) && !imports.contains(&target) {
                     imports.push(target);

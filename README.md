@@ -309,6 +309,130 @@ go (a stop outside 0..1 or out of order, more than 8 stops, `.from()` after a st
 mode, a color that is none): such a constant chain is an error of the build at its place, any
 other throws where it runs. (chisel once mirrored the builders' bodies, `curve.rs`, and warned.)
 
+### Host imports (`host`)
+
+A host's native functions are reached as named imports of a module that is no file, modelled on
+WebAssembly's imports (`host.rs`):
+
+```ts
+import { setPosition, getLayer } from "host:gl"
+setPosition(id, x, y, z)
+if (getLayer) getLayer(id)          // a member a host may lack: tested
+```
+
+**The table.** The request's `host` describes the bridges; chisel never reads a `.d.ts`:
+
+```json
+"host": {
+  "compat": true,
+  "bridges": {
+    "gl": { "global": "_creator", "min": 3, "members": {
+      "setPosition":  { "params": ["u32", "f32", "f32", "f32"], "result": "void" },
+      "getLayer":     { "since": 2, "params": ["u32"], "result": "u32" },
+      "getPosition":  { "since": 4, "params": ["u32", "Float32Array"], "result": "void" },
+      "motionSample": { "optional": true, "result": "Float32Array?" },
+      "createEngine": {},
+      "backend":      { "property": true }
+    } },
+    "nav": { "global": "_creatorNav", "members": { "load": { "params": ["u32"], "result": "u32" } } }
+  }
+}
+```
+
+- A bridge: `global`, the object a JS host installs for it; `min`, the lowest level of the bridge a
+  host the build targets has (default 0: nothing is known, the bridge itself may be absent);
+  `members` by name.
+- A member (`{}` is enough): `since`, the level it came in (default 1; the bridge's level is its
+  members' highest); `optional`, a host may lack it whatever its level; `property`, a data property
+  read on the global on every access (`_creator.backend`, which a host may change in place): never
+  an import, `import { backend }` is an error; `params` and `result`, its signature, absent for an
+  untyped member. The types: `i8` `u8` `i16` `u16` `i32` `u32` `i64` `u64` `f32` `f64` `bool`
+  `string`, the typed arrays and `ArrayBuffer` by their JS names, `function` (a callback), `any`
+  (an object, a host object, a union: a JS value as it is), `rest` (`...args`, the last parameter
+  only), `void` (a result); `?` after one, a value that may be missing (a parameter left out, a
+  result `null` / `undefined`). chisel checks the names and passes them on.
+- A member is **present** when `since` ≤ the bridge's `min` and it is not `optional`: every host
+  the build targets has it. Any other may be absent and is tested by the program.
+- The table is checked first: a global or a member that is no identifier, two bridges of one
+  global, `since: 0`, a property with a signature fail the request.
+
+**In the module graph.** Named imports only (`import { m }`, `import { m as n }`, `export { m }
+from "host:gl"`); a default or namespace import of a bridge, `export * from` it, an unknown bridge
+or member, a property, and a host import in a request with no table are errors at their places.
+They are never asked of the resolver (nor of the scan). Each bridge a module names is a module of
+the graph with no file (`host:gl`, not in `Output.modules`), a binding per member the modules name:
+so the imports of every module are one binding each (one declaration per bridge and member for the
+whole bundle), renamed, re-exported, tree-shaken (an import nothing reaches is dropped) and
+minified like any binding.
+
+**Two outputs.** What ships of them becomes the bundle's import declarations, at its top
+(`import { setPosition as a } from "host:gl"`). The tree a back end compiles (`Hooks::tree`) has
+them as written, with `Tree::host`, each import's bridge, member, level, the bridge's minimum,
+whether it may be missing and its signature: what a back end that links the imports itself (the
+tsundere engine's import table) needs. The text is their **JS lowering**: every import is read
+once, before any module's code runs, into a bundle-level `const`, from the bridge's global where
+the host defines it:
+
+```js
+const $0=typeof _creator>"u"?void 0:_creator,a=$0?.setPosition,b=$0?.getLayer; …a(1,2,3,4)
+```
+
+A call is a call of a local, no lookup of the global or of the member (the minifier cannot fold
+such a read back into a hot loop: the declarations it sees are imports). A bridge whose global
+the host does not define at all (a host built without that engine: `typeof _creatorNav ===
+"undefined"`) leaves its imports `undefined`: the bundle loads, a test of one is false, a call fails
+where it is made (`TypeError: a is not a function`, the minified name where the old form named
+`_creatorNav.load`). The functions are called with `this` undefined, as an imported function is;
+the hosts' bridge functions read no `this` (QuickJS / JSC handlers take their arguments only, the
+web hosts' bridges are closures). What it costs: one read per import at load (hundreds for a big 3D
+game, microseconds), and a member a host would add to its global after the bundle has started is
+not seen (no host does: the globals are installed before the bundle runs; the web hosts' lazy
+engines keep their methods and load behind them). A data property is never cached.
+
+**Presence tests folded by level.** After the identities are unified (an import, a re-export and,
+in the compatibility mode, a member of a global are one binding), a test of a present import is
+its value, and the branch it rules out goes with the `define` folding's pass, then the tree-shaking:
+`if (m)`, `m ? a : b`, `m?.(x)` (a call), `m?.x`, `typeof m === "function"` (`!==`, `==`, either
+way round, and `"undefined"`), `!m`, `m && x` (`x`), `m || x` and `m ?? x` (`m`), `m != null`, `m
+=== undefined`, `m === void 0`. A test of a member above the minimum or `optional` stays. Only the
+minimum levels decide, whichever output: a JS build passes low ones, a bytecode build the levels of
+the hosts it targets. `typeof _creatorNav !== "undefined"`, a test of the whole bridge, stays as
+written: a bridge with `min: 0` may be absent, one with a higher `min` is present, and the program
+says which it tests.
+
+**The compatibility mode** (`"compat": true`): a member read by name on a bridge's global is the
+import of that member, as if the module imported it: `_creator.setPosition(…)`,
+`_creator["setPosition"](…)`, `_creator.findNode?.(…)`, `typeof _creator.x === "function"`,
+`_creator.x ? … : …`, `const f = _creator.setPosition`, `_creator.x.bind(…)`, a call with a spread,
+`new _creator.X()`: imported, folded by level, in the back end's table. A name that is not the
+free global (a parameter, a local, a module's own binding called `_creator`) is left alone. What
+stays as written:
+
+- a data property (`_creator.backend`);
+- a member the bundle writes or deletes anywhere (`_creator.x = f`, `x++`, `delete`, a
+  destructuring or `for` target): every access of that member stays a read of the global, so it
+  sees the write;
+- a test of the whole bridge: `typeof _creatorNav`, and the global tested for its truth (`if
+  (_creatorNav)`, `!!_creatorNav`, `_creatorNav && …`, `_creatorNav !== null`). It reads the global
+  when it runs, the bridge's imports were read once at load: the same object;
+- what cannot be told at build: a computed member (`_creatorDevice[name]`), an optional chain on
+  the global itself (`_creator?.x`: its short-circuit spans the chain), the global as a value
+  (`const g = _creator`, returned, passed on, `"x" in _creator`), whose calls are no imports. Each
+  of these that ships is a warning at its place (`diagnostics` / `warnings`, once a place), so the
+  code can be cleaned up.
+
+An unknown member of a global is an error at its place, as an unknown import is. A host that serves
+the imports itself still installs the globals for what stays.
+
+**`Output.host`**: what the bundle uses of each bridge, `{ "gl": { "imports": ["createScene", …],
+"global": true } }`: the members it imports (what ships) and whether it also reads the global
+itself (a whole-bridge test, a property, a read no import stands for). The text names an import
+by its minified local, so a client that tells a bundle's engines by the text (`_creator.createScene`
+in it) reads this instead. `CHISEL_HOST_LOG` (environment, `1` for stderr, else a file to append
+to): the compatibility mode's rewrites (calls, other reads, properties and written members left),
+the presence tests folded and kept, the members the modules name, the imports that ship, the
+warnings, and the same reads of a global in every module, shipped or not.
+
 ## Use
 
 chisel ships as a binary on npm, not on crates.io: `@letary/chisel` resolves your platform's
@@ -326,7 +450,7 @@ echo '{"files":{"/main.ts":"..."},"entry":"/main.ts","inject":["/inject.ts"],"mi
 ```
 
 Input: `{ files: {path→source}, entry, inject: [paths], format: "esm"|"iife", minify, fuse, values, define,
-assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime, resolved }`. Output: `{ code, map?, diagnostics, error?, errors?, warnings?, modules? }`.
+assets, sourcemap, keep, reactive_ui, flatten_ui, vocab, names, comptime, resolved, host }`. Output: `{ code, map?, diagnostics, error?, errors?, warnings?, modules?, host? }`.
 From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Hooks::default())`.
 
 - `resolved` — the imports a client resolves itself: `{ "<importer>": { "<specifier>": "<key>" } }`,
@@ -460,6 +584,9 @@ From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Ho
   `ctor-branch`, `retry`, `big`): turns a form of the inliner off, to measure what it costs and
   gains.
 - `values` — owned values (above): on unless `false`, which bundles every class as written.
+- `host` — the host's bridges and the compatibility mode (above, "Host imports"); `Output.host`,
+  what the bundle uses of each. Absent: a `host:` import is an error, and the globals are the code
+  as written. A `host:` specifier is chisel's either way (never resolved, never a file).
 - `CHISEL_VALUES_REPORT` (environment, a file to append to): the migration report, every site where
   the owned values change what the code does. `CHISEL_VALUES_LOG` (`1` for stderr, else a file):
   what the pass rewrote.
@@ -569,6 +696,9 @@ math in `fixtures/math-sdk/`), the owned values (`tests/values.rs`, its programs
 and without, on node, and on QuickJS and JavaScriptCore without its JIT with `CHISEL_TEST_QJS` /
 `CHISEL_TEST_BUN`; the engine's text, bytecode and JIT in crates/chisel-tsundere's with `TSUN_DEV`
 / `TSUN_DEV_JIT`), date fusion, `comptime` without the engine (`tests/comptime.rs`; with
-it: `crates/chisel-tsundere/tests/comptime.rs`, every program run on node folded and not), user-code
+it: `crates/chisel-tsundere/tests/comptime.rs`, every program run on node folded and not), the host
+imports (`tests/host.rs`: each presence-test shape folded and kept, the compatibility mode's forms
+and what it leaves, the errors; every program run on node against a fake bridge, present and
+absent, readable and minified, the same as the global form without the table), user-code
 tree-shaking, `define`/default-export handling, and source maps. `node scripts/robustness.mjs` runs a broad syntax corpus (destructuring, private fields,
 generators, enums, namespaces, …) through the binary, readable and minified, and executes each.

@@ -58,6 +58,7 @@ fn input(files: HashMap<String, String>, minify: bool, comptime: Options) -> Inp
         vocab: None,
         names: None,
         comptime,
+        host: None,
     }
 }
 

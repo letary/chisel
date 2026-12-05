@@ -30,8 +30,17 @@ use crate::types::{self, Types};
 /// `sources` are the original module paths, mapped against the shared `SourceMap`). `tree` sees
 /// the tree that is printed, after the minifier: what a back end compiles in place of the text;
 /// with declared number types (`types`), minified keeping their functions' calls (see the module
-/// comment).
-pub fn codegen(cm: &Lrc<SourceMap>, module: &Module, minify: bool, source_map: bool, types: &Types, tree: Option<&mut dyn FnMut(&Module)>) -> anyhow::Result<(String, Option<String>)> {
+/// comment). The host imports' declarations (`host.rs`) are the tree's as they are, and the text's
+/// their JS lowering from the bridges' globals (`host`: bridge → global).
+pub fn codegen(
+    cm: &Lrc<SourceMap>,
+    module: &Module,
+    minify: bool,
+    source_map: bool,
+    types: &Types,
+    host: Option<&std::collections::BTreeMap<String, String>>,
+    tree: Option<&mut dyn FnMut(&Module)>,
+) -> anyhow::Result<(String, Option<String>)> {
     // `fixer` inserts the parentheses the printer needs to stay correct — e.g. an IIFE at statement
     // position `(function(){…})()` (how TS namespaces/enums lower) would otherwise print as a
     // nameless function *declaration*. The minify path runs it inside `minify_module`; the readable
@@ -46,7 +55,10 @@ pub fn codegen(cm: &Lrc<SourceMap>, module: &Module, minify: bool, source_map: b
             tree(&minify_module(cm, module.clone(), &kept));
         }
     }
-    let module = printed;
+    let mut module = printed;
+    if let Some(globals) = host {
+        crate::host::lower(&mut module, globals, minify);
+    }
 
     let mut buf = Vec::new();
     let mut mappings: Vec<(BytePos, LineCol)> = Vec::new();

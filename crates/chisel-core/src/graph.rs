@@ -16,6 +16,7 @@ use swc_core::ecma::transforms::base::resolver;
 use swc_core::ecma::visit::{VisitMut, VisitMutWith};
 
 use crate::flatten_ui;
+use crate::host;
 use crate::parse;
 use crate::reactive_ui;
 use crate::resolve;
@@ -135,8 +136,9 @@ fn bool_lit(e: &Expr) -> Option<bool> {
 /// dead branch loses its last edge and is tree-shaken like ordinary unused code. Handles `!b`,
 /// `b && x` / `b || x`, `b ? a : c`, and `if (b)` statements (bottom-up, so `if (!EDITOR)` folds
 /// too). Caveat: `var`/function hoisting out of a dropped branch is not preserved — the SDK and
-/// project code are `let`/`const` TS, where this cannot be observed.
-struct ConstFold;
+/// project code are `let`/`const` TS, where this cannot be observed. The host imports' presence
+/// tests a level decides fold through it too (`host.rs`).
+pub(crate) struct ConstFold;
 
 impl VisitMut for ConstFold {
     fn visit_mut_expr(&mut self, e: &mut Expr) {
@@ -259,6 +261,9 @@ pub struct ModuleInfo {
     pub exports: HashMap<String, RawExport>,
     /// `export * from` sources (resolved paths).
     pub star_exports: Vec<StarReExport>,
+    /// A host bridge's module (`host:<bridge>`, the bridge's name): no file, a binding per member
+    /// the bundle imports (`host.rs`).
+    pub host: Option<String>,
 }
 
 pub struct ModuleGraph {
@@ -283,6 +288,8 @@ pub struct ModuleGraph {
     /// The modules' ids in the order the linker puts their code in the bundle, every module of the
     /// graph (one whose code is all dropped too); empty until it has linked.
     pub order: Vec<usize>,
+    /// The host table and the bridges' modules, with a `host` table (`host.rs`).
+    pub host: Option<crate::host::Linked>,
 }
 
 /// The most errors a build reports; how many more there are is its last line.
@@ -386,7 +393,7 @@ fn decl_names(decl: &Decl) -> Vec<String> {
 }
 
 /// The specifiers of a module's import and export declarations, each once, in order: values'
-/// and types' alike.
+/// and types' alike; not a host import's (`host:<bridge>`, no file: never resolved).
 fn specifiers(module: &Module) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in &module.body {
@@ -396,7 +403,7 @@ fn specifiers(module: &Module) -> Vec<String> {
             ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) => Some(&e.src),
             _ => None,
         };
-        if let Some(s) = src.map(|s| as_str(&s.value)) {
+        if let Some(s) = src.map(|s| as_str(&s.value)).filter(|s| host::bridge_of(s).is_none()) {
             if !out.iter().any(|o| o == s) {
                 out.push(s.to_string());
             }
@@ -405,10 +412,33 @@ fn specifiers(module: &Module) -> Vec<String> {
     out
 }
 
+/// The bridge a host import's specifier names (`spec`, `host:<bridge>`), or why there is none.
+fn host_bridge<'a>(linked: Option<&'a host::Linked>, spec: &str, bridge: &str) -> Result<&'a host::Bridge, String> {
+    let Some(l) = linked else {
+        return Err(format!("\"{spec}\" is a host import, and the request has no `host` table naming its bridge"));
+    };
+    l.table.bridges.get(bridge).ok_or_else(|| {
+        let known: Vec<&str> = l.table.bridges.keys().map(String::as_str).collect();
+        format!("there is no host bridge \"{bridge}\" (the `host` table names {})", if known.is_empty() { "none".to_string() } else { known.join(", ") })
+    })
+}
+
+/// Whether `member` is a member of `bridge` a module may import: one the table names, and no data
+/// property.
+fn host_member(b: &host::Bridge, bridge: &str, member: &str) -> Result<(), String> {
+    match b.members.get(member) {
+        None => Err(format!("the host bridge \"{bridge}\" has no member \"{member}\"")),
+        Some(m) if m.property => Err(format!("\"{member}\" of the host bridge \"{bridge}\" is a data property, read on its global (`{}.{member}`): it is not imported", b.global)),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Build the graph from `entries` (the user entry first, then any SDK inject entries); each import
 /// resolved by `imports` (the client's resolver, else chisel's rules). An error (a module that does
 /// not parse, an import that does not resolve, …) does not stop the walk: every module it can
-/// reach is read, and the build fails with all of them ([`failure`]).
+/// reach is read, and the build fails with all of them ([`failure`]). With a host table
+/// (`host_table`), a host import (`host:<bridge>`) is the bridge's module, which the graph makes
+/// (`host.rs`), and in the compatibility mode a member read on a bridge's global is that import.
 pub fn build(
     cm: &Lrc<SourceMap>,
     imports: &resolve::Resolver,
@@ -418,8 +448,14 @@ pub fn build(
     reactive_ui: bool,
     flatten_ui: bool,
     vocab: &Vocab,
+    host_table: Option<&host::Host>,
 ) -> anyhow::Result<ModuleGraph> {
     let define_exprs = parse_define(define);
+    // The host table's bridges (`host.rs`), and the members each module names of each bridge (an
+    // import, a re-export, a read in the compatibility mode), and the bridges an import names.
+    let mut linked = host_table.map(host::Linked::new);
+    let mut requested: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    let mut named: std::collections::BTreeSet<String> = Default::default();
 
     let mut modules: Vec<ModuleInfo> = Vec::new();
     let mut path_to_id: HashMap<String, usize> = HashMap::new();
@@ -543,6 +579,38 @@ pub fn build(
                         continue;
                     }
                     let spec_str = as_str(&imp.src.value);
+                    // A host import (`host:<bridge>`): the bridge's module, which is no file.
+                    if let Some(bridge) = host::bridge_of(spec_str) {
+                        let b = match host_bridge(linked.as_ref(), spec_str, bridge) {
+                            Ok(b) => b,
+                            Err(why) => {
+                                failures.push((imp.src.span.lo, format!("{}: {why}", at(imp.src.span))));
+                                continue;
+                            }
+                        };
+                        let mut specs = Vec::new();
+                        for s in &imp.specifiers {
+                            match s {
+                                ImportSpecifier::Named(n) if !n.is_type_only => {
+                                    let member = n.imported.as_ref().map(export_name).unwrap_or_else(|| n.local.sym.to_string());
+                                    if let Err(why) = host_member(b, bridge, &member) {
+                                        failures.push((n.span.lo, format!("{}: {why}", at(n.span))));
+                                        continue;
+                                    }
+                                    requested.entry(bridge.to_string()).or_default().insert(member.clone());
+                                    specs.push(ImportSpec { local: n.local.sym.to_string(), imported: member, span: n.span });
+                                }
+                                ImportSpecifier::Named(_) => {}
+                                ImportSpecifier::Default(d) => failures.push((d.span.lo, format!("{}: a host import names its members (`import {{ … }} from \"{spec_str}\"`): the bridge has no default export", at(d.span)))),
+                                ImportSpecifier::Namespace(n) => failures.push((n.span.lo, format!("{}: a host import names its members (`import {{ … }} from \"{spec_str}\"`), not the bridge as a namespace", at(n.span)))),
+                            }
+                        }
+                        let target = format!("{}{bridge}", host::SCHEME);
+                        named.insert(bridge.to_string());
+                        out.push(target.clone());
+                        imports.push((target, specs));
+                        continue;
+                    }
                     // An asset specifier with NO backing module, but a URL in the caller's `assets`
                     // map (standalone / local testing) → a compile-time URL constant. In production
                     // the asset is a real `export default "<url>"` module (resolved below as a
@@ -604,6 +672,38 @@ pub fn build(
                     if e.type_only {
                         continue;
                     }
+                    // `export { setPosition } from "host:gl"`: a member of a bridge passed on.
+                    if let Some((src, bridge)) = e.src.as_ref().and_then(|s| Some((s, host::bridge_of(as_str(&s.value))?))) {
+                        let spec_str = as_str(&src.value);
+                        let b = match host_bridge(linked.as_ref(), spec_str, bridge) {
+                            Ok(b) => b,
+                            Err(why) => {
+                                failures.push((src.span.lo, format!("{}: {why}", at(src.span))));
+                                continue;
+                            }
+                        };
+                        let target = format!("{}{bridge}", host::SCHEME);
+                        for s in &e.specifiers {
+                            match s {
+                                ExportSpecifier::Named(n) if !n.is_type_only => {
+                                    let member = export_name(&n.orig);
+                                    if let Err(why) = host_member(b, bridge, &member) {
+                                        failures.push((n.span.lo, format!("{}: {why}", at(n.span))));
+                                        continue;
+                                    }
+                                    let name = n.exported.as_ref().map(export_name).unwrap_or_else(|| member.clone());
+                                    requested.entry(bridge.to_string()).or_default().insert(member.clone());
+                                    exports.insert(name, RawExport::ReExport { source: target.clone(), imported: member });
+                                }
+                                ExportSpecifier::Named(_) => {}
+                                ExportSpecifier::Namespace(n) => failures.push((n.span.lo, format!("{}: a host bridge passes on its members by name (`export {{ … }} from \"{spec_str}\"`), not as a namespace", at(n.span)))),
+                                ExportSpecifier::Default(d) => failures.push((d.exported.span.lo, format!("{}: a host bridge has no default export", at(d.exported.span)))),
+                            }
+                        }
+                        named.insert(bridge.to_string());
+                        out.push(target);
+                        continue;
+                    }
                     let resolved_src = match e.src.as_ref().map(|s| target_of(as_str(&s.value), s.span)) {
                         Some(Ok(t)) => Some(t),
                         Some(Err(miss)) => {
@@ -645,6 +745,10 @@ pub fn build(
                 }
                 ModuleDecl::ExportAll(e) => {
                     if e.type_only {
+                        continue;
+                    }
+                    if host::bridge_of(as_str(&e.src.value)).is_some() {
+                        failures.push((e.src.span.lo, format!("{}: a host bridge passes on its members by name (`export {{ … }} from \"{}\"`), not all of them", at(e.src.span), as_str(&e.src.value))));
                         continue;
                     }
                     let rs = match target_of(as_str(&e.src.value), e.src.span) {
@@ -729,7 +833,26 @@ pub fn build(
             namespaces: Vec::new(),
             exports,
             star_exports,
+            host: None,
         });
+    }
+
+    // The compatibility mode: a member read by name on a bridge's global is its import, in every
+    // module (a member some module writes stays the global's everywhere).
+    if let Some(l) = linked.as_mut().filter(|l| l.table.compat) {
+        let globals = host::Globals::new(l);
+        let mut written = HashSet::new();
+        for m in &modules {
+            host::writes(&m.module, m.unresolved_ctxt, &globals, &mut written);
+        }
+        let mut stats = host::Stats::default();
+        for m in modules.iter_mut() {
+            let mut c = host::Compat { globals: &globals, unresolved: m.unresolved_ctxt, written: &written, used: &mut requested, stats: &mut stats, errors: Vec::new() };
+            m.module.visit_mut_with(&mut c);
+            let found = std::mem::take(&mut c.errors);
+            errors.extend(found.into_iter().map(|(span, message)| (m.path.clone(), span.lo, format!("{}: {message}", parse::place(cm, &m.path, span)))));
+        }
+        l.stats = stats;
     }
 
     // Every module read: the build fails with all their errors.
@@ -737,6 +860,28 @@ pub fn build(
     let rank_of = |key: &str| rank.get(key).copied().unwrap_or(usize::MAX);
     if !errors.is_empty() {
         return Err(failure(errors.into_iter().map(|(key, at, message)| (rank_of(&key), at, message)).collect()));
+    }
+    // A module for each bridge the modules name: a binding per member they name (`host.rs`).
+    if let Some(l) = linked.as_mut() {
+        let bridges: std::collections::BTreeSet<String> = named.into_iter().chain(requested.keys().cloned()).collect();
+        for bridge in bridges {
+            let id = modules.len();
+            let (top, unresolved, members) = {
+                let hm = l.modules.get_mut(&bridge).expect("a bridge of the table");
+                hm.id = id;
+                hm.members = requested.remove(&bridge).unwrap_or_default();
+                (hm.top, hm.unresolved, hm.members.len())
+            };
+            l.stats.members += members;
+            let (module, exports) = l.module_of(&bridge);
+            let path = format!("{}{bridge}", host::SCHEME);
+            path_to_id.insert(path.clone(), id);
+            raw_imports.push(Vec::new());
+            raw_namespaces.push(Vec::new());
+            type_info.push(Default::default());
+            let exports = exports.into_iter().map(|(name, local)| (name, RawExport::Local { local })).collect();
+            modules.push(ModuleInfo { id, path, json: false, module, unresolved_ctxt: unresolved, top_level_ctxt: top, resolved: HashMap::new(), imports: Vec::new(), namespaces: Vec::new(), exports, star_exports: Vec::new(), host: Some(bridge) });
+        }
     }
     let ranks = modules.iter().map(|m| rank_of(&m.path)).collect();
 
@@ -756,7 +901,7 @@ pub fn build(
     }
 
     let awaits = entries.first().filter(|_| awaits).map(|e| path_to_id[e]);
-    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default(), typing: None, awaits, ranks, order: Vec::new() };
+    let mut graph = ModuleGraph { modules, path_to_id, types, typed, type_info, declared: Default::default(), typing: None, awaits, ranks, order: Vec::new(), host: linked };
 
     // Reactive-UI desugaring (memoized children maps + auto-wrapped signal reads), over the WHOLE
     // graph: a signal imported from another module is a signal where it is read. Keys on free

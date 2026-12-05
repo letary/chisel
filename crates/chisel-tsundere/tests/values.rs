@@ -44,7 +44,7 @@ fn input(main: &str, values: bool, fuse: bool, minify: bool) -> Input {
         flatten_ui: false,
         vocab: Some(serde_json::from_str(include_str!("../../../fixtures/vocab.json")).unwrap()),
         names: None,
-        comptime: Default::default(),
+        comptime: Default::default(), host: None,
     }
 }
 

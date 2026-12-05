@@ -85,6 +85,14 @@ engine.
 `Format::Iife` wraps the printed code in `(()=>{…})();`; the engine compiles such a wrapper's body
 as the script's top level, which is what the tree is, so one file serves either format.
 
+A bundle with host imports (`import { setPosition } from "host:gl"`, chisel's README, "Host
+imports") has their declarations at the tree's top, and `Tree::host` says what each import is (its
+bridge and member, its level and the bridge's minimum, whether it may be missing, its signature):
+what an engine that links a bundle's imports at load takes. The engine this crate pins has no
+import table yet, so `bytecode_with` lowers the declarations first, as the text has them
+(`chisel_core::host::lower`: each import read once from its bridge's global), and the file reads
+the globals as the JS hosts do.
+
 ## Building
 
 This crate is a workspace of its own, outside chisel's, because it builds on tsundere's nightly

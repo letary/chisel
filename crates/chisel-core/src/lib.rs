@@ -14,6 +14,7 @@ pub mod emit;
 pub mod flatten_ui;
 pub mod fusion;
 pub mod graph;
+pub mod host;
 pub mod inline;
 pub mod link;
 pub mod parse;
@@ -120,6 +121,13 @@ pub struct Input {
     /// hooked in ([`Hooks::comptime`]); the wrappers are removed either way.
     #[serde(default)]
     pub comptime: comptime::Options,
+    /// The host's bridges ([`host::Host`]): what `import { … } from "host:<bridge>"` names, each
+    /// bridge's global, the minimum level the build targets, each member's level, whether it may be
+    /// missing, and its signature; and the compatibility mode (`compat`), in which a member read on
+    /// a bridge's global (`_creator.setPosition`) is that import. Absent: a host import is an error,
+    /// and the globals are the code as written.
+    #[serde(default)]
+    pub host: Option<host::Host>,
 }
 
 fn on() -> bool {
@@ -148,6 +156,7 @@ impl Default for Input {
             vocab: None,
             names: None,
             comptime: comptime::Options::default(),
+            host: None,
         }
     }
 }
@@ -177,6 +186,13 @@ pub struct Output {
     /// bundle). Empty when the build fails, and in scan mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<BundledModule>,
+    /// With a `host` table, what the bundle uses of each bridge ([`host::Shipped`]): the members it
+    /// imports (`imports`, by name, what ships after the tree-shaking) and whether it also reads the
+    /// bridge's global itself (`global`: a whole-bridge test, a data property, a read no import
+    /// stands for). A bridge the bundle does not use is not there. What a client tells a bundle's
+    /// engines by, where the text names an import by its minified local.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub host: std::collections::BTreeMap<String, host::Shipped>,
     /// Scan-mode result (`Input.scan`): path → imports/hasExports per JS/TS module.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan: Option<HashMap<String, scan::ScanModule>>,
@@ -292,6 +308,11 @@ pub struct Tree<'a> {
     /// The modules' declared number types and the gate functions ([`types`]), by where their nodes
     /// start, as `names`: what the text does not say.
     pub types: &'a types::Types,
+    /// The host imports the bundle keeps ([`host::Import`]), in the order of the module's import
+    /// declarations (`import { setPosition as a } from "host:gl"`, at the module's top: the tree has
+    /// them, where the text has their JS lowering, [`host::lower`]), each with its level, its
+    /// bridge's minimum, whether it may be missing and its signature. Empty for a bundle with none.
+    pub host: &'a [host::Import],
 }
 
 /// A check of the modules' declared types before they are linked ([`Hooks::check`]): the
@@ -349,9 +370,9 @@ pub fn bundle(input: Input, hooks: Hooks) -> Output {
     let keys = resolver.keys();
     let paths = || keys.iter().map(String::as_str);
     match result {
-        Ok(Built { code, map, diagnostics, modules }) => {
+        Ok(Built { code, map, diagnostics, modules, host }) => {
             let warnings = diagnostics.iter().flat_map(|d| problems(d, paths())).collect();
-            Output { code, map, diagnostics, warnings, modules, ..Default::default() }
+            Output { code, map, diagnostics, warnings, modules, host, ..Default::default() }
         }
         Err(e) => {
             let error = format!("{e:#}");
@@ -368,6 +389,7 @@ struct Built {
     map: Option<String>,
     diagnostics: Vec<String>,
     modules: Vec<BundledModule>,
+    host: std::collections::BTreeMap<String, host::Shipped>,
 }
 
 fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check>, back_end: Option<&mut dyn FnMut(Tree)>, evaluate: Option<comptime::Evaluate>) -> anyhow::Result<Built> {
@@ -380,6 +402,9 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         }
     }
 
+    if let Some(h) = &input.host {
+        h.check().map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let vocab = vocab::Vocab::from_input(input.vocab.as_ref())?;
     // The UI rewrites key on an SDK's names alone: asked for with no manifest to name them, the
     // request is an SDK's that predates the manifest, which the defaults (no SDK's names) would
@@ -397,7 +422,7 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         let mut entries = vec![input.entry.clone()];
         entries.extend(input.inject.iter().cloned());
 
-        let mut g = graph::build(&cm, resolver, &entries, &input.assets, &input.define, input.reactive_ui, input.flatten_ui, &vocab)?;
+        let mut g = graph::build(&cm, resolver, &entries, &input.assets, &input.define, input.reactive_ui, input.flatten_ui, &vocab, input.host.as_ref())?;
         let entry_id = g.path_to_id[&input.entry];
         let inject_ids: Vec<usize> = input.inject.iter().map(|p| g.path_to_id[p]).collect();
         // The declared number types: the gates are the inject entries' functions; the modules as
@@ -434,15 +459,19 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         // After the linker: the inliner adds the locals it proves hold a struct's instance to the
         // predictions.
         let table = std::mem::take(&mut g.types);
-        let (cm_of, names_of, types_of) = (&cm, &names, &table);
-        let mut tree = back_end.map(|f| move |module: &swc_core::ecma::ast::Module| f(Tree { module, cm: cm_of, names: names_of, types: types_of }));
-        let (code, map) = emit::codegen(&cm, &merged, input.minify, input.sourcemap, &table, tree.as_mut().map(|f| f as &mut dyn FnMut(&swc_core::ecma::ast::Module)))?;
+        let imports: Vec<host::Import> = g.host.as_ref().map(|h| h.imports.clone()).unwrap_or_default();
+        let globals = input.host.as_ref().map(host::Host::globals);
+        let (cm_of, names_of, types_of, host_of) = (&cm, &names, &table, imports.as_slice());
+        let mut tree = back_end.map(|f| move |module: &swc_core::ecma::ast::Module| f(Tree { module, cm: cm_of, names: names_of, types: types_of, host: host_of }));
+        let (code, map) = emit::codegen(&cm, &merged, input.minify, input.sourcemap, &table, globals.as_ref(), tree.as_mut().map(|f| f as &mut dyn FnMut(&swc_core::ecma::ast::Module)))?;
         // The IIFE wrapper must not add a leading line, or every source-map line would shift by one.
         let code = match input.format {
             Format::Esm => code,
             Format::Iife => format!("(()=>{{{code}}})();\n"),
         };
-        let modules = g.order.iter().map(|&id| BundledModule { path: g.modules[id].path.clone(), json: g.modules[id].json }).collect();
-        Ok(Built { code, map, diagnostics, modules })
+        // (A host bridge's module is no file.)
+        let modules = g.order.iter().filter(|&&id| g.modules[id].host.is_none()).map(|&id| BundledModule { path: g.modules[id].path.clone(), json: g.modules[id].json }).collect();
+        let host = g.host.map(|h| h.shipped).unwrap_or_default();
+        Ok(Built { code, map, diagnostics, modules, host })
     })
 }
