@@ -96,6 +96,7 @@ fn hint(h: &Hint) -> engine::Hint {
         Hint::Dense(n) => engine::Hint::DenseArray(num(*n)),
         Hint::Elements(p) => engine::Hint::StructArray(*p),
         Hint::Typed(t) => engine::Hint::TypedArray(typed(*t)),
+        Hint::Number => engine::Hint::Number,
     }
 }
 
@@ -316,7 +317,7 @@ mod tests {
     fn input(files: &[(&str, &str)], minify: bool) -> Input {
         let files = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
         let inject = if files.contains_key("/sdk/inject.ts") { vec!["/sdk/inject.ts".to_string()] } else { vec![] };
-        Input { files, entry: "/main.ts".into(), scan: false, inject, format: Format::Esm, minify, fuse: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: None, names: None, comptime: Default::default(), host: None }
+        Input { files, entry: "/main.ts".into(), scan: false, inject, format: Format::Esm, minify, fuse: false, number_hints: false, values: true, assets: Default::default(), define: Default::default(), sourcemap: false, keep: Default::default(), reactive_ui: false, flatten_ui: false, vocab: None, names: None, comptime: Default::default(), host: None }
     }
 
     /// The bundle of `files` (minified, as a build ships it) and what `compile` makes of its tree.
@@ -420,7 +421,7 @@ mod tests {
     /// type the minified tree no longer bears out does not.
     #[test]
     fn an_error_of_the_declared_types_fails_the_build_at_its_place() {
-        let half = "export function half(x: number): f64 {\n  return x / 2;\n}\nexport function twice(v: f64): f64 { return v * 2; }\n";
+        let half = "export function half(x: unknown): f64 {\n  return x / 2;\n}\nexport function twice(v: f64): f64 { return v * 2; }\n";
         let main = "import { half, twice } from \"./half\";\nlet h: f64 = half(3);\nconst t = twice;\nconsole.log(h + t(1));\n";
         let files = [("/main.ts", main), ("/half.ts", half), ("/sdk/inject.ts", SDK_INJECT), ("/sdk/typed.ts", TYPED_SDK)];
         let (out, _) = checked(&files);

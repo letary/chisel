@@ -56,6 +56,9 @@ enum Raw {
     /// A type no object of a class is: `string`, `boolean`, a literal type, `null`, `undefined`,
     /// a function type.
     Prim,
+    /// `undefined` or `null` (an optional property's other member): no object of a class either,
+    /// and what a number may be absent as (`number | undefined` is a number's hint).
+    Nil,
     /// An intersection (`A & { dir?: Vec2Like }`).
     Inter(Vec<Raw>),
     Other,
@@ -127,6 +130,7 @@ fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
         TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword => Raw::Num,
         TsType::TsKeywordType(k) => match k.kind {
             TsKeywordTypeKind::TsAnyKeyword | TsKeywordTypeKind::TsUnknownKeyword | TsKeywordTypeKind::TsObjectKeyword | TsKeywordTypeKind::TsIntrinsicKeyword => Raw::Other,
+            TsKeywordTypeKind::TsUndefinedKeyword | TsKeywordTypeKind::TsNullKeyword => Raw::Nil,
             _ => Raw::Prim,
         },
         TsType::TsLitType(_) | TsType::TsFnOrConstructorType(_) => Raw::Prim,
@@ -143,7 +147,7 @@ fn props(members: &[TsTypeElement], unresolved: SyntaxContext) -> Vec<(String, R
         .filter_map(|m| match m {
             // An optional property may be absent: its type and `undefined`.
             TsTypeElement::TsPropertySignature(p) => match (&*p.key, &p.type_ann) {
-                (Expr::Ident(id), Some(t)) if p.optional => Some((id.sym.to_string(), Raw::Union(vec![raw(&t.type_ann, unresolved), Raw::Prim]))),
+                (Expr::Ident(id), Some(t)) if p.optional => Some((id.sym.to_string(), Raw::Union(vec![raw(&t.type_ann, unresolved), Raw::Nil]))),
                 (Expr::Ident(id), Some(t)) => Some((id.sym.to_string(), raw(&t.type_ann, unresolved))),
                 _ => None,
             },
@@ -259,7 +263,13 @@ impl Annotations<'_> {
             let t = match &p.type_ann {
                 None => {
                     unannotated.insert(name.clone());
-                    Raw::Other
+                    // `hp = 100`: a number, as TypeScript infers it.
+                    let literal = |e: &Expr| matches!(e, Expr::Lit(Lit::Num(_)));
+                    match p.value.as_deref() {
+                        Some(v) if literal(v) => Raw::Num,
+                        Some(Expr::Unary(u)) if u.op == UnaryOp::Minus && literal(&u.arg) => Raw::Num,
+                        _ => Raw::Other,
+                    }
                 }
                 Some(t) => {
                     // A generic of one parameter may be the SDK's `Shared<T>` (resolved in
@@ -305,6 +315,13 @@ impl Visit for Annotations<'_> {
                 self.t.optional.insert(b.id.span.lo);
             }
         }
+    }
+    /// `...rest: T[]`: the annotation is the pattern's, not the name's.
+    fn visit_rest_pat(&mut self, r: &RestPat) {
+        if let (Some(t), Pat::Ident(b)) = (&r.type_ann, &*r.arg) {
+            self.t.bindings.push((b.id.span.lo, raw(&t.type_ann, self.unresolved)));
+        }
+        r.visit_children_with(self);
     }
     fn visit_function(&mut self, f: &Function) {
         if let Some(t) = &f.return_type {
@@ -434,7 +451,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             Raw::Union(ts) => ts.iter().for_each(|t| self.structs_of(m, t, structs, out, depth + 1)),
-            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Prim | Raw::Inter(_) | Raw::Other => {}
+            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => {}
         }
     }
 
@@ -466,14 +483,30 @@ impl<'a> Resolver<'a> {
                 },
             },
             Raw::Object(fields) => self.object(m, fields, k, depth + 1),
-            Raw::Union(ts) => union_hint(ts.iter().filter_map(|t| self.hint(m, t, k, depth + 1)).collect()),
-            Raw::Num | Raw::Tuple | Raw::Prim | Raw::Inter(_) | Raw::Other => None,
+            Raw::Union(ts) => {
+                // Numbers and `undefined` / `null` alone: a number. With anything else a number
+                // member says nothing (`number | string`, `number | Vec3`).
+                let hints: Vec<Option<Hint>> = ts.iter().map(|t| self.hint(m, t, k, depth + 1)).collect();
+                let number = |h: &Option<Hint>| *h == Some(Hint::Number);
+                if hints.iter().any(number) && hints.iter().zip(ts).all(|(h, t)| number(h) || matches!(t, Raw::Nil)) {
+                    return Some(Hint::Number);
+                }
+                union_hint(hints.into_iter().flatten().filter(|h| *h != Hint::Number).collect())
+            }
+            Raw::Num => Some(Hint::Number),
+            Raw::Tuple | Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => None,
         }
     }
 
     fn object(&self, m: usize, fields: &[(String, Raw)], k: &HintKeys, depth: usize) -> Option<Hint> {
-        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), self.hint(m, t, k, depth)?))).collect();
+        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), self.field_hint(m, t, k, depth)?))).collect();
         (!fields.is_empty()).then_some(Hint::Object(fields))
+    }
+
+    /// The hint of a property or of an ordinary class's field declared `t`: `f64` / `i32` there
+    /// are numbers' hints too (they are types only on a struct class's fields).
+    fn field_hint(&self, m: usize, t: &Raw, k: &HintKeys, depth: usize) -> Option<Hint> {
+        if (k.num)(m, t).is_some() { Some(Hint::Number) } else { self.hint(m, t, k, depth) }
     }
 }
 
@@ -489,11 +522,20 @@ struct HintKeys<'a> {
 /// number] | number[]` is a `Vec3`). The engine's rule (its `structs::union_hint`).
 fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
     let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Struct(_) | Hint::Class(_) | Hint::Object(_)));
+    // An object type that says only which properties are numbers yields to a class beside it
+    // (`P | { x: number; m: number }` is a `P`).
+    let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| *h == Hint::Number)));
     let one = |mut v: Vec<Hint>| {
         v.dedup();
         (v.len() == 1).then(|| v.pop().unwrap())
     };
-    if !inst.is_empty() { one(inst) } else { one(other) }
+    if !inst.is_empty() {
+        one(inst)
+    } else if !plain.is_empty() {
+        one(plain)
+    } else {
+        one(other)
+    }
 }
 
 /// The struct classes and the predictions of the bundle (see the module comment): `infos` are the
@@ -569,7 +611,14 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
         fields.clear();
         for (m, info) in infos.iter().enumerate() {
             for c in info.classes.iter().filter(|c| !c.pos.is_dummy()) {
-                let hinted: Vec<(String, Hint)> = c.fields.iter().filter_map(|(n, t)| Some((n.clone(), r.hint(m, t, &keys, 0)?))).collect();
+                // A struct class's `f64` / `i32` fields are its types, not hints.
+                let of_struct = keys.structs.contains_key(&c.pos);
+                let hinted: Vec<(String, Hint)> = c
+                    .fields
+                    .iter()
+                    .filter_map(|(n, t)| Some((n.clone(), if of_struct { r.hint(m, t, &keys, 0)? } else { r.field_hint(m, t, &keys, 0)? })))
+                    .filter(|(_, h)| !(of_struct && *h == Hint::Number))
+                    .collect();
                 if !hinted.is_empty() {
                     fields.insert(c.pos, (m, hinted));
                 }
@@ -581,9 +630,13 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
         }
         keys.hinted = now;
     }
+    // (A module that declares only numbers is not one the check reads: `Types::declared`.)
+    let by_class: HashMap<BytePos, Vec<(String, Hint)>> = fields.iter().map(|(pos, (_, f))| (*pos, f.clone())).collect();
     for (pos, (m, f)) in fields {
+        if f.iter().any(|(_, h)| !h.numbers_only(&by_class, 0)) {
+            out.modules.insert(m);
+        }
         out.fields.insert(pos, f);
-        out.modules.insert(m);
     }
     for (m, info) in infos.iter().enumerate() {
         // A number type through an imported name (`types::collect` has the others).
@@ -603,8 +656,10 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
             match r.hint(m, t, &keys, 0) {
                 Some(Hint::Struct(_)) | None => {}
                 Some(h) => {
+                    if !h.numbers_only(&by_class, 0) {
+                        out.modules.insert(m);
+                    }
                     out.hints.insert(*at, h);
-                    out.modules.insert(m);
                 }
             }
         }
@@ -612,8 +667,10 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
             match r.hint(m, t, &keys, 0) {
                 Some(Hint::Struct(_)) | None => {}
                 Some(h) => {
+                    if !h.numbers_only(&by_class, 0) {
+                        out.modules.insert(m);
+                    }
                     out.hint_results.insert(*at, h);
-                    out.modules.insert(m);
                 }
             }
         }
@@ -704,7 +761,7 @@ impl Resolver<'_> {
                 },
                 None => *free && TypedArray::of_name(n).is_some(),
             },
-            Raw::Num | Raw::Prim | Raw::Inter(_) | Raw::Other => false,
+            Raw::Num | Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => false,
         }
     }
 }
@@ -969,7 +1026,7 @@ impl Typing {
     /// The properties an object member of [`Members`] requires (an object of it has each); `None`
     /// where that is not known.
     pub fn required(&self, t: &Ty) -> Option<Vec<String>> {
-        let optional = |r: &Raw| matches!(r, Raw::Union(ts) if ts.iter().any(|t| matches!(t, Raw::Prim)));
+        let optional = |r: &Raw| matches!(r, Raw::Union(ts) if ts.iter().any(|t| matches!(t, Raw::Prim | Raw::Nil)));
         match &t.1 {
             Raw::Object(props) => Some(props.iter().filter(|(_, r)| !optional(r)).map(|(n, _)| n.clone()).collect()),
             Raw::Inter(parts) => {
@@ -1019,7 +1076,7 @@ fn collect_members(r: &Resolver, m: usize, t: &Raw, out: &mut Members, depth: us
         Raw::Inter(_) => out.objects.push(Ty(m, t.clone())),
         Raw::Object(_) => out.objects.push(Ty(m, t.clone())),
         Raw::Array(e) => out.arrays.push(Ty(m, (**e).clone())),
-        Raw::Num | Raw::Prim | Raw::Tuple => out.prims = true,
+        Raw::Num | Raw::Prim | Raw::Nil | Raw::Tuple => out.prims = true,
         Raw::Other => out.any = true,
     }
 }

@@ -37,8 +37,12 @@
 //!   first (a getter's site, where that read would run the getter, stays a call). Static methods,
 //!   getters (instance and static) and top-level functions whose binding never changes (a
 //!   declaration nothing assigns, a `const` arrow or anonymous function, `this` in neither)
-//!   follow the same rules; a function only where it concerns a struct (it returns an instance, or
-//!   an argument is one). Setters are not covered.
+//!   follow the same rules. A function that concerns a struct (it returns an instance, or an
+//!   argument is one) under the sizes below; any other only when it is an expression of at most
+//!   [`SMALL_FN`] nodes (`clamp`, `mix`, a lookup: no statement before its `return`, so no loop
+//!   and no `throw`), at a call inside a function (a module's own statements run once): the call
+//!   is the costly part of such a function, and its body in the caller is typed with the caller's
+//!   code. Setters are not covered.
 //! - **The `*Like` helpers**, recognised by form as the engine recognises them: a module-level
 //!   `(p) => p.F ?? p[N]` (or `p.F ?? p`). Called on a known struct instance with a field `F` it folds
 //!   to `p.F`; on an array literal (or a temp bound to one) to `p[N]` (an array has no `F`: chisel
@@ -113,6 +117,9 @@ type Key = (Atom, SyntaxContext);
 /// A site that adds at most this many nodes is inlined everywhere: about as long as the call it
 /// replaces once the arguments are in (`Vec3.add` is 21, `cross` 40).
 pub const SMALL: usize = 40;
+/// A top-level function that concerns no struct is inlined where it is at most this many nodes
+/// (`(v) => v * 0.5` is 5, `clamp(v, lo, hi)` 13).
+pub const SMALL_FN: usize = 24;
 /// Up to this many nodes, a site is inlined only where it removes an object.
 pub const MEDIUM: usize = 120;
 /// A site past [`MEDIUM`] is inlined where it removes two objects and starts its statement, at its
@@ -123,7 +130,7 @@ pub const BIG_SITES: usize = 2;
 pub const PATHS: usize = 30;
 
 /// Whether a form of the pass is on: `CHISEL_INLINE_OFF` (a comma-separated list: `branch`,
-/// `stmts`, `fn`, `alias`, `ctor-branch`, `retry`, `big`) turns forms off to measure what each
+/// `stmts`, `fn`, `fn-any`, `alias`, `ctor-branch`, `retry`, `big`) turns forms off to measure what each
 /// costs and gains.
 fn on(form: &str) -> bool {
     static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -451,6 +458,11 @@ pub struct Registry {
     /// The top-level functions whose binding never changes (a declaration nothing assigns, a
     /// `const`): their bodies, inlined by a method's rules ([`Inliner::plan_fn`]).
     fn_bodies: HashMap<Key, (String, Body)>,
+    /// The functions among them the engine knows by their declarations: a gate (`f64(x)`: its
+    /// call is what converts), a function with a declared number type on a parameter or its
+    /// result (a typed function: its call is direct, its body typed code). Written out at a call
+    /// they would lose that, so they are inlined only where a struct is concerned.
+    typed_fns: HashSet<Key>,
     declared: Declared,
     unresolved: HashSet<SyntaxContext>,
     /// The fields declared `f64[]` (or `i32[]`), by class.
@@ -986,6 +998,7 @@ impl Registry {
             helpers: HashMap::new(),
             fns: HashMap::new(),
             fn_bodies: HashMap::new(),
+            typed_fns: HashSet::new(),
             declared: graph.declared.clone(),
             unresolved: graph.modules.iter().map(|m| m.unresolved_ctxt).collect(),
             dense_fields: graph
@@ -1062,6 +1075,11 @@ impl Registry {
                 match item_decl(item) {
                     Some(Decl::Fn(f)) if !g.assigned.contains(&key(&f.ident)) => {
                         let body = function_body(&f.function, &graph.declared, &r.any_class, true);
+                        let t = &graph.types;
+                        let at = f.function.span.lo;
+                        if t.gates.contains_key(&at) || t.results.contains_key(&at) || f.function.params.iter().any(|p| matches!(&p.pat, Pat::Ident(b) if t.bindings.contains_key(&b.id.span.lo))) {
+                            r.typed_fns.insert(key(&f.ident));
+                        }
                         r.fn_bodies.insert(key(&f.ident), (f.ident.sym.to_string(), body));
                     }
                     Some(Decl::Var(v)) => {
@@ -1070,10 +1088,24 @@ impl Registry {
                             if v.kind == VarDeclKind::Var || g.assigned.contains(&key(&b.id)) {
                                 continue;
                             }
+                            let t = &graph.types;
+                            let typed = |at: BytePos, params: &mut dyn Iterator<Item = &Pat>| {
+                                t.gates.contains_key(&at) || t.results.contains_key(&at) || params.fold(false, |any, p| any || matches!(p, Pat::Ident(b) if t.bindings.contains_key(&b.id.span.lo)))
+                            };
                             let body = match unparen(init) {
-                                Expr::Arrow(a) => arrow_body(a, &graph.declared, &r.any_class),
+                                Expr::Arrow(a) => {
+                                    if typed(a.span.lo, &mut a.params.iter()) {
+                                        r.typed_fns.insert(key(&b.id));
+                                    }
+                                    arrow_body(a, &graph.declared, &r.any_class)
+                                }
                                 // A named function expression's own name is a binding of its body.
-                                Expr::Fn(f) if f.ident.is_none() => function_body(&f.function, &graph.declared, &r.any_class, true),
+                                Expr::Fn(f) if f.ident.is_none() => {
+                                    if typed(f.function.span.lo, &mut f.function.params.iter().map(|p| &p.pat)) {
+                                        r.typed_fns.insert(key(&b.id));
+                                    }
+                                    function_body(&f.function, &graph.declared, &r.any_class, true)
+                                }
                                 _ => continue,
                             };
                             r.fn_bodies.insert(key(&b.id), (b.id.sym.to_string(), body));
@@ -2792,7 +2824,11 @@ impl<'r> Inliner<'r, '_> {
         let know = self.know();
         let is_struct = |c: BytePos| self.reg.class_at(c).is_some();
         let concerns = matches!(body.ret, Ret::Class(c, _) if is_struct(c)) || args.iter().any(|a| a.spread.is_none() && know.inst(&a.expr).is_some_and(|i| is_struct(i.class)));
-        if !concerns {
+        // Any other function only when it is small, about what the call itself is once written
+        // out, and an expression (`clamp`, `mix`, a lookup): one with statements before its
+        // `return` is a loop or a `throw` (`fail(msg)`), where the call's cost is not what matters
+        // and each site would repeat them. Not in a module's own statements, which run once.
+        if !concerns && (!on("fn-any") || body.cost > SMALL_FN || body.form == Form::Stmts || self.list != List::Block || self.reg.typed_fns.contains(&key(f))) {
             return None;
         }
         let tag = format!("{name} (function)");
@@ -5769,7 +5805,8 @@ pub fn run(graph: &mut ModuleGraph) -> Stats {
     let g = Global::scan(graph);
     let reg = Registry::build(graph, &g);
     let mut stats = Stats { classes: reg.classes.iter().map(|(k, c)| (k.clone(), c.name.clone())).collect(), ..Default::default() };
-    if reg.classes.is_empty() {
+    // Nothing to do without a struct class or a function a call could be replaced by.
+    if reg.classes.is_empty() && (reg.fn_bodies.is_empty() || !on("fn-any")) {
         return stats;
     }
     let mut preds = Vec::new();

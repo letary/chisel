@@ -35,7 +35,7 @@ fn input(main: &str, values: bool, fuse: bool, minify: bool) -> Input {
         format: Format::Esm,
         minify,
         fuse,
-        values,
+        number_hints: false, values,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,

@@ -40,7 +40,7 @@ fn build(main: &str, fuse: bool, minify: bool) -> String {
         format: Format::Esm,
         minify,
         fuse,
-        values: true,
+        number_hints: false, values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -869,4 +869,45 @@ for (let i = 0; i < 120; i++) {{\n\
         let n: usize = out.split(' ').next().unwrap().parse().unwrap();
         assert!(n >= 800, "{n} values");
     }
+}
+
+#[test]
+fn a_small_function_is_inlined_where_no_struct_is_concerned() {
+    // `clamp`, `mix` and `half` are expressions of a few nodes: their calls in a function's body
+    // are written out, each argument evaluated once, in order.
+    let main = format!(
+        "{PRINT}let n = 0\nconst next = (): number => ++n\n\
+const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v)\n\
+function mix(a: number, b: number, t: number): number {{ return a + (b - a) * t }}\n\
+const half = (v: number): number => v * 0.5\n\
+function f(k: number): string {{\n  const a = clamp(k * 3, 0, 4)\n  const b = mix(next(), next(), half(k))\n  return [a, b, clamp(next(), next(), next())].map(P).join()\n}}\n\
+console.log(f(1), f(-1), f(2.5), n)\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    assert!(!f.contains("clamp(") && !f.contains("mix(") && !f.contains("half("), "the calls are written out:\n{f}");
+    assert!(!f.contains("next("), "`next` is written out too:\n{f}");
+    assert_eq!(f.matches("++n").count(), 5, "each argument is evaluated once:\n{f}");
+}
+
+#[test]
+fn a_function_that_is_no_small_expression_stays_a_call() {
+    // A `throw` before the result, a loop, a body past the size, a recursion and a binding that
+    // is assigned stay calls; so does a small function's call in the module's own statements.
+    let main = format!(
+        "{PRINT}const fail = (m: string): never => {{ throw new Error(m) }}\n\
+function total(n: number): number {{ let s = 0; for (let i = 0; i < n; i++) s += i; return s }}\n\
+const wide = (a: number, b: number): number => a * a + b * b + a * b + (a - b) * (a + b) + a / (b + 1) + b / (a + 1) + (a > b ? a : b) + (a < b ? a : b)\n\
+const down = (n: number): number => (n <= 0 ? 0 : 1 + down(n - 1))\n\
+let swap = (v: number): number => v + 1\n\
+const small = (v: number): number => v + 2\n\
+function f(k: number): string {{\n  let e = \"\"\n  try {{ if (k < 0) fail(\"neg\") }} catch (x) {{ e = (x as Error).message }}\n  return [total(k), wide(k, 2), down(k), swap(k)].map(P).join() + e\n}}\n\
+console.log(f(3), f(-1), small(1))\nswap = (v) => v * 10\nconsole.log(f(2))\n"
+    );
+    let code = exact(&main);
+    let f = function(&code, "f");
+    for call in ["fail(", "total(", "wide(", "down(", "swap("] {
+        assert!(f.contains(call), "{call} stays a call:\n{f}");
+    }
+    assert!(code.contains("small(1)"), "a call in the module's statements stays:\n{code}");
 }

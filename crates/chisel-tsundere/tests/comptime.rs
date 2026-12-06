@@ -48,7 +48,7 @@ fn input(files: HashMap<String, String>, minify: bool, comptime: Options) -> Inp
         format: Format::Esm,
         minify,
         fuse: true,
-        values: true,
+        number_hints: false, values: true,
         assets: Default::default(),
         define: Default::default(),
         sourcemap: false,
@@ -330,7 +330,8 @@ fn without_the_evaluator_nothing_folds_and_the_program_is_the_same() {
     let main = format!("{HEX}const now = comptime(() => hex(\"#102030\"))();\nconsole.log(hex(\"#ff0000\"), now, Array.from(curve(1).fade().data).join());\n");
     let plain = without(files(&main, &[]), false);
     assert!(plain.error.is_none() && plain.diagnostics.is_empty(), "{:?}", plain.error);
-    assert!(!plain.code.contains("comptime") && !plain.code.contains("__chisel_ct") && plain.code.contains("hex(\"#ff0000\")") && plain.code.contains("(()=>hex(\"#102030\"))()"), "{}", plain.code);
+    // (The call in the arrow is written out, as any small function's is: `inline.rs`.)
+    assert!(!plain.code.contains("comptime") && !plain.code.contains("__chisel_ct") && plain.code.contains("hex(\"#ff0000\")") && plain.code.contains("\"#102030\""), "{}", plain.code);
     // The emit method is build-only: gone either way.
     assert!(!plain.code.contains("emit"), "{}", plain.code);
     // Switched off by the request: the same.

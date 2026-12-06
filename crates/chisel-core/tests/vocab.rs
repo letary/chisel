@@ -55,7 +55,7 @@ fn run_with_assets(main: &str, vocab: Option<Value>, assets: HashMap<String, Str
         format: Format::Esm,
         minify: false,
         fuse: true,
-        values: true,
+        number_hints: false, values: true,
         assets,
         define: Default::default(),
         sourcemap: false,

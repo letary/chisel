@@ -93,6 +93,23 @@ pub enum Hint {
     Dense(NumType),
     Elements(BytePos),
     Typed(TypedArray),
+    /// A number by its declaration: `number` on a variable, a parameter, a result, a property of
+    /// an object type or a field of an ordinary class (`f64` / `i32` on such a property or field
+    /// too). The engine reads such a place as a number in arithmetic (its `Hint::Number`).
+    Number,
+}
+
+impl Hint {
+    /// Whether the hint says only where numbers are: `number`, an object type or a class
+    /// (`fields`: the classes' hinted fields) whose hinted properties are all such.
+    pub fn numbers_only(&self, fields: &HashMap<BytePos, Vec<(String, Hint)>>, depth: usize) -> bool {
+        match self {
+            Hint::Number => true,
+            Hint::Object(ps) => ps.iter().all(|(_, h)| h.numbers_only(fields, depth + 1)),
+            Hint::Class(c) if depth < 8 => fields.get(c).is_some_and(|f| f.iter().all(|(_, h)| h.numbers_only(fields, depth + 1))),
+            _ => false,
+        }
+    }
 }
 
 /// The declared types of a bundle, each by where its node starts (see the module comment).
@@ -133,8 +150,55 @@ impl Types {
 
     /// Whether the program declares any type (the gates alone are the SDK's): a number type, a
     /// struct class or a hint.
+    /// A place declared `number` is a hint every TypeScript program has, and no declaration of
+    /// this kind: it is never an error, so it asks for no check.
     pub fn declared(&self) -> bool {
-        !self.bindings.is_empty() || !self.results.is_empty() || !self.structs.is_empty() || !self.hints.is_empty() || !self.hint_results.is_empty() || !self.fields.is_empty()
+        let said = |h: &Hint| !h.numbers_only(&self.fields, 0);
+        !self.bindings.is_empty()
+            || !self.results.is_empty()
+            || !self.structs.is_empty()
+            || self.hints.values().any(said)
+            || self.hint_results.values().any(said)
+            || self.fields.values().any(|f| f.iter().any(|(_, h)| said(h)))
+    }
+
+    /// Leaves out the hints of numbers (`Hint::Number`), and what is left empty without them: a
+    /// build that does not ask for them (`Input::number_hints`).
+    pub fn strip_numbers(&mut self) {
+        // `live`: the classes that still have a hinted field (a class's hint with none left says
+        // nothing). A field may name a class that loses its fields in turn: until nothing changes.
+        fn keep(h: &Hint, live: &dyn Fn(&BytePos) -> bool) -> Option<Hint> {
+            match h {
+                Hint::Number => None,
+                Hint::Class(c) if !live(c) => None,
+                Hint::Object(ps) => {
+                    let ps: Vec<(String, Hint)> = ps.iter().filter_map(|(n, h)| Some((n.clone(), keep(h, live)?))).collect();
+                    (!ps.is_empty()).then_some(Hint::Object(ps))
+                }
+                h => Some(h.clone()),
+            }
+        }
+        loop {
+            let before = self.fields.clone();
+            let live = |c: &BytePos| before.contains_key(c);
+            let next: HashMap<BytePos, Vec<(String, Hint)>> = before
+                .iter()
+                .filter_map(|(at, f)| {
+                    let f: Vec<(String, Hint)> = f.iter().filter_map(|(n, h)| Some((n.clone(), keep(h, &live)?))).collect();
+                    (!f.is_empty()).then_some((*at, f))
+                })
+                .collect();
+            let same = next == before;
+            self.fields = next;
+            if same {
+                break;
+            }
+        }
+        let fields = &self.fields;
+        let live = |c: &BytePos| fields.contains_key(c);
+        let map = |m: &HashMap<BytePos, Hint>| -> HashMap<BytePos, Hint> { m.iter().filter_map(|(at, h)| Some((*at, keep(h, &live)?))).collect() };
+        self.hints = map(&self.hints);
+        self.hint_results = map(&self.hint_results);
     }
 
     /// The types a function declares: its parameters' and its result's.

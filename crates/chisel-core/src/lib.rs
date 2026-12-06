@@ -65,6 +65,13 @@ pub struct Input {
     /// app marks `comptime` are evaluated whether or not, `comptime.rs`.)
     #[serde(default)]
     pub fuse: bool,
+    /// Hand the engine the places declared `number` as hints (`types::Hint::Number`: a field of an
+    /// ordinary class, a property of an object type, a variable, a parameter, a result), which it
+    /// reads as numbers in arithmetic. Off by default: compiled by the engine's JIT such code
+    /// runs about twice as fast, interpreted up to a quarter slower (each read is converted by an
+    /// instruction of its own), so it is for a build whose hosts compile.
+    #[serde(default)]
+    pub number_hints: bool,
     /// Owned values (`values.rs`): a field declared with a struct class's type is a value its
     /// object owns (a read is a copy, a write through the owner the owner's). On by default; off
     /// (`false`) bundles the classes as written, references all.
@@ -146,6 +153,7 @@ impl Default for Input {
             format: Format::default(),
             minify: false,
             fuse: false,
+            number_hints: false,
             values: true,
             assets: HashMap::new(),
             define: HashMap::new(),
@@ -449,6 +457,9 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         g.typing = Some(structs::Typing::take(&mut g, &inject_ids));
         (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
         (g.types.hints, g.types.hint_results, g.types.fields) = (s.hints, s.hint_results, s.fields);
+        if !input.number_hints {
+            g.types.strip_numbers();
+        }
         for (at, n) in s.numbers {
             g.types.bindings.entry(at).or_insert(n);
         }
