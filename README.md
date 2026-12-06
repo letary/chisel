@@ -108,8 +108,8 @@ ordinary program, the same expressions in the same order (`inline.rs`):
 The result is **bit-identical** on every engine: it is the same expressions substituted, never
 reassociated (`tests/inline.rs` runs each program with the pass and without, readable and minified,
 on node, among them randomized values through every inlined method of the SDK's math and through
-the branches, loops, aliases and Mat4 chains). The locals that hold a dissolved object's fields
-are typed by the tsundere engine's own inference, and the bindings that stay objects keep their
+the branches, loops, aliases and Mat4 chains). The locals that hold a dissolved object's `f64` fields
+are typed as the fields were (below), and the bindings that stay objects keep their
 predictions. An inlined body keeps its spans: a position in it (the bytecode's debug section, the
 text's source map) is the method's line, in the caller's frame. TypeScript's declarations are
 trusted as the engine's predictions trust them: a declared `Vec3` is taken to hold one, an
@@ -120,6 +120,14 @@ with `fromAxisAngle` / `normalize` and matrix chains (`CHISEL_INLINE_LOG` report
 `CHISEL_INLINE_SITES` each call kept and object left, with its code).
 
 Inlining runs before DCE, so a method no call reaches any more is dropped from the bundle.
+
+**What the engine is told of the code chisel makes.** A local that stands for an `f64` field of
+an object written out is named by its class's place (`inline::field_local`), and the engine's
+table lists those classes (`TypeTable::field_locals`): the engine types the local as the field
+was and converts a value written to it as the field's write did. Without it the object's removal
+took the field's type with it: `new Vec3(0, 0, 1)` left three integers, and every operation after
+them was generic (a ray tracer's main function: 108 generic arithmetic instructions, 3 with it;
+`crates/chisel-tsundere/tests/bytecode.rs` holds the whole chain, source to bytecode, to it).
 
 ### Owned values (`values.rs`; on by default, `"values": false` turns it off)
 

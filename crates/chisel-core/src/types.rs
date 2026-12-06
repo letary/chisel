@@ -93,6 +93,12 @@ pub enum Hint {
     Dense(NumType),
     Elements(BytePos),
     Typed(TypedArray),
+    /// An array of any other elements, or a tuple (`Enemy[]`, `unknown[]`, `[number, string]`):
+    /// only its `length` is predicted, an int32 (the engine's `Hint::Array`).
+    Array,
+    /// A string (`string`): its `length` an int32 and `charCodeAt` a number (the engine's
+    /// `Hint::String`).
+    String,
     /// A number by its declaration: `number` on a variable, a parameter, a result, a property of
     /// an object type or a field of an ordinary class (`f64` / `i32` on such a property or field
     /// too). The engine reads such a place as a number in arithmetic (its `Hint::Number`).

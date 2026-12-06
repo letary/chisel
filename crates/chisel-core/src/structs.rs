@@ -53,9 +53,11 @@ enum Raw {
     Num,
     /// A tuple type (`readonly [number, number, number]`): an array, never a number.
     Tuple,
-    /// A type no object of a class is: `string`, `boolean`, a literal type, `null`, `undefined`,
+    /// A type no object of a class is: `boolean`, a literal type, `null`, `undefined`,
     /// a function type.
     Prim,
+    /// `string`: as `Prim` to chisel, and the engine's hint of a string (`Hint::String`).
+    Str,
     /// `undefined` or `null` (an optional property's other member): no object of a class either,
     /// and what a number may be absent as (`number | undefined` is a number's hint).
     Nil,
@@ -131,6 +133,7 @@ fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
         TsType::TsKeywordType(k) => match k.kind {
             TsKeywordTypeKind::TsAnyKeyword | TsKeywordTypeKind::TsUnknownKeyword | TsKeywordTypeKind::TsObjectKeyword | TsKeywordTypeKind::TsIntrinsicKeyword => Raw::Other,
             TsKeywordTypeKind::TsUndefinedKeyword | TsKeywordTypeKind::TsNullKeyword => Raw::Nil,
+            TsKeywordTypeKind::TsStringKeyword => Raw::Str,
             _ => Raw::Prim,
         },
         TsType::TsLitType(_) | TsType::TsFnOrConstructorType(_) => Raw::Prim,
@@ -451,7 +454,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             Raw::Union(ts) => ts.iter().for_each(|t| self.structs_of(m, t, structs, out, depth + 1)),
-            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => {}
+            Raw::Array(_) | Raw::Object(_) | Raw::Num | Raw::Tuple | Raw::Prim | Raw::Str | Raw::Nil | Raw::Inter(_) | Raw::Other => {}
         }
     }
 
@@ -477,9 +480,9 @@ impl<'a> Resolver<'a> {
             },
             Raw::Array(e) => match (k.num)(m, e) {
                 Some(n) => Some(Hint::Dense(n)),
-                None => match self.hint(m, e, k, depth + 1)? {
-                    Hint::Struct(pos) => Some(Hint::Elements(pos)),
-                    _ => None,
+                None => match self.hint(m, e, k, depth + 1) {
+                    Some(Hint::Struct(pos)) => Some(Hint::Elements(pos)),
+                    _ => Some(Hint::Array),
                 },
             },
             Raw::Object(fields) => self.object(m, fields, k, depth + 1),
@@ -494,7 +497,9 @@ impl<'a> Resolver<'a> {
                 union_hint(hints.into_iter().flatten().filter(|h| *h != Hint::Number).collect())
             }
             Raw::Num => Some(Hint::Number),
-            Raw::Tuple | Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => None,
+            Raw::Tuple => Some(Hint::Array),
+            Raw::Str => Some(Hint::String),
+            Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => None,
         }
     }
 
@@ -617,7 +622,8 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
                     .fields
                     .iter()
                     .filter_map(|(n, t)| Some((n.clone(), if of_struct { r.hint(m, t, &keys, 0)? } else { r.field_hint(m, t, &keys, 0)? })))
-                    .filter(|(_, h)| !(of_struct && *h == Hint::Number))
+                    // Nor is a string or an array of anything a reference a struct may hold.
+                    .filter(|(_, h)| !(of_struct && matches!(h, Hint::Number | Hint::Array | Hint::String)))
                     .collect();
                 if !hinted.is_empty() {
                     fields.insert(c.pos, (m, hinted));
@@ -761,7 +767,7 @@ impl Resolver<'_> {
                 },
                 None => *free && TypedArray::of_name(n).is_some(),
             },
-            Raw::Num | Raw::Prim | Raw::Nil | Raw::Inter(_) | Raw::Other => false,
+            Raw::Num | Raw::Prim | Raw::Str | Raw::Nil | Raw::Inter(_) | Raw::Other => false,
         }
     }
 }
@@ -1026,7 +1032,7 @@ impl Typing {
     /// The properties an object member of [`Members`] requires (an object of it has each); `None`
     /// where that is not known.
     pub fn required(&self, t: &Ty) -> Option<Vec<String>> {
-        let optional = |r: &Raw| matches!(r, Raw::Union(ts) if ts.iter().any(|t| matches!(t, Raw::Prim | Raw::Nil)));
+        let optional = |r: &Raw| matches!(r, Raw::Union(ts) if ts.iter().any(|t| matches!(t, Raw::Prim | Raw::Str | Raw::Nil)));
         match &t.1 {
             Raw::Object(props) => Some(props.iter().filter(|(_, r)| !optional(r)).map(|(n, _)| n.clone()).collect()),
             Raw::Inter(parts) => {
@@ -1076,7 +1082,7 @@ fn collect_members(r: &Resolver, m: usize, t: &Raw, out: &mut Members, depth: us
         Raw::Inter(_) => out.objects.push(Ty(m, t.clone())),
         Raw::Object(_) => out.objects.push(Ty(m, t.clone())),
         Raw::Array(e) => out.arrays.push(Ty(m, (**e).clone())),
-        Raw::Num | Raw::Prim | Raw::Nil | Raw::Tuple => out.prims = true,
+        Raw::Num | Raw::Prim | Raw::Str | Raw::Nil | Raw::Tuple => out.prims = true,
         Raw::Other => out.any = true,
     }
 }

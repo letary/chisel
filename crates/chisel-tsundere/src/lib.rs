@@ -96,6 +96,8 @@ fn hint(h: &Hint) -> engine::Hint {
         Hint::Dense(n) => engine::Hint::DenseArray(num(*n)),
         Hint::Elements(p) => engine::Hint::StructArray(*p),
         Hint::Typed(t) => engine::Hint::TypedArray(typed(*t)),
+        Hint::Array => engine::Hint::Array,
+        Hint::String => engine::Hint::String,
         Hint::Number => engine::Hint::Number,
     }
 }
@@ -115,6 +117,9 @@ pub fn table(t: &types::Types) -> engine::TypeTable {
         hints: t.hints.iter().map(|(at, h)| (*at, hint(h))).collect(),
         result_hints: t.hint_results.iter().map(|(at, h)| (*at, hint(h))).collect(),
         field_hints: t.fields.iter().map(|(at, f)| (*at, f.iter().map(|(n, h)| (n.clone(), hint(h))).collect())).collect(),
+        // A local chisel made of a struct's `f64` field is named by its class's place
+        // (`inline::field_local`).
+        field_locals: t.structs.iter().filter(|(_, f)| f.iter().any(|(_, k)| *k == Some(NumType::F64))).map(|(at, _)| (*at, engine::NumType::F64)).collect(),
     }
 }
 

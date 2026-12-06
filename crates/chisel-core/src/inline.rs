@@ -167,6 +167,32 @@ fn fresh(name: &str) -> Ident {
     Ident::new(Atom::from(name), DUMMY_SP, SyntaxContext::empty().apply_mark(Mark::new()))
 }
 
+/// A local that stands for the `f64` field of an object written out as its fields (scalar
+/// replacement), of the struct class whose node starts at `class`: a fresh identity named `name`,
+/// whose place is the class's. The place is what tells the engine (`Types::structs` has the class
+/// there): the local is typed as the field was, and a write to it converts as the field's write
+/// did, which the object's removal took out. A field of another type, and a tuple's element, is a
+/// plain fresh local.
+fn field_local(name: &str, class: Option<BytePos>) -> Ident {
+    let mut id = fresh(name);
+    if let Some(at) = class {
+        id.span = swc_core::common::Span::new(at, at);
+        FIELD_LOCALS.with(|m| m.borrow_mut().insert(key(&id), at));
+    }
+    id
+}
+
+thread_local! {
+    /// The locals made by `field_local`, with their classes' places: a copy of one under another
+    /// name (an inlined body's local renamed, a value on its way to one) is one too.
+    static FIELD_LOCALS: std::cell::RefCell<HashMap<Key, BytePos>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// A fresh local named `name` that holds what `of` holds: a field's local when `of` is one.
+fn fresh_like(name: &str, of: &Key) -> Ident {
+    field_local(name, FIELD_LOCALS.with(|m| m.borrow().get(of).copied()))
+}
+
 fn is_ident(e: &Expr, k: &Key) -> bool {
     matches!(unparen(e), Expr::Ident(id) if key(id) == *k)
 }
@@ -3023,7 +3049,11 @@ impl<'r> Inliner<'r, '_> {
         }
         self.stack.push(stack);
         self.path.push(*site_key.last().unwrap());
-        let renames: HashMap<Key, Ident> = body.locals.iter().map(|k| (k.clone(), self.fresh(&k.0))).collect();
+        let renames: HashMap<Key, Ident> = body
+            .locals
+            .iter()
+            .map(|k| (k.clone(), if self.list == List::Module { self.fresh(&k.0) } else { fresh_like(&k.0, k) }))
+            .collect();
         for (k, r) in &renames {
             if body.assigned.contains(k) {
                 self.mutable.insert(key(r));
@@ -4755,7 +4785,7 @@ impl<'r> Dissolver<'r, '_> {
         for (i, s) in steps.into_iter().enumerate() {
             match s {
                 Step::Store(fi, x) => {
-                    let t = fresh(&format!("{}_new", locals[fi].sym));
+                    let t = fresh_like(&format!("{}_new", locals[fi].sym), &key(&locals[fi]));
                     self.note(&t, &x);
                     out.push(Step::Temp(t.clone(), x));
                     stores.push(Step::Store(fi, Expr::Ident(t)));
@@ -4898,7 +4928,8 @@ impl<'r> Dissolver<'r, '_> {
             if scan.fields.iter().any(|f| !fields.iter().any(|x| x.name == *f)) || fields.iter().any(|f| f.int) {
                 continue;
             }
-            let locals: Vec<Ident> = fields.iter().map(|f| fresh(&format!("{}_{}", b.id.sym, f.name))).collect();
+            let class = self.reg.any_class.get(ck).copied();
+            let locals: Vec<Ident> = fields.iter().map(|f| field_local(&format!("{}_{}", b.id.sym, f.name), class.filter(|_| f.num && !f.int))).collect();
             self.ctor_branched = false;
             let Some(steps) = self.model(&init, &shape, &locals) else { continue };
             if self.ctor_branched && step_values(&steps).iter().map(|x| size(*x)).sum::<usize>() > PATHS {
@@ -4953,7 +4984,11 @@ impl<'r> Dissolver<'r, '_> {
             ObjShape::Struct(c) => self.reg.classes[c].fields.clone(),
             ObjShape::Tuple(n) => (0..*n).map(|i| Field { name: Atom::from(i.to_string()), num: false, int: false }).collect(),
         };
-        let locals: Vec<Ident> = self.names(&shape).iter().map(|n| fresh(&format!("{}_{}", b.id.sym, n))).collect();
+        let class = match &shape {
+            ObjShape::Struct(c) => self.reg.any_class.get(c).copied(),
+            ObjShape::Tuple(_) => None,
+        };
+        let locals: Vec<Ident> = fields.iter().map(|f| field_local(&format!("{}_{}", b.id.sym, f.name), class.filter(|_| f.num && !f.int))).collect();
         for (f, l) in fields.iter().zip(&locals) {
             self.facts.temps.insert(key(l));
             if f.num {

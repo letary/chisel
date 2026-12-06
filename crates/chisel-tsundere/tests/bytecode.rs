@@ -131,3 +131,64 @@ fn a_number_is_a_hint_for_the_engine() {
     assert!(out.error.is_none(), "{:?}", out.error);
     assert!(!plain.contains("MulF") && !plain.contains("ToF64"), "{plain}");
 }
+
+/// The whole chain, source to bytecode: an object the inliner writes out as its fields leaves
+/// locals the engine types as the fields were (`inline::field_local`,
+/// `TypeTable::field_locals`). Integer literals in a struct's `f64` fields used to make every
+/// operation after them generic.
+#[test]
+fn a_struct_written_out_as_locals_is_typed_arithmetic() {
+    let main = "class Vec3 implements Struct {\n  x: f64; y: f64; z: f64\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n  cross(o: Vec3): Vec3 { return new Vec3(this.y * o.z - this.z * o.y, this.z * o.x - this.x * o.z, this.x * o.y - this.y * o.x) }\n  scale(k: f64): Vec3 { return new Vec3(this.x * k, this.y * k, this.z * k) }\n  dot(o: Vec3): f64 { return this.x * o.x + this.y * o.y + this.z * o.z }\n}\nfunction shade(k: f64, n: any): f64 {\n  const forward = new Vec3(0, 0, 1), up = new Vec3(0, 1, 0)\n  const right = forward.cross(up).scale(k)\n  const loose = new Vec3(n.a, n.b, 1)\n  return right.dot(new Vec3(1, 2, 3)) + right.x + loose.dot(right)\n}\nconsole.log(shade(0.5, { a: 1, b: 2 }))\n";
+    let files = [("/main.ts", main), ("/prelude.ts", PRELUDE)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let input = Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], fuse: true, ..Default::default() };
+    let mut text = String::new();
+    let out = chisel_core::bundle(
+        input,
+        Hooks {
+            check: Some(&chisel_tsundere::check),
+            tree: Some(&mut |tree: Tree| {
+                let table = chisel_tsundere::table(tree.types);
+                let (bytes, _) = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &table, &Default::default()).unwrap();
+                text = tsundere_vm::file::disassemble(&bytes).unwrap_or_default();
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    // The objects are gone from `shade`: no `new`, its vectors are locals.
+    assert!(out.code.contains("function shade") && !out.code[out.code.find("function shade").unwrap()..].contains("new Vec3"), "{}", out.code);
+    let shade: Vec<&str> = text.lines().skip_while(|l| !l.contains(" shade ")).skip(1).take_while(|l| !l.starts_with("fn ")).collect();
+    let count = |ops: &[&str]| shade.iter().filter(|l| l.split_whitespace().nth(1).is_some_and(|op| ops.contains(&op))).count();
+    let generic = count(&["Add", "Sub", "Mul", "Div", "AddK", "SubK", "MulK", "DivK", "Neg"]);
+    let typed = count(&["AddF", "SubF", "MulF", "DivF", "AddKF", "SubKF", "MulKF", "DivKF"]);
+    assert_eq!(generic, 0, "generic arithmetic in shade:\n{}", shade.join("\n"));
+    assert!(typed >= 8, "{}", shade.join("\n"));
+    // What is no number by the compiler's own knowledge (`n.a`) is converted where it is written.
+    assert!(count(&["ToF64"]) >= 2, "{}", shade.join("\n"));
+}
+
+/// A place declared an array of anything (or a tuple) reaches the engine as a hint of its
+/// `length`: the usual loop's bound is read as an int32 and compared so, with no other declaration.
+#[test]
+fn an_array_s_length_is_an_int32_for_the_engine() {
+    let main = "class Enemy { hp = 1 }\nfunction alive(list: Enemy[], extra: readonly [Enemy, Enemy]): number {\n  let n = 0\n  for (let i = 0; i < list.length; i++) if (list[i].hp > 0) n++\n  for (let j = 0; j < extra.length; j++) if (extra[j].hp > 0) n++\n  return n\n}\nconst a = new Enemy()\nconsole.log(alive([a, a], [a, a]), alive([], [a, a]))\n";
+    let files = [("/main.ts", main), ("/prelude.ts", PRELUDE)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let input = Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], ..Default::default() };
+    let mut text = String::new();
+    let out = chisel_core::bundle(
+        input,
+        Hooks {
+            check: Some(&chisel_tsundere::check),
+            tree: Some(&mut |tree: Tree| {
+                let table = chisel_tsundere::table(tree.types);
+                let (bytes, _) = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &table, &Default::default()).unwrap();
+                text = tsundere_vm::file::disassemble(&bytes).unwrap_or_default();
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let alive: Vec<&str> = text.lines().skip_while(|l| !l.contains(" alive ")).skip(1).take_while(|l| !l.starts_with("fn ")).collect();
+    let count = |op: &str| alive.iter().filter(|l| l.split_whitespace().nth(1) == Some(op)).count();
+    assert_eq!((count("GetLenW"), count("JLtW"), count("JLt")), (2, 2, 0), "{}", alive.join("\n"));
+}
