@@ -3,12 +3,16 @@
 
 mod common;
 
+#[path = "aspects.rs"]
+mod aspects;
 #[path = "bundle.rs"]
 mod bundle;
 #[path = "comptime.rs"]
 mod comptime;
 #[path = "flatten_ui.rs"]
 mod flatten_ui;
+#[path = "getters.rs"]
+mod getters;
 #[path = "host.rs"]
 mod host;
 #[path = "inline.rs"]

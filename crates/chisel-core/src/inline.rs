@@ -130,9 +130,9 @@ pub const BIG_SITES: usize = 2;
 pub const PATHS: usize = 30;
 
 /// Whether a form of the pass is on: `CHISEL_INLINE_OFF` (a comma-separated list: `branch`,
-/// `stmts`, `fn`, `fn-any`, `alias`, `ctor-branch`, `retry`, `big`) turns forms off to measure what each
+/// `stmts`, `fn`, `fn-any`, `alias`, `ctor-branch`, `retry`, `big`; `getters`: `getters.rs`) turns forms off to measure what each
 /// costs and gains.
-fn on(form: &str) -> bool {
+pub(crate) fn on(form: &str) -> bool {
     static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     !OFF.get_or_init(|| std::env::var("CHISEL_INLINE_OFF").unwrap_or_default().split(',').map(|s| s.trim().to_string()).collect()).iter().any(|s| s == form)
 }

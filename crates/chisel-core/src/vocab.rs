@@ -40,8 +40,8 @@ use serde::Deserialize;
 /// The manifest schema this chisel implements. Schema 2 added `types` (the struct marker among
 /// them); schema 3 added `comptime` (`comptime.rs`), `types.shared` and `compWrite.read` (the
 /// owned values, `values.rs`), and dropped `fusion.vec3`, `fusion.curve` and `compWrite.write` /
-/// `op`.
-pub const SCHEMA: u64 = 3;
+/// `op`; schema 4 added `aspects` (`aspects.rs`).
+pub const SCHEMA: u64 = 4;
 
 /// The oldest manifest schema this chisel reads: its fields are all this chisel's.
 pub const MIN_SCHEMA: u64 = 3;
@@ -59,6 +59,7 @@ pub struct Vocab {
     pub assets: Assets,
     pub types: Types,
     pub comptime: Comptime,
+    pub aspects: Aspects,
 }
 
 impl Vocab {
@@ -302,6 +303,33 @@ impl Default for Comptime {
     fn default() -> Self {
         Comptime { function: "comptime".into(), emit: "emit".into() }
     }
+}
+
+/// The attachable classes (`aspects.rs`): none by default.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Aspects {
+    /// The base class every aspect class extends (an inject export): `Aspect`. Empty: the pass
+    /// is off.
+    pub base: String,
+    /// The base of the classes a host carries one of (a scene's systems): `System`. They get no
+    /// loop.
+    pub single: String,
+    /// The static field that holds a class's accessor name: `aspect` (`static aspect = "body"`).
+    pub name: String,
+    /// The lookups by class on a host: `get` (the instance or undefined) and `has`.
+    pub get: String,
+    pub has: String,
+    /// The fields of an aspect that hold its host: `node`, `scene`.
+    pub hosts: Vec<String>,
+    /// The field every host has and nothing else does, its store: `_aspects`. Empty: only the
+    /// lookups on `this.<host>` are rewritten.
+    pub store: String,
+    /// Each update method and the static field its class's loop is left in: `update` →
+    /// `_tickUpdate`.
+    pub ticks: std::collections::BTreeMap<String, String>,
+    /// The instance field that keeps an aspect ticking in a paused frame: `updateWhilePaused`.
+    pub skip: String,
 }
 
 /// `list` contains `name`.

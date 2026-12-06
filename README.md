@@ -22,6 +22,12 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
 - **Owned values** — a class field declared with a struct class's type (`pos: Vec3`, in any class)
   is a value its object owns: laid out as the owner's own numbers, read as a copy, written through
   the owner, the same program on every engine.
+- **Getters written out** — `this.body` in a class's own code is the expression its getter
+  returns, where nothing but that getter can answer the read.
+- **Aspects** — an SDK's attachable classes (components a node carries, systems a scene carries)
+  are known to the build as a whole: a lookup by class (`node.get(Body)`) is a read of the node's
+  property, and each class gets the loop its instances are ticked with, the update method's body
+  written into it.
 
 Plus the usual: scope-hoisting linker, an import-free `inject` mechanism, the real SWC minifier
 (compress + mangle), source maps, ESM/IIFE output. Status: **working prototype**, see [PLAN.md](./PLAN.md).
@@ -308,6 +314,79 @@ its payload in the bundle, `{ _data: new Float32Array([…]) }`, and the builder
 go (a stop outside 0..1 or out of order, more than 8 stops, `.from()` after a stop, an unknown
 mode, a color that is none): such a constant chain is an error of the build at its place, any
 other throws where it runs. (chisel once mirrored the builders' bodies, `curve.rs`, and warned.)
+
+### Getters read on `this` (`getters.rs`; with `"fuse": true`)
+
+A class reaches what it is made of through getters, read on `this` all over its code, each read a
+call:
+
+```ts
+class Brain {
+  get body() { return this.node.get(Body) }
+  get lostFor() { return Sim.time - this.lastSeen }
+  step(dt) { if (this.lostFor > 3) this.body.stop() }   // (Sim.time - this.lastSeen) > 3, this.node.get(Body).stop()
+}
+```
+
+A read `this.g` in a class's instance code (its methods and accessors, its constructor, its
+fields' values, the arrows in them) is replaced by the getter's expression when the getter is `get
+g() { return E }` (no `super`, no `arguments`, at most 40 nodes) and nothing else can answer the
+read: no other class of the chain above has a member named `g` (a field there is the instance's
+own property), none below has one (an override), none of them has a member under a computed key,
+the chain above ends at a class that extends nothing, and every class below is a declaration (not
+a class expression, not a mixin's). What `E` reads on `this` is written out in turn. A use that
+is no plain read stays as written: `this.g()` passes `this` to the function the getter returns,
+`this.g++`, `delete this.g` and a pattern's target write. A getter with an effect still runs once
+per read, where the read is.
+
+One thing is taken from the declarations, not proved: that a class's accessors are the ones its
+declaration has. A program that redefines one at run time (`Object.defineProperty` on a prototype
+or an instance) is not seen. `CHISEL_INLINE_OFF=getters` turns the pass off, `CHISEL_GETTERS_LOG=1`
+prints its counts. On the LeCodes SDK a read of a neighbour inside a method (`this.body.intent`, the
+getter a lookup by class) takes 3 ns on the tsundere interpreter with this pass and the aspects pass, 10 with the getter
+still called, 21 with the getter written out and the lookup still a call; fps-demo has 502 such reads written out, for 0.4 % more code. It runs first of
+the passes on the unified identities, so the aspects pass
+below reads what it wrote out (`this.node.get(Body)` of a getter becomes `this.node.body`).
+
+### Aspects (`aspects`)
+
+An SDK with attachable classes keeps each instance twice on its host: in a store by its class
+(`node.get(Body)`) and, under the class's accessor name (`static aspect = "body"`), as a property
+(`node.body`). And every frame it calls each instance's update methods. The pass
+(`aspects.rs`, the vocabulary's `aspects` group: the base class, the names of the lookups, of the
+host fields, of the store, of the update methods and the static fields their loops go in) runs
+once the identities are unified, when every class of the program is in view:
+
+- **Lookups.** `R.get(C)` / `R.has(C)` of an aspect class `C` with a literal accessor name is the
+  property, behind the tests that make the property the store's answer; where a test fails the
+  call is made. *The receiver is a host*: `this.node` / `this.scene` in an aspect's own code is
+  one; a binding (`n`, `bot.node`) is tested by the field only hosts have (`n._aspects !== void
+  0`), so a `Map` keyed by classes still answers itself; any other receiver stays the call. *The
+  property is the class's*: it is when no other aspect class has the name; a class something
+  extends shares its name with it, and is tested by the instance's class (`n.body.constructor ===
+  Body`).
+
+  ```ts
+  this.node.get(Body)      // this.node.body
+  n.get(Body)              // (n._aspects !== void 0 ? n.body : n.get(Body))
+  n.has(Shape)             // (n._aspects !== void 0 && n.shape !== void 0 && n.shape.constructor === Shape ? true : n.has(Shape))
+  ```
+
+- **Loops.** The SDK ticks a phase class by class. For each aspect class that declares an update
+  method the pass leaves the class's loop beside it, `static _tickUpdate = [this.prototype.update,
+  function (items, n, dt, paused) { … }]`: the SDK's generic loop with the method's body in place
+  of the call (`this` written as the loop's instance, a `return` as the next turn). The SDK uses
+  it while the class's method is the one named beside it, so an override or a prototype changed at
+  run time ticks through the generic loop. A body that cannot move (`super`, `arguments`, a `var`,
+  a declaration of a function or a class, more than 600 nodes, more than one parameter) is called
+  from the loop, which still meets one class. A class the SDK attaches one of (a system) gets none.
+
+Measured on the LeCodes SDK (400 nodes of four aspects each, x64, ns): one `update` 34.6 → 13.8 on
+the tsundere interpreter and 2.5 → 1.7 on V8; a neighbour read through a getter (`get body() {
+return this.node.get(Body) }`) 53 → 30 and 6 → 2. In a game (fps-demo: 71 aspect classes) 156 of
+163 lookups are rewritten (the getters written out bring 62 of them into view) and 20 classes get
+a loop, 19 of them with the body written in.
+`CHISEL_ASPECTS_LOG=1` prints the counts.
 
 ### Host imports (`host`)
 
@@ -611,7 +690,8 @@ From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Ho
   [`fixtures/vocab.json`](fixtures/vocab.json), which the pass tests run on. Groups: `ui`,
   `signals`, `fusion` (`date`), `compWrite` (the native owners: `hook`, `read`, `list`, `axes`),
   `assets`, `types` (the declared number types and their gates, below, the struct marker,
-  `shared`), `comptime` (the marker function and its emit symbol's name). Role maps
+  `shared`), `comptime` (the marker function and its emit symbol's name), `aspects` (schema 4: the
+  attachable classes, above). Role maps
   (`fusion.date.methods`) name the SDK method each lowering mirrors — the lowering itself stays in
   chisel. The math types have none: they are struct classes, whose methods chisel reads from their
   source. `schema` is the manifest's contract version: a **newer** schema than this chisel
@@ -777,7 +857,10 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
 
 ## Tests
 
-`cargo test` covers strip/codegen, the linker, static & instance method DCE, the struct inliner and
+`cargo test` covers strip/codegen, the linker, static & instance method DCE, the getters read on
+`this` (`tests/getters.rs`: run on node with the pass and without), the aspects
+(`tests/aspects.rs`: run on node with the pass and without, readable and minified, on a model of an
+SDK's aspects in `fixtures/aspects-sdk/`), the struct inliner and
 scalar replacement (`tests/inline.rs`: run on node with the pass and without, on a copy of the SDK's
 math in `fixtures/math-sdk/`), the owned values (`tests/values.rs`, its programs in
 `tests/values_programs.rs`: run with the pass and without, readable and minified, with the inliner

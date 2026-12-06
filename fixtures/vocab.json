@@ -1,5 +1,5 @@
 {
-  "schema": 3,
+  "schema": 4,
   "ui": {
     "factories": [
       "UIColumn",
@@ -183,5 +183,23 @@
   "comptime": {
     "function": "comptime",
     "emit": "emit"
+  },
+  "aspects": {
+    "base": "Aspect",
+    "single": "System",
+    "name": "aspect",
+    "get": "get",
+    "has": "has",
+    "hosts": [
+      "node",
+      "scene"
+    ],
+    "store": "_aspects",
+    "ticks": {
+      "update": "_tickUpdate",
+      "updateBefore": "_tickBefore",
+      "updateFixed": "_tickFixed"
+    },
+    "skip": "updateWhilePaused"
   }
 }

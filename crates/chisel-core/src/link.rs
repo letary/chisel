@@ -1069,6 +1069,38 @@ pub fn link(
         crate::host::scan_all(cm, graph);
     }
 
+    // --- getters read on `this` written out (`getters.rs`): with the inliner's passes (`fuse`),
+    // first of them, so what a getter's expression holds is code of its class for every pass
+    // after (a lookup by class in it is the aspects pass's). ---
+    if passes.fuse && crate::inline::on("getters") {
+        let stats = crate::getters::run(graph);
+        if let Some(log) = std::env::var_os("CHISEL_GETTERS_LOG") {
+            let text = stats.report();
+            if log == "1" {
+                eprint!("{text}");
+            } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = std::io::Write::write_all(&mut f, text.as_bytes());
+            }
+        }
+    }
+
+    // --- aspects (`aspects.rs`): lookups by class become the hosts' properties, each class gets
+    // the loop the SDK ticks its instances with; on the unified identities, before every pass that
+    // reads the code as it will ship. ---
+    if let Some(base) = sdk_map.get(&Atom::from(vocab.aspects.base.as_str())).filter(|_| !vocab.aspects.base.is_empty()) {
+        let base = (base.sym.clone(), base.ctxt);
+        let single = sdk_map.get(&Atom::from(vocab.aspects.single.as_str())).map(|t| (t.sym.clone(), t.ctxt));
+        let stats = crate::aspects::run(graph, &vocab.aspects, &base, single.as_ref());
+        if let Some(log) = std::env::var_os("CHISEL_ASPECTS_LOG") {
+            let text = stats.report();
+            if log == "1" {
+                eprint!("{text}");
+            } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = std::io::Write::write_all(&mut f, text.as_bytes());
+            }
+        }
+    }
+
     // --- owned values (`values.rs`): a field declared with a struct class's type is its object's
     // value, written through the owner; after the identities are unified (a `new C` names its
     // class's binding), before `comptime` (which evaluates the program as it runs) and the

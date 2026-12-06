@@ -111,7 +111,8 @@ fn a_number_is_a_hint_for_the_engine() {
         },
     );
     assert!(out.error.is_none(), "{:?}", out.error);
-    assert!(text.contains("MulF") && text.contains("SubF") && text.matches("ToF64").count() >= 4, "{text}");
+    // Each property is read and converted by one instruction; the parameter by a gate.
+    assert!(text.contains("MulF") && text.contains("SubF") && text.matches("GetPropN").count() >= 3 && text.contains("ToF64"), "{text}");
     // Off unless the build asks: the same program is generic code.
     let files = [("/main.ts", main), ("/prelude.ts", PRELUDE)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let input = Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], ..Default::default() };

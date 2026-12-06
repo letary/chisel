@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use swc_core::common::{Globals, GLOBALS};
 
+pub mod aspects;
 pub mod comptime;
 pub mod emit;
 pub mod flatten_ui;
 pub mod fusion;
+pub mod getters;
 pub mod graph;
 pub mod host;
 pub mod inline;
