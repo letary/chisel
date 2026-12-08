@@ -19,6 +19,8 @@ mod host;
 mod inline;
 #[path = "json.rs"]
 mod json;
+#[path = "methods.rs"]
+mod methods;
 #[path = "modules.rs"]
 mod modules;
 #[path = "namespaces.rs"]

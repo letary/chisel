@@ -43,6 +43,12 @@
 //!   and no `throw`), at a call inside a function (a module's own statements run once): the call
 //!   is the costly part of such a function, and its body in the caller is typed with the caller's
 //!   code. Setters are not covered.
+//! - **Methods of an ordinary class, called on `this`.** A class that is no struct has no rule
+//!   that keeps its methods its own, so the whole program is read instead ([`this_methods`]):
+//!   `this.m(…)` in a class's instance code is the body of `m` when no class below overrides it,
+//!   no other member of the chain is named `m`, every class of the chain is in view and nothing
+//!   writes a property named `m` anywhere. Inlined as a small function is: an expression of at
+//!   most [`SMALL`] nodes, at a call inside a function.
 //! - **The `*Like` helpers**, recognised by form as the engine recognises them: a module-level
 //!   `(p) => p.F ?? p[N]` (or `p.F ?? p`). Called on a known struct instance with a field `F` it folds
 //!   to `p.F`; on an array literal (or a temp bound to one) to `p[N]` (an array has no `F`: chisel
@@ -130,7 +136,7 @@ pub const BIG_SITES: usize = 2;
 pub const PATHS: usize = 30;
 
 /// Whether a form of the pass is on: `CHISEL_INLINE_OFF` (a comma-separated list: `branch`,
-/// `stmts`, `fn`, `fn-any`, `alias`, `ctor-branch`, `retry`, `big`; `getters`: `getters.rs`) turns forms off to measure what each
+/// `stmts`, `fn`, `fn-any`, `alias`, `ctor-branch`, `retry`, `big`, `methods`; `getters`: `getters.rs`) turns forms off to measure what each
 /// costs and gains.
 pub(crate) fn on(form: &str) -> bool {
     static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -493,6 +499,10 @@ pub struct Registry {
     unresolved: HashSet<SyntaxContext>,
     /// The fields declared `f64[]` (or `i32[]`), by class.
     dense_fields: HashMap<BytePos, HashSet<Atom>>,
+    /// The methods a call `this.m(…)` in an ordinary class's instance code can only reach
+    /// ([`this_methods`]), by the class `this` is of (where its node starts) and the name: the
+    /// class that declares the method, a tag for the log, the body.
+    this_methods: HashMap<(BytePos, Atom), (Key, String, Body)>,
 }
 
 impl Registry {
@@ -1033,6 +1043,7 @@ impl Registry {
                 .iter()
                 .map(|(c, fs)| (*c, fs.iter().filter(|(_, h)| matches!(h, crate::types::Hint::Dense(_))).map(|(n, _)| Atom::from(n.as_str())).collect()))
                 .collect(),
+            this_methods: HashMap::new(),
         };
         let mut decls: Vec<&ClassDecl> = Vec::new();
         for m in &graph.modules {
@@ -1075,6 +1086,9 @@ impl Registry {
                     _ => {}
                 }
             }
+        }
+        if on("methods") {
+            r.this_methods = this_methods(graph, g, &decls, &r.any_class);
         }
         for c in decls {
             let pos = c.class.span.lo;
@@ -1325,6 +1339,292 @@ fn class_of(c: &ClassDecl, fields: Vec<Field>, declared: &Declared, classes: &Ha
         }
     }
     cls
+}
+
+// ---- methods called on `this` in ordinary classes ----------------------------------------------
+
+/// What the program does that a call `this.m(…)` must be held against: the bindings a class this
+/// pass does not read extends or mentions in its `extends` (a class expression, a class declared
+/// inside a function, a mixin's argument), and the property names something writes (`x.m = …`,
+/// `x.m++`, `x["m"] = …`, a pattern's target): an instance or a prototype given a member of its
+/// own under a method's name.
+struct MethodScan<'a> {
+    top: &'a HashSet<BytePos>,
+    classes: &'a HashMap<Key, BytePos>,
+    unseen: HashSet<Key>,
+    written: HashSet<Atom>,
+    /// The bindings a class is declared under at any depth (`class A {}`, `const A = class {}`).
+    declared: &'a HashSet<Key>,
+    /// The contexts of the modules' free names (globals).
+    free: &'a HashSet<SyntaxContext>,
+    /// Some class extends what is no class's name (a parameter, a call's result: a mixin): then a
+    /// class used as a value may be what it extends.
+    dynamic: bool,
+    /// The top-level classes used as values: anywhere but as what `new` makes, what a top-level
+    /// class extends, the object of a member or the right of `instanceof`.
+    values: HashSet<Key>,
+}
+
+/// The bindings a class is declared under, at any depth.
+struct ClassNames(HashSet<Key>);
+impl Visit for ClassNames {
+    fn visit_class_decl(&mut self, c: &ClassDecl) {
+        self.0.insert(key(&c.ident));
+        c.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &VarDeclarator) {
+        if let (Pat::Ident(b), Some(Expr::Class(_))) = (&d.name, d.init.as_deref().map(unparen)) {
+            self.0.insert(key(&b.id));
+        }
+        d.visit_children_with(self);
+    }
+}
+
+struct KeysOf<'a>(&'a mut HashSet<Key>);
+impl Visit for KeysOf<'_> {
+    fn visit_ident(&mut self, id: &Ident) {
+        self.0.insert(key(id));
+    }
+}
+
+impl MethodScan<'_> {
+    fn write(&mut self, m: &MemberExpr) {
+        match &m.prop {
+            MemberProp::Ident(n) => {
+                self.written.insert(n.sym.clone());
+            }
+            MemberProp::Computed(c) => {
+                if let Expr::Lit(Lit::Str(t)) = unparen(&c.expr) {
+                    if let Some(t) = t.value.as_str() {
+                        self.written.insert(Atom::from(t));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Visit for MethodScan<'_> {
+    fn visit_class(&mut self, c: &swc_core::ecma::ast::Class) {
+        let named = matches!(c.super_class.as_deref().map(unparen), Some(Expr::Ident(id)) if self.classes.contains_key(&key(id)));
+        if let Some(sc) = &c.super_class {
+            // A free name is a builtin (`extends Error`): no class of the program.
+            if !matches!(unparen(sc), Expr::Ident(id) if self.declared.contains(&key(id)) || self.free.contains(&id.ctxt)) {
+                self.dynamic = true;
+                sites_log(&format!("MIXIN a class extends what is no class's name: {}", show(sc)));
+            }
+            if !self.top.contains(&c.span.lo) || !named {
+                sc.visit_with(&mut KeysOf(&mut self.unseen));
+            }
+        }
+        // What a class extends by name is no use of it as a value.
+        for m in &c.body {
+            m.visit_with(self);
+        }
+        if let (Some(sc), false) = (&c.super_class, named) {
+            sc.visit_with(self);
+        }
+    }
+    fn visit_expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Ident(id) => {
+                if self.classes.contains_key(&key(id)) {
+                    self.values.insert(key(id));
+                }
+            }
+            Expr::New(n) if matches!(unparen(&n.callee), Expr::Ident(_)) => {
+                n.args.visit_with(self);
+            }
+            Expr::Member(m) if matches!(unparen(&m.obj), Expr::Ident(_)) => {
+                m.prop.visit_with(self);
+            }
+            Expr::Bin(b) if b.op == BinaryOp::InstanceOf && matches!(unparen(&b.right), Expr::Ident(_)) => {
+                b.left.visit_with(self);
+            }
+            _ => e.visit_children_with(self),
+        }
+    }
+    fn visit_prop(&mut self, p: &Prop) {
+        if let Prop::Shorthand(id) = p {
+            if self.classes.contains_key(&key(id)) {
+                self.values.insert(key(id));
+            }
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &AssignExpr) {
+        if let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left {
+            self.write(m);
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &UpdateExpr) {
+        if let Expr::Member(m) = unparen(&u.arg) {
+            self.write(m);
+        }
+        u.visit_children_with(self);
+    }
+    fn visit_pat(&mut self, p: &Pat) {
+        if let Pat::Expr(e) = p {
+            if let Expr::Member(m) = unparen(e) {
+                self.write(m);
+            }
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_simple_assign_target(&mut self, t: &SimpleAssignTarget) {
+        if let SimpleAssignTarget::Member(m) = t {
+            self.write(m);
+        }
+        t.visit_children_with(self);
+    }
+}
+
+/// The methods a call `this.m(…)` in an ordinary class's instance code can only reach, by the
+/// class `this` is of and the name.
+///
+/// A struct class's methods are its own for life (the engine's rule). An ordinary class has no
+/// such rule, so the whole program is read instead, as `getters.rs` reads it for a getter:
+///
+/// - **The method** is a plain instance method (no accessor, not static, a plain name) of the
+///   class or of a class above it, and the only instance member of that name in the chain above
+///   (a field there is the instance's own property, which wins).
+/// - **No class below has one** (an override: `this` may be its instance), and none of either
+///   side has an instance member under a computed key.
+/// - **Every class is in view**: the chain above ends at a class that extends nothing, each
+///   `extends` names a top-level class declaration whose binding nothing assigns, and no class
+///   this pass does not read (an expression, one declared in a function) extends the class or
+///   one below it. Where some class of the program extends what is neither a class's name nor
+///   a global (a mixin: `(K) => class extends K {}`), a class used as a value anywhere (an argument, a stored
+///   value) may be what it extends, and is taken as extended out of view.
+/// - **Nothing writes a property of that name** anywhere in the program (`x.m = f`, `x["m"] =
+///   f`): an instance or a prototype given its own `m` answers the call instead.
+///
+/// One thing is taken from the declarations and not proved, as for getters: a member defined at
+/// run time under a name the program does not spell at a write (`Object.defineProperty`,
+/// `Object.assign(this, options)`, `x[name] = f`) is not seen, and neither is a method called with
+/// another `this` (`C.prototype.run.call(other)`). `CHISEL_INLINE_OFF=methods` turns it off.
+fn this_methods(graph: &ModuleGraph, g: &Global, decls: &[&ClassDecl], classes: &HashMap<Key, BytePos>) -> HashMap<(BytePos, Atom), (Key, String, Body)> {
+    struct Info<'a> {
+        decl: &'a ClassDecl,
+        /// The class it extends: `Ok(None)` nothing, `Err` what is no top-level class's name.
+        parent: Result<Option<Key>, ()>,
+        /// Its instance members by name: a plain method, or anything else (`None`).
+        members: HashMap<Atom, Option<&'a Function>>,
+        computed: bool,
+    }
+    let top: HashSet<BytePos> = decls.iter().map(|c| c.class.span.lo).collect();
+    let mut names = ClassNames(HashSet::new());
+    for m in &graph.modules {
+        m.module.visit_with(&mut names);
+    }
+    let free: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
+    let mut scan = MethodScan { top: &top, classes, declared: &names.0, free: &free, unseen: HashSet::new(), written: HashSet::new(), dynamic: false, values: HashSet::new() };
+    for m in &graph.modules {
+        m.module.visit_with(&mut scan);
+    }
+    if scan.dynamic {
+        let values = std::mem::take(&mut scan.values);
+        scan.unseen.extend(values);
+    }
+    let mut infos: HashMap<Key, Info> = HashMap::new();
+    for c in decls {
+        let parent = match c.class.super_class.as_deref().map(unparen) {
+            None => Ok(None),
+            Some(Expr::Ident(id)) if classes.contains_key(&key(id)) => Ok(Some(key(id))),
+            Some(_) => Err(()),
+        };
+        let mut members: HashMap<Atom, Option<&Function>> = HashMap::new();
+        let mut computed = false;
+        for m in &c.class.body {
+            let (k, f): (&PropName, Option<&Function>) = match m {
+                ClassMember::Method(mm) if !mm.is_static => (&mm.key, (mm.kind == MethodKind::Method).then_some(&*mm.function)),
+                ClassMember::ClassProp(p) if !p.is_static => (&p.key, None),
+                // An accessor field's name is not read here: as a computed key, any name.
+                ClassMember::AutoAccessor(a) if !a.is_static => {
+                    computed = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            let n = match k {
+                PropName::Ident(n) => n.sym.clone(),
+                PropName::Str(t) if t.value.as_str().is_some() => Atom::from(t.value.as_str().unwrap()),
+                _ => {
+                    computed = true;
+                    continue;
+                }
+            };
+            // Two members of one name (a getter and a setter, a method declared twice): no method.
+            let f = if members.contains_key(&n) { None } else { f };
+            members.insert(n, f);
+        }
+        infos.insert(key(&c.ident), Info { decl: c, parent, members, computed });
+    }
+    // The classes below each one, and whether a class or one below it is extended out of view.
+    let mut below: HashMap<Key, Vec<Key>> = HashMap::new();
+    for (k, i) in &infos {
+        if let Ok(Some(p)) = &i.parent {
+            below.entry(p.clone()).or_default().push(k.clone());
+        }
+    }
+    let descendants = |k: &Key| -> Vec<Key> {
+        let mut out = Vec::new();
+        let mut work = vec![k.clone()];
+        while let Some(c) = work.pop() {
+            for d in below.get(&c).into_iter().flatten() {
+                out.push(d.clone());
+                work.push(d.clone());
+            }
+        }
+        out
+    };
+    let mut out = HashMap::new();
+    for (k, info) in &infos {
+        // A struct class's calls are the struct rules' (`Inliner::plan`).
+        if graph.types.structs.contains_key(&info.decl.class.span.lo) {
+            continue;
+        }
+        // The chain above, whole.
+        let mut chain = vec![k.clone()];
+        let mut whole = true;
+        loop {
+            let c = &infos[chain.last().unwrap()];
+            match &c.parent {
+                Ok(None) => break,
+                Ok(Some(p)) if infos.contains_key(p) && !chain.contains(p) => chain.push(p.clone()),
+                _ => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        let down = descendants(k);
+        let seen = |c: &Key| !g.assigned.contains(c) && !infos[c].computed;
+        if !whole || !chain.iter().all(seen) || !down.iter().all(seen) || scan.unseen.contains(k) || down.iter().any(|d| scan.unseen.contains(d)) {
+            continue;
+        }
+        let mut members: HashSet<&Atom> = HashSet::new();
+        for c in &chain {
+            members.extend(infos[c].members.keys());
+        }
+        for n in members {
+            if scan.written.contains(n) || &**n == "constructor" {
+                continue;
+            }
+            let owners: Vec<&Key> = chain.iter().filter(|c| infos[*c].members.contains_key(n)).collect();
+            let [owner] = owners.as_slice() else { continue };
+            let Some(f) = infos[*owner].members[n] else { continue };
+            if down.iter().any(|d| infos[d].members.contains_key(n)) {
+                continue;
+            }
+            let body = function_body(f, &graph.declared, classes, false);
+            let tag = format!("{}.{n} (on this)", infos[*owner].decl.ident.sym);
+            out.insert((info.decl.class.span.lo, n.clone()), ((*owner).clone(), tag, body));
+        }
+    }
+    out
 }
 
 // ---- what is known of the bindings -------------------------------------------------------------
@@ -2808,6 +3108,11 @@ impl<'r> Inliner<'r, '_> {
         if self.list == List::None {
             return None;
         }
+        if !getter && matches!(unparen(obj), Expr::This(_)) {
+            if let Some(plan) = self.plan_this(name, args, span, hoist) {
+                return Some(plan);
+            }
+        }
         let know = self.know();
         let (cls, body, inst, is_static) = if let Some(cls) = know.static_class(obj) {
             let b = if getter { cls.static_getters.get(name) } else { cls.statics.get(name) }?;
@@ -2834,6 +3139,20 @@ impl<'r> Inliner<'r, '_> {
         let mut plan = self.settle(tag, stack, body, off, nullish, args, span, hoist, class, site)?;
         plan.guard = needs_guard.then(|| name.clone());
         Some(plan)
+    }
+
+    /// A call `this.m(…)` in an ordinary class's instance code, of the one method it can reach
+    /// (`Registry::this_methods`): inlined where the method is small ([`SMALL`], the call being
+    /// the costly part of it) and an expression, at a call inside a function, as a small
+    /// function is (`plan_fn`).
+    fn plan_this(&mut self, name: &Atom, args: &[ExprOrSpread], span: Span, hoist: bool) -> Option<Plan<'r>> {
+        let (owner, tag, body) = self.reg.this_methods.get(&(self.this?, name.clone()))?;
+        if body.cost > SMALL || body.form == Form::Stmts || self.list != List::Block {
+            return None;
+        }
+        let stack = (owner.clone(), name.clone());
+        let site = format!("this.{name}({})", args.iter().map(|a| show(&a.expr)).collect::<Vec<_>>().join(", "));
+        self.settle(tag.clone(), stack, body, None, false, args, span, hoist, None, site)
     }
 
     /// A call of a top-level function whose binding never changes (`Registry::fn_bodies`), where
@@ -5840,8 +6159,8 @@ pub fn run(graph: &mut ModuleGraph) -> Stats {
     let g = Global::scan(graph);
     let reg = Registry::build(graph, &g);
     let mut stats = Stats { classes: reg.classes.iter().map(|(k, c)| (k.clone(), c.name.clone())).collect(), ..Default::default() };
-    // Nothing to do without a struct class or a function a call could be replaced by.
-    if reg.classes.is_empty() && (reg.fn_bodies.is_empty() || !on("fn-any")) {
+    // Nothing to do without a struct class, a function or a method a call could be replaced by.
+    if reg.classes.is_empty() && (reg.fn_bodies.is_empty() || !on("fn-any")) && reg.this_methods.is_empty() {
         return stats;
     }
     let mut preds = Vec::new();
