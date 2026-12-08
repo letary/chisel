@@ -15,6 +15,8 @@ mod flatten_ui;
 mod getters;
 #[path = "host.rs"]
 mod host;
+#[path = "infer.rs"]
+mod infer;
 #[path = "inline.rs"]
 mod inline;
 #[path = "json.rs"]

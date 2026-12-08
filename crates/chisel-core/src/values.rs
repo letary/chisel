@@ -2841,6 +2841,10 @@ pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<So
         know = Some(rw.k);
         graph.modules[mid].module = module;
     }
+    // The declared types go back to the graph: the inference after the linker reads them too
+    // (`infer.rs`).
+    drop(know);
+    graph.typing = Some(typing);
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("\n"));
     }

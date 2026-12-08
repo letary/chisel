@@ -187,7 +187,8 @@ engine's rules as written (`tsundere_vm::bundler::check`), whether the request a
 there fails the build, `path:line:col: message` in the module, one a line. With
 `CHISEL_TYPES_LOG=1` the back end reports on stderr what became of the types (how many the modules
 declared, how many the tree has, how many are typed, each one left out and why, how many locals the
-engine typed by inference); any other value is a file the report is appended to.
+engine typed by inference, and what chisel's own inference added and what it cost); any other
+value is a file the report is appended to.
 
 ## Hints
 
@@ -201,6 +202,27 @@ stored into it dense, a parameter so declared is a prediction only. A number typ
 name the module imports (`import { f64 } from "./typed"`, as the SDK's own modules write it) is
 resolved through the imports like the struct marker, and a gate imported by name is to the check
 a function of one parameter with the gate's result.
+
+An ordinary class's fields declared `f64` / `i32` (not optional) are typed fields
+(`Types::field_types`, the engine's `TypeTable::field_types`): a contract the engine keeps as it
+keeps a source's, each store converting, where the tree defines the field with an initialiser. The
+module that declares one is checked, and a typed field without an initialiser fails the build at
+its place, as it fails a source's compile.
+
+## What chisel infers
+
+Where nothing is written, chisel's own inference (`chisel_core::infer`, run on the linked tree for
+a back end) adds what TypeScript knows and the minified tree has lost: a binding initialised by a
+member read through declared fields, getters and properties, by an element of a declared array, by
+a call of a function or a method with a declared result; a `for…of`'s element and an array
+method's callback's parameters; a class's fields nobody annotated (`items = []`, `target = new
+Body()`, a parameter property), which make their class one with hinted fields; a function's
+result nobody annotated; an object literal's shape. They are hints, as the annotations' are, and
+only hints: never `f64` / `i32`, never a dense array. The text of the bundle is the same with them
+as without. For a measurement: `CHISEL_TYPES_INFER=off` (or a comma list of the rules: `locals`,
+`members`, `builtins`, `loops`, `fields`, `results`, `objects`) picks what it infers, and
+`CHISEL_TYPES_DUMP=<file>` writes the table the engine is handed, one entry a line, each by its
+module, its byte offset in the module as parsed and its rule (`written` for an annotation's).
 
 ## Compile-time evaluation
 

@@ -17,6 +17,7 @@ pub mod fusion;
 pub mod getters;
 pub mod graph;
 pub mod host;
+pub mod infer;
 pub mod inline;
 pub mod link;
 pub mod parse;
@@ -456,9 +457,9 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types);
         // What the inliner trusts of the declarations (`inline.rs`).
         g.declared = structs::declared(&g, &g.type_info, &inject_ids, &vocab.types);
-        g.typing = Some(structs::Typing::take(&mut g, &inject_ids));
+        g.typing = Some(structs::Typing::take(&mut g, &inject_ids, &vocab.types));
         (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
-        (g.types.hints, g.types.hint_results, g.types.fields) = (s.hints, s.hint_results, s.fields);
+        (g.types.hints, g.types.hint_results, g.types.fields, g.types.field_types) = (s.hints, s.hint_results, s.fields, s.field_types);
         if !input.number_hints {
             g.types.strip_numbers();
         }
@@ -484,7 +485,13 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         let mut diagnostics = Vec::new();
         let merged = link::link(&mut g, entry_id, &inject_ids, link::Passes { fuse: input.fuse, values: input.values }, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
         // After the linker: the inliner adds the locals it proves hold a struct's instance to the
-        // predictions.
+        // predictions, and the inference what flows into the places nobody annotated
+        // (`infer.rs`): for a back end, the one reader of the table.
+        if back_end.is_some() {
+            if let Some(typing) = &g.typing {
+                infer::run(&merged, &mut g.types, typing, input.number_hints, infer::Rules::from_env());
+            }
+        }
         let table = std::mem::take(&mut g.types);
         let imports: Vec<host::Import> = g.host.as_ref().map(|h| h.imports.clone()).unwrap_or_default();
         let globals = input.host.as_ref().map(host::Host::globals);

@@ -14,7 +14,8 @@
 //! (`tsundere_vm::bundler::bytecode_tree`). Before linking, the modules that declare them
 //! are checked by the same rules as written (`check`): an error there is the program's, and fails
 //! the build. With `CHISEL_TYPES_LOG` set (`1`: on stderr, else the file to append to), the back
-//! end reports what became of the types (`report`).
+//! end reports what became of the types (`report`); with `CHISEL_TYPES_DUMP` (a file) it writes
+//! the table itself, entry by entry (`chisel_core::types::dump`), for comparing it with another.
 //!
 //! The calls an app marks `comptime` are evaluated by the engine at build (`comptime.rs`): chisel
 //! builds the program, the engine runs it in a fresh context per expression, and chisel writes the
@@ -117,6 +118,7 @@ pub fn table(t: &types::Types) -> engine::TypeTable {
         hints: t.hints.iter().map(|(at, h)| (*at, hint(h))).collect(),
         result_hints: t.hint_results.iter().map(|(at, h)| (*at, hint(h))).collect(),
         field_hints: t.fields.iter().map(|(at, f)| (*at, f.iter().map(|(n, h)| (n.clone(), hint(h))).collect())).collect(),
+        field_types: t.field_types.iter().map(|(at, f)| (*at, f.iter().map(|(n, k)| (n.clone(), num(*k))).collect())).collect(),
         // A local chisel made of a struct's `f64` field is named by its class's place
         // (`inline::field_local`).
         field_locals: t.structs.iter().filter(|(_, f)| f.iter().any(|(_, k)| *k == Some(NumType::F64))).map(|(at, _)| (*at, engine::NumType::F64)).collect(),
@@ -220,6 +222,11 @@ pub fn bytecode(tree: Tree) -> Result<Vec<u8>, String> {
 pub fn bytecode_with(tree: Tree, options: &Options) -> Result<Vec<u8>, String> {
     let options = engine::Options { debug: options.debug, host: host_imports(tree.host) };
     let (bytes, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &table(tree.types), &options).map_err(|e| e.to_string())?;
+    // `CHISEL_TYPES_DUMP=<file>`: the table the engine was handed, entry by entry (`types::dump`),
+    // written over the file: a debugging aid, for comparing it with another table.
+    if let Some(path) = std::env::var_os("CHISEL_TYPES_DUMP") {
+        let _ = std::fs::write(path, types::dump(tree.types, tree.cm));
+    }
     // `CHISEL_TYPES_LOG=1`: the report on stderr; any other value is a file it is appended to.
     if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG").filter(|_| tree.types.declared()) {
         let text = report(&tree, &used);
@@ -271,14 +278,15 @@ pub fn report(tree: &Tree, used: &engine::TableReport) -> String {
             used.synthetic_property_reads,
         );
     }
-    let hints = tree.types.hints.len() + tree.types.hint_results.len() + tree.types.fields.len();
+    let hints = tree.types.hints.len() + tree.types.hint_results.len() + tree.types.fields.len() + tree.types.field_types.len();
     if hints > 0 {
         out += &format!(
-            "hints: {} declared ({} bindings, {} results, {} classes' fields), {} in the tree, {} taken; dense stores {}; guarded element reads {}, writes {}; member receivers read {}\n",
+            "hints: {} declared ({} bindings, {} results, {} classes' fields, {} classes' typed fields), {} in the tree, {} taken; dense stores {}; guarded element reads {}, writes {}; member receivers read {}\n",
             hints,
             tree.types.hints.len(),
             tree.types.hint_results.len(),
             tree.types.fields.len(),
+            tree.types.field_types.len(),
             chisel_core::structs::hints_present(tree.module, tree.types),
             used.hints,
             used.dense_stores,
@@ -475,14 +483,19 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
         let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             let (_, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap();
             let fields: Vec<Vec<(String, Option<chisel_core::types::NumType>)>> = tree.types.structs.values().cloned().collect();
-            seen = Some((used, fields, tree.types.predicted.len(), tree.types.predicted_results.len()));
+            let t = tree.types;
+            let bindings = t.predicted.keys().filter(|at| !t.inferred.contains_key(*at)).count();
+            let results = t.predicted_results.keys().filter(|at| !t.inferred.contains_key(*at)).count();
+            let inferred = t.predicted.keys().filter(|at| t.inferred.contains_key(*at)).count();
+            seen = Some((used, fields, bindings, results, inferred));
         }) });
         assert!(out.error.is_none(), "{:?}", out.error);
-        let (used, fields, bindings, results) = seen.unwrap();
+        let (used, fields, bindings, results, inferred) = seen.unwrap();
         let f64 = Some(chisel_core::types::NumType::F64);
         assert_eq!(fields, vec![vec![("x".to_string(), f64), ("y".to_string(), f64), ("z".to_string(), f64)]]);
-        // `v` of add, dot, sum (two), spin; the results of add and spin.
-        assert_eq!((bindings, results), (5, 2));
+        // Declared: `v` of add, dot, sum (two), spin; the results of add and spin. Inferred
+        // (`chisel_core::infer`): the app's `v`, which `add`'s result is.
+        assert_eq!((bindings, results, inferred), (5, 2, 1));
         assert_eq!(used.structs, 1, "{:?}", used.dropped);
         assert!(used.dropped.is_empty(), "{:?}", used.dropped);
         assert!(used.field_reads >= 6 && used.folded_reads >= 4, "{used:?}");

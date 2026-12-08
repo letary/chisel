@@ -11,8 +11,9 @@
 //!   alias another module exports is not followed. Each type is kept by where its node starts,
 //!   which the linker and the minifier keep, as they keep the places real names are found by
 //!   (`real_names.rs`): a variable's or a parameter's name (its `BindingIdent`), a function's node
-//!   (a `Function`, an `ArrowExpr`) for its result. A class field's type is not collected: the
-//!   engine has no typed fields.
+//!   (a `Function`, an `ArrowExpr`) for its result. A class's fields are `structs.rs`'s: a struct
+//!   class's in `Types::structs`, an ordinary class's in `Types::field_types` (its typed fields,
+//!   resolved through the modules as a struct's are).
 //! - **The gates** ([`gates`]): `f64(x)` / `i32(x)` are the SDK's functions (`+x`, `x | 0`), which
 //!   the minifier renames like any other, so the table names their declarations, found from the
 //!   inject entries through the vocabulary; the engine compiles a call of one to the conversion.
@@ -42,7 +43,7 @@ use crate::graph::{resolve_export, ModuleGraph};
 use crate::vocab;
 
 /// A declared number type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumType {
     F64,
     I32,
@@ -50,7 +51,7 @@ pub enum NumType {
 
 /// The element type of a typed array a hint names (`Float32Array` ...: the global constructors'
 /// names, which chisel knows as JS's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypedArray {
     Int8,
     Uint8,
@@ -141,6 +142,17 @@ pub struct Types {
     /// The fields a class (a struct class or another) declares with a hint, by where the class's
     /// node starts, in order.
     pub fields: HashMap<BytePos, Vec<(String, Hint)>>,
+    /// The instance fields an ordinary class (not a struct class) declares `f64` / `i32` and not
+    /// optional, by where the class's node starts, in order: a contract the engine keeps as it
+    /// keeps a TypeScript source's (its docs/language.md, "Typed fields": every store converts,
+    /// where the tree defines the field with an initialiser; a hint where it does not). A type,
+    /// not a number's hint: a build without `number_hints` keeps it.
+    pub field_types: HashMap<BytePos, Vec<(String, NumType)>>,
+    /// The entries chisel inferred (`infer.rs`) where nothing was written: each one's rule, by its
+    /// place (a binding's, a result's), and a class's field's by the class's place and the name.
+    /// What the debug dump says of an entry ([`dump`]); the engine is told nothing of it.
+    pub inferred: HashMap<BytePos, &'static str>,
+    pub inferred_fields: HashMap<(BytePos, String), &'static str>,
 }
 
 impl Types {
@@ -152,6 +164,7 @@ impl Types {
             && self.hints.is_empty()
             && self.hint_results.is_empty()
             && self.fields.is_empty()
+            && self.field_types.is_empty()
     }
 
     /// Whether the program declares any type (the gates alone are the SDK's): a number type, a
@@ -163,6 +176,7 @@ impl Types {
         !self.bindings.is_empty()
             || !self.results.is_empty()
             || !self.structs.is_empty()
+            || !self.field_types.is_empty()
             || self.hints.values().any(said)
             || self.hint_results.values().any(said)
             || self.fields.values().any(|f| f.iter().any(|(_, h)| said(h)))
@@ -212,6 +226,91 @@ impl Types {
         let params = f.params.iter().map(|p| if let Pat::Ident(b) = &p.pat { self.bindings.get(&b.id.span.lo).copied() } else { None }).collect();
         Signature { params, result: self.results.get(&f.span.lo).copied() }
     }
+}
+
+/// The table, entry by entry, for comparing it with another (`CHISEL_TYPES_DUMP`, the back end's):
+/// one JSON object a line, `{"kind", "path", "at", …, "rule"}`. `path` and `at` are where the
+/// entry's node starts: the module (its key in the file map) and the byte offset in its text as
+/// chisel parsed it. `kind` is `num` / `num_result` (`f64` / `i32`), `gate`, `struct` (its fields),
+/// `predicted` / `predicted_result` (a struct class), `hint` / `hint_result`, `fields` (a class's
+/// hinted fields, each with its rule) or `field_types`; a hint is `"array"`, `"string"`,
+/// `"number"`, `{"dense": "f64"}`, `{"typed": "Float32"}`, `{"struct" | "class" | "elements":
+/// [path, at]}` or `{"object": [[name, hint], …]}`. `rule` is `written` (an annotation) or the
+/// inference's rule that made it. Sorted, so two dumps of one build are the same text.
+pub fn dump(types: &Types, cm: &SourceMap) -> String {
+    use serde_json::{json, Value};
+    let place = |at: BytePos| -> (String, u32) {
+        if at.is_dummy() {
+            return (String::new(), 0);
+        }
+        let l = cm.lookup_byte_offset(at);
+        (l.sf.name.to_string(), l.pos.0)
+    };
+    let num = |n: NumType| match n {
+        NumType::F64 => "f64",
+        NumType::I32 => "i32",
+    };
+    fn hint(h: &Hint, place: &dyn Fn(BytePos) -> (String, u32)) -> Value {
+        let at = |p: BytePos| {
+            let (path, at) = place(p);
+            json!([path, at])
+        };
+        match h {
+            Hint::Struct(p) => json!({ "struct": at(*p) }),
+            Hint::Class(p) => json!({ "class": at(*p) }),
+            Hint::Elements(p) => json!({ "elements": at(*p) }),
+            Hint::Object(ps) => json!({ "object": ps.iter().map(|(n, h)| json!([n, hint(h, place)])).collect::<Vec<_>>() }),
+            Hint::Dense(n) => json!({ "dense": if *n == NumType::F64 { "f64" } else { "i32" } }),
+            Hint::Typed(t) => json!({ "typed": format!("{t:?}") }),
+            Hint::Array => json!("array"),
+            Hint::String => json!("string"),
+            Hint::Number => json!("number"),
+        }
+    }
+    let rule = |at: &BytePos| types.inferred.get(at).copied().unwrap_or("written");
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = |kind: &str, at: &BytePos, mut v: Value| {
+        let (path, off) = place(*at);
+        v["kind"] = json!(kind);
+        v["path"] = json!(path);
+        v["at"] = json!(off);
+        lines.push(v.to_string());
+    };
+    for (at, n) in &types.bindings {
+        line("num", at, json!({ "num": num(*n), "rule": rule(at) }));
+    }
+    for (at, n) in &types.results {
+        line("num_result", at, json!({ "num": num(*n), "rule": rule(at) }));
+    }
+    for (at, n) in &types.gates {
+        line("gate", at, json!({ "num": num(*n), "rule": "written" }));
+    }
+    for (at, f) in &types.structs {
+        line("struct", at, json!({ "fields": f.iter().map(|(n, k)| json!([n, k.map(num)])).collect::<Vec<_>>(), "rule": "written" }));
+    }
+    for (at, c) in &types.predicted {
+        line("predicted", at, json!({ "hint": hint(&Hint::Struct(*c), &place), "rule": rule(at) }));
+    }
+    for (at, c) in &types.predicted_results {
+        line("predicted_result", at, json!({ "hint": hint(&Hint::Struct(*c), &place), "rule": rule(at) }));
+    }
+    for (at, h) in &types.hints {
+        line("hint", at, json!({ "hint": hint(h, &place), "rule": rule(at) }));
+    }
+    for (at, h) in &types.hint_results {
+        line("hint_result", at, json!({ "hint": hint(h, &place), "rule": rule(at) }));
+    }
+    for (at, f) in &types.fields {
+        let fields: Vec<Value> = f.iter().map(|(n, h)| json!([n, hint(h, &place), types.inferred_fields.get(&(*at, n.clone())).copied().unwrap_or("written")])).collect();
+        line("fields", at, json!({ "fields": fields }));
+    }
+    for (at, f) in &types.field_types {
+        line("field_types", at, json!({ "fields": f.iter().map(|(n, k)| json!([n, num(*k)])).collect::<Vec<_>>(), "rule": "written" }));
+    }
+    lines.sort();
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// The declared types of a function's parameters (by position) and result.

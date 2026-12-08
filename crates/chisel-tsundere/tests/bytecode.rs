@@ -192,3 +192,106 @@ fn an_array_s_length_is_an_int32_for_the_engine() {
     let count = |op: &str| alive.iter().filter(|l| l.split_whitespace().nth(1) == Some(op)).count();
     assert_eq!((count("GetLenW"), count("JLtW"), count("JLt")), (2, 2, 0), "{}", alive.join("\n"));
 }
+
+/// The table with what chisel inferred (`chisel_core::infer`) taken out: the annotations' alone.
+fn written(t: &chisel_core::types::Types) -> chisel_core::types::Types {
+    let mut w = t.clone();
+    for at in t.inferred.keys() {
+        w.hints.remove(at);
+        w.predicted.remove(at);
+        w.hint_results.remove(at);
+        w.predicted_results.remove(at);
+    }
+    for (pos, name) in t.inferred_fields.keys() {
+        if let Some(f) = w.fields.get_mut(pos) {
+            f.retain(|(n, _)| n != name);
+        }
+    }
+    w.fields.retain(|_, f| !f.is_empty());
+    w
+}
+
+/// What chisel infers of the places nobody annotated (a loop's element, a callback's parameter,
+/// a field typed by its initialiser, a binding read off a chain of fields) reaches the engine as
+/// the annotations' hints do: the engine takes them, the file verifies, and the program prints
+/// what its text prints (with `TSUN_DEV`, the engine's `tsun-dev` binary: the run is skipped
+/// without it).
+#[test]
+fn what_chisel_infers_reaches_the_engine() {
+    let main = "class P {\n  tag = \"p\"\n  constructor(public x: number, public y: number) {}\n}\nclass Body {\n  name = \"b\"\n  pos = new P(1, 2)\n  step(k: number) { this.pos.x += k }\n}\nclass World { bodies: Body[] = [] }\nconst w = new World()\nfor (let i = 0; i < 3; i++) w.bodies.push(new Body())\nlet sum = 0\nfor (const b of w.bodies) {\n  b.step(2)\n  const p = b.pos\n  sum += p.x * p.y\n}\nw.bodies.forEach((b, i) => { sum += b.pos.y * i })\nconsole.log(sum, w.bodies.length, w.bodies[0].pos.tag)\n";
+    let files = [("/main.ts", main), ("/prelude.ts", PRELUDE)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let input = Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], minify: true, number_hints: true, ..Default::default() };
+    let mut made = None;
+    let out = chisel_core::bundle(
+        input,
+        Hooks {
+            check: Some(&chisel_tsundere::check),
+            tree: Some(&mut |tree: Tree| {
+                let opts = tsundere_vm::bundler::Options { debug: false, ..Default::default() };
+                let with = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &chisel_tsundere::table(tree.types), &opts).unwrap();
+                let without = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &chisel_tsundere::table(&written(tree.types)), &opts).unwrap();
+                made = Some((tree.types.inferred.len() + tree.types.inferred_fields.len(), with, without));
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let (inferred, (file, with), (_, without)) = made.unwrap();
+    assert!(inferred >= 4, "{inferred}");
+    assert!(with.hints > without.hints, "{with:?}\n{without:?}");
+    assert!(with.dropped.is_empty(), "{:?}", with.dropped);
+    tsundere_vm::file::verify(&file).unwrap();
+    if let Ok(tsun) = std::env::var("TSUN_DEV") {
+        let path = std::env::temp_dir().join(format!("chisel-infer-{}.tsb", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let run = std::process::Command::new(tsun).arg("run").arg(&path).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), "24 3 p\n");
+    }
+}
+
+/// An ordinary class's fields declared `f64` / `i32` reach the engine as its typed fields
+/// (`TypeTable::field_types`): a contract as in a TypeScript source, every store converting (an
+/// `i32` field takes 1.9 as 1: the engine's docs/language.md, "Typed fields"). One without an
+/// initialiser fails the check at its place, as it fails a source's compile.
+#[test]
+fn an_ordinary_class_s_typed_fields_are_contracts() {
+    let prelude = "export type f64 = number\nexport type i32 = number\n";
+    let main = "class Body {\n  hp: f64 = 100\n  n: i32 = 0\n  name = \"b\"\n  hit(k: number) { this.hp = this.hp - k; this.n = this.n + 1 }\n}\nconst b = new Body()\nb.hit(2.5)\n;(b as any).n = 1.9\nconsole.log(b.hp, b.n)\n";
+    let input = |main: &str| {
+        let files = [("/main.ts", main), ("/prelude.ts", prelude)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], minify: true, ..Default::default() }
+    };
+    let mut made = None;
+    let out = chisel_core::bundle(
+        input(main),
+        Hooks {
+            check: Some(&chisel_tsundere::check),
+            tree: Some(&mut |tree: Tree| {
+                let table = chisel_tsundere::table(tree.types);
+                let typed: Vec<Vec<(String, tsundere_vm::bundler::NumType)>> = table.field_types.values().cloned().collect();
+                made = Some((typed, chisel_tsundere::bytecode_with(tree, &Options { debug: false }).unwrap()));
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let (typed, file) = made.unwrap();
+    use tsundere_vm::bundler::NumType::{F64, I32};
+    assert_eq!(typed, vec![vec![("hp".to_string(), F64), ("n".to_string(), I32)]]);
+    tsundere_vm::file::verify(&file).unwrap();
+    if let Ok(tsun) = std::env::var("TSUN_DEV") {
+        let path = std::env::temp_dir().join(format!("chisel-fields-{}.tsb", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let run = std::process::Command::new(tsun).arg("run").arg(&path).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), "97.5 1\n");
+    }
+    // Declared without an initialiser: the module's error, at the field.
+    let bad = "class Bad {\n  x: f64\n  constructor() { this.x = 1 }\n}\nconsole.log(new Bad().x)\n";
+    let out = chisel_core::bundle(input(bad), Hooks { check: Some(&chisel_tsundere::check), ..Default::default() });
+    let e = out.error.expect("the check fails the build");
+    assert!(e.starts_with("/main.ts:2:3: the field `x` is declared f64: a typed field has an initialiser"), "{e}");
+}
