@@ -33,8 +33,9 @@
 //!   a typed array by its global name (`Float32Array`), an ordinary class whose fields are declared
 //!   with hints (its fields' hints go in `Types::fields`, as a struct class's own do) or types (a
 //!   typed class: its hint stands without number hints), an object literal type or an interface
-//!   with such properties. A union predicts its one member that is an instance, else its one other
-//!   hinted member.
+//!   with such properties (one declared `f64` / `i32` and not optional is a typed number,
+//!   `Hint::TypedNumber`, which stands without number hints too). A union predicts its one member
+//!   that is an instance, else its one other hinted member.
 
 use std::collections::{HashMap, HashSet};
 
@@ -556,14 +557,21 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The hint of an object type: each property's. A property declared `f64` / `i32` and not
+    /// optional is a contract (`Hint::TypedNumber`); an optional one (`props` made it a union with
+    /// `undefined`, as `f64 | undefined` is) a number's hint.
     fn object(&self, m: usize, fields: &[(String, Raw)], k: &HintKeys, depth: usize) -> Option<Hint> {
-        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), self.field_hint(m, t, k, depth)?))).collect();
+        let prop = |t: &Raw| match (k.num)(m, t) {
+            Some(n) => Some(Hint::TypedNumber(n)),
+            None => self.field_hint(m, t, k, depth),
+        };
+        let fields: Vec<(String, Hint)> = fields.iter().filter_map(|(n, t)| Some((n.clone(), prop(t)?))).collect();
         (!fields.is_empty()).then_some(Hint::Object(fields))
     }
 
-    /// The hint of a property or of an ordinary class's field declared `t`: `f64` / `i32` there
-    /// are numbers' hints too (a class's typed fields go to the engine as types besides:
-    /// `field_types`, `structs`).
+    /// The hint of an ordinary class's field (or an optional property) declared `t`: `f64` / `i32`
+    /// there are numbers' hints too (a class's typed fields go to the engine as types besides:
+    /// `field_types`, `structs`; an object type's own are `object`'s).
     fn field_hint(&self, m: usize, t: &Raw, k: &HintKeys, depth: usize) -> Option<Hint> {
         if (k.num)(m, t).is_some() { Some(Hint::Number) } else { self.hint(m, t, k, depth) }
     }
@@ -584,8 +592,8 @@ struct HintKeys<'a> {
 fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
     let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Struct(_) | Hint::Class(_) | Hint::Object(_)));
     // An object type that says only which properties are numbers yields to a class beside it
-    // (`P | { x: number; m: number }` is a `P`).
-    let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| *h == Hint::Number)));
+    // (`P | { x: number; m: f64 }` is a `P`).
+    let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| matches!(h, Hint::Number | Hint::TypedNumber(_)))));
     let one = |mut v: Vec<Hint>| {
         v.dedup();
         (v.len() == 1).then(|| v.pop().unwrap())

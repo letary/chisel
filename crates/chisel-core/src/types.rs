@@ -112,14 +112,22 @@ pub enum Hint {
     /// `Hint::String`).
     String,
     /// A number by its declaration: `number` on a variable, a parameter, a result, a property of
-    /// an object type or a field of an ordinary class (`f64` / `i32` on such a property or field
-    /// too). The engine reads such a place as a number in arithmetic (its `Hint::Number`).
+    /// an object type or a field of an ordinary class (`f64` / `i32` on such a field too, and on an
+    /// optional property). The engine reads such a place as a number in arithmetic (its
+    /// `Hint::Number`).
     Number,
+    /// A property of an object type or an interface declared `f64` / `i32` and not optional (`x?:
+    /// f64`, `f64 | undefined` are `Number`s), only in a `Hint::Object`: a number of the type by the
+    /// declaration's contract (the engine's `Hint::Typed`: a typed field's read off a predicted
+    /// object, a literal of the type made in a typed layout). A type, not a number's hint: a build
+    /// without `number_hints` keeps it.
+    TypedNumber(NumType),
 }
 
 impl Hint {
     /// Whether the hint says only where numbers are: `number`, an object type or a class
-    /// (`fields`: the classes' hinted fields) whose hinted properties are all such.
+    /// (`fields`: the classes' hinted fields) whose hinted properties are all such (a property's
+    /// `f64` / `i32`, `TypedNumber`, says a type).
     pub fn numbers_only(&self, fields: &HashMap<BytePos, Vec<(String, Hint)>>, depth: usize) -> bool {
         match self {
             Hint::Number => true,
@@ -248,7 +256,8 @@ impl Types {
     }
 
     /// Leaves out the hints of numbers (`Hint::Number`), and what is left empty without them: a
-    /// build that does not ask for them (`Input::number_hints`).
+    /// build that does not ask for them (`Input::number_hints`). A property's `f64` / `i32`
+    /// (`Hint::TypedNumber`) is a type and stays.
     pub fn strip_numbers(&mut self) {
         // `live`: the classes that still have a hinted field (a class's hint with none left says
         // nothing), and the typed classes (their fields' types are no hints). A field may name a
@@ -303,7 +312,8 @@ impl Types {
 /// hinted fields, each with its rule), `field_types` or `typed` (a typed class's fields), `target`
 /// (a member site's: its `callee` as `[path, at]`, `target` `method` / `getter`, `overridden`, its
 /// rule `class` / `name`, `infer::targets`); a hint is
-/// `"array"`, `"string"`, `"number"`, `{"dense": "f64"}`, `{"typed": "Float32"}`, `{"struct" |
+/// `"array"`, `"string"`, `"number"`, `{"number": "f64"}` (a property's typed number), `{"dense":
+/// "f64"}`, `{"typed": "Float32"}`, `{"struct" |
 /// "class" | "elements" | "class_array": [path, at]}` or `{"object": [[name, hint], …]}`. `rule` is `written` (an annotation) or the
 /// inference's rule that made it. Sorted, so two dumps of one build are the same text.
 pub fn dump(types: &Types, cm: &SourceMap) -> String {
@@ -335,6 +345,7 @@ pub fn dump(types: &Types, cm: &SourceMap) -> String {
             Hint::Array => json!("array"),
             Hint::String => json!("string"),
             Hint::Number => json!("number"),
+            Hint::TypedNumber(n) => json!({ "number": if *n == NumType::F64 { "f64" } else { "i32" } }),
         }
     }
     let rule = |at: &BytePos| types.inferred.get(at).copied().unwrap_or("written");

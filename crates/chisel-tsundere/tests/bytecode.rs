@@ -132,6 +132,81 @@ fn a_number_is_a_hint_for_the_engine() {
     assert!(!plain.contains("MulF") && !plain.contains("ToF64"), "{plain}");
 }
 
+/// A property of an interface or an object literal type declared `f64` / `i32` and not optional
+/// reaches the engine as a typed number (`Hint::TypedNumber`, the engine's `Hint::Typed`): its read
+/// off a predicted object is a typed field's (`GetFieldNF` / `GetFieldNW`), and a literal passed
+/// for the type is made in its typed layout, an `i32` taking 2.9 as 2 (the engine's
+/// docs/objects.md, "Literal layouts"). An optional one (`r?: f64`, `f64 | undefined`) is a
+/// number's hint, as `number` is (`GetPropN`), and only with `number_hints`; the typed ones are
+/// types, kept without.
+#[test]
+fn a_property_declared_f64_or_i32_is_a_typed_number() {
+    use chisel_core::types::{Hint, NumType};
+    let prelude = "export type f64 = number\nexport type i32 = number\n";
+    let main = "interface Body { x: f64; n: i32; r?: f64; u: f64 | undefined; w: number }\n\
+function step(b: Body, dt: number): number {\n  return b.x * dt + b.n * 2 + b.w * 3\n}\n\
+function area(s: { w: f64; h: i32 }): number {\n  return s.w * s.h\n}\n\
+console.log(step({ x: 1.5, n: 2.9, u: undefined, w: 4 }, 2), area({ w: 0.5, h: 3.7 }))\n";
+    let build = |number_hints: bool| {
+        let files = [("/main.ts", main), ("/prelude.ts", prelude)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let input = Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], number_hints, ..Default::default() };
+        let mut made = None;
+        let out = chisel_core::bundle(
+            input,
+            Hooks {
+                check: Some(&chisel_tsundere::check),
+                tree: Some(&mut |tree: Tree| {
+                    let objects: Vec<Hint> = tree.types.hints.values().filter(|h| matches!(h, Hint::Object(_))).cloned().collect();
+                    let table = chisel_tsundere::table(tree.types);
+                    let (bytes, used) = tsundere_vm::bundler::bytecode_tree(tree.module, tree.cm, tree.names, &table, &Default::default()).unwrap();
+                    let text = tsundere_vm::file::disassemble(&bytes).unwrap_or_default();
+                    made = Some((objects, tree.types.declared(), text, used, chisel_tsundere::bytecode_with(tree, &Options { debug: false }).unwrap()));
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        made.unwrap()
+    };
+    let typed = |n: &str, k| (n.to_string(), Hint::TypedNumber(k));
+    let number = |n: &str| (n.to_string(), Hint::Number);
+    let (objects, declared, text, used, file) = build(true);
+    let body = Hint::Object(vec![typed("x", NumType::F64), typed("n", NumType::I32), number("r"), number("u"), number("w")]);
+    let rect = Hint::Object(vec![typed("w", NumType::F64), typed("h", NumType::I32)]);
+    assert!(objects.contains(&body) && objects.contains(&rect), "{objects:?}");
+    // A property's `f64` / `i32` is a declared type: the modules are checked.
+    assert!(declared);
+    assert!(used.dropped.is_empty(), "{:?}", used.dropped);
+    let count = |lines: &[&str], op: &str| lines.iter().filter(|l| l.split_whitespace().nth(1) == Some(op)).count();
+    let (step, area) = (function(&text, "step"), function(&text, "area"));
+    assert_eq!((count(&step, "GetFieldNF"), count(&step, "GetFieldNW"), count(&step, "GetPropN")), (1, 1, 1), "{}", step.join("\n"));
+    assert_eq!((count(&area, "GetFieldNF"), count(&area, "GetFieldNW")), (1, 1), "{}", area.join("\n"));
+    // The literals passed for the types are made in their typed layouts.
+    assert!(text.contains("typed {x: F64, n: I32, u, w}") && text.contains("typed {w: F64, h: I32}"), "{text}");
+    tsundere_vm::file::verify(&file).unwrap();
+    if let Ok(tsun) = std::env::var("TSUN_DEV") {
+        let path = std::env::temp_dir().join(format!("chisel-props-{}.tsb", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let run = std::process::Command::new(tsun).arg("run").arg(&path).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        // `n` and `h` are int32s: 1.5 * 2 + 2 * 2 + 4 * 3, 0.5 * 3 (node prints 20.8 1.85).
+        assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), "19 1.5\n");
+    }
+    // Without `number_hints` the numbers' hints are gone, the typed numbers stay: `area` reads both
+    // typed, `step` its `n` (`b.x * dt` is generic code there: `dt` is a `number`, no hint now).
+    let (objects, _, text, _, _) = build(false);
+    assert!(objects.contains(&Hint::Object(vec![typed("x", NumType::F64), typed("n", NumType::I32)])) && objects.contains(&rect), "{objects:?}");
+    let (step, area) = (function(&text, "step"), function(&text, "area"));
+    assert_eq!((count(&area, "GetFieldNF"), count(&area, "GetFieldNW")), (1, 1), "{}", area.join("\n"));
+    assert_eq!((count(&step, "GetFieldNW"), count(&step, "GetPropN")), (1, 0), "{}", step.join("\n"));
+}
+
+/// The instructions of the function `f` in a disassembly.
+fn function<'a>(text: &'a str, f: &str) -> Vec<&'a str> {
+    text.lines().skip_while(|l| !l.contains(&format!(" {f} "))).skip(1).take_while(|l| !l.starts_with("fn ")).collect()
+}
+
 /// The whole chain, source to bytecode: an object the inliner writes out as its fields leaves
 /// locals the engine types as the fields were (`inline::field_local`,
 /// `TypeTable::field_locals`). Integer literals in a struct's `f64` fields used to make every

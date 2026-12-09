@@ -107,6 +107,7 @@ fn hint(h: &Hint) -> engine::Hint {
         Hint::Array => engine::Hint::Array,
         Hint::String => engine::Hint::String,
         Hint::Number => engine::Hint::Number,
+        Hint::TypedNumber(n) => engine::Hint::Typed(num(*n)),
     }
 }
 

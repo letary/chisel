@@ -39,7 +39,9 @@
 //!   class a field typed here makes hinted makes the annotations that name it hints too
 //!   (`rehint`). Never an `f64` / `i32` (a type the engine holds to its rules) and never a dense
 //!   array (a place so declared converts the arrays stored into it): what this pass says can only
-//!   be a prediction. A number's hint only with `number_hints`, as the annotations'.
+//!   be a prediction. (A declared object type it names comes as the annotation's hint, its
+//!   properties' `f64` / `i32` with it; an object literal's shape has numbers' hints only.) A
+//!   number's hint only with `number_hints`, as the annotations'.
 //! - **Rules** (`Rules`, each a source of knowledge; `CHISEL_TYPES_INFER` picks them for a
 //!   measurement, all by default): `locals` (literals, `new`, `this`, operators, names), `members`
 //!   (reads and calls through declared types), `builtins` (`Math`, the string, array and number
