@@ -53,6 +53,10 @@ use swc_core::ecma::visit::{Visit, VisitMutWith, VisitWith};
 use crate::structs::{self, Typing};
 use crate::types::{Hint, NumType, TypedArray, Types};
 
+// A measurement over the inference's results (`CHISEL_SITES_DUMP`): no pass.
+mod sites;
+pub use sites::{dump as sites, keys as site_keys};
+
 /// The sources of knowledge the inference uses (see the module comment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rules {

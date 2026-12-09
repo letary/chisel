@@ -490,13 +490,26 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         if back_end.is_some() {
             if let Some(typing) = &g.typing {
                 infer::run(&merged, &mut g.types, typing, input.number_hints, infer::Rules::from_env());
+                // `CHISEL_SITES_DUMP=<file>`: a measurement of the member sites (`infer::sites`).
+                if let Some(path) = std::env::var_os("CHISEL_SITES_DUMP") {
+                    let _ = std::fs::write(path, infer::sites(&merged, typing, &cm, &names));
+                }
             }
         }
         let table = std::mem::take(&mut g.types);
         let imports: Vec<host::Import> = g.host.as_ref().map(|h| h.imports.clone()).unwrap_or_default();
         let globals = input.host.as_ref().map(host::Host::globals);
         let (cm_of, names_of, types_of, host_of) = (&cm, &names, &table, imports.as_slice());
-        let mut tree = back_end.map(|f| move |module: &swc_core::ecma::ast::Module| f(Tree { module, cm: cm_of, names: names_of, types: types_of, host: host_of }));
+        let mut tree = back_end.map(|f| {
+            move |module: &swc_core::ecma::ast::Module| {
+                // With `CHISEL_SITES_DUMP`, the member sites of the tree the back end gets, beside it.
+                if let Some(mut path) = std::env::var_os("CHISEL_SITES_DUMP") {
+                    path.push(".min");
+                    let _ = std::fs::write(path, infer::site_keys(module));
+                }
+                f(Tree { module, cm: cm_of, names: names_of, types: types_of, host: host_of })
+            }
+        });
         let (code, map) = emit::codegen(&cm, &merged, input.minify, input.sourcemap, &table, globals.as_ref(), tree.as_mut().map(|f| f as &mut dyn FnMut(&swc_core::ecma::ast::Module)))?;
         // The IIFE wrapper must not add a leading line, or every source-map line would shift by one.
         let code = match input.format {

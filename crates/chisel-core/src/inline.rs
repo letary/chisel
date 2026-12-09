@@ -987,6 +987,18 @@ fn function_body(f: &Function, declared: &Declared, classes: &HashMap<Key, ByteP
     body_of(params, why, stmts, f.span.lo, declared, classes, function)
 }
 
+/// A method's body as this pass reads it, for a measurement (`infer::sites`): its size in nodes,
+/// why it is not inlinable (`None`: it is) and its form (`line`, `branch`, `stmts`).
+pub(crate) fn measure(f: &Function) -> (usize, Option<&'static str>, &'static str) {
+    let b = function_body(f, &Declared::default(), &HashMap::new(), false);
+    let form = match b.form {
+        Form::Line => "line",
+        Form::Branch => "branch",
+        Form::Stmts => "stmts",
+    };
+    (b.cost, b.why_not, form)
+}
+
 /// An arrow function's body as a function's: an expression body is its `return`.
 fn arrow_body(a: &ArrowExpr, declared: &Declared, classes: &HashMap<Key, BytePos>) -> Body {
     let why = if a.is_generator || a.is_async { Some("a generator or an async function") } else { None };
