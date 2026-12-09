@@ -172,6 +172,46 @@ pub struct Types {
     /// What the debug dump says of an entry ([`dump`]); the engine is told nothing of it.
     pub inferred: HashMap<BytePos, &'static str>,
     pub inferred_fields: HashMap<(BytePos, String), &'static str>,
+    /// The function a call `x.m(...)` or a read `x.p` most likely reaches, by where the member's
+    /// name starts (`infer::targets`): a hint the engine may inline the function's body behind a
+    /// guard by (its `TypeTable::targets`), never trusted.
+    pub targets: HashMap<BytePos, Target>,
+    /// Every call `x.m(...)` and read `x.p` the target pass read, by where the member's name
+    /// starts: whether it is a call, and why it has no target (`None`: it has one). What the
+    /// back end's report counts the handed tree's sites by; the engine is told nothing of it.
+    pub member_sites: HashMap<BytePos, (bool, Option<&'static str>)>,
+}
+
+/// The function a member site reaches, as far as chisel knows (`Types::targets`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// Where the callee's `Function` node starts (the key `results` uses for it).
+    pub func: BytePos,
+    pub kind: TargetKind,
+    pub source: TargetSource,
+    /// A class below the receiver's declared class has a member of the name: an instance of it
+    /// misses the guard (a polymorphic site).
+    pub overridden: bool,
+}
+
+/// What the site does with its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetKind {
+    /// `x.m(...)` calls the method (an instance's, or a class's static one: `C.m(...)`).
+    Method,
+    /// `x.p` runs the getter.
+    Getter,
+}
+
+/// What named a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetSource {
+    /// The receiver's class (`this`, a declared or inferred type, `new C`, a class binding): the
+    /// member that class and the classes it extends resolve the name to.
+    Class,
+    /// No class is known of the receiver, and exactly one class of the program declares a member
+    /// of the name, of the site's kind (a weaker guess).
+    Name,
 }
 
 impl Types {
@@ -260,7 +300,9 @@ impl Types {
 /// entry's node starts: the module (its key in the file map) and the byte offset in its text as
 /// chisel parsed it. `kind` is `num` / `num_result` (`f64` / `i32`), `gate`, `struct` (its fields),
 /// `predicted` / `predicted_result` (a struct class), `hint` / `hint_result`, `fields` (a class's
-/// hinted fields, each with its rule), `field_types` or `typed` (a typed class's fields); a hint is
+/// hinted fields, each with its rule), `field_types` or `typed` (a typed class's fields), `target`
+/// (a member site's: its `callee` as `[path, at]`, `target` `method` / `getter`, `overridden`, its
+/// rule `class` / `name`, `infer::targets`); a hint is
 /// `"array"`, `"string"`, `"number"`, `{"dense": "f64"}`, `{"typed": "Float32"}`, `{"struct" |
 /// "class" | "elements" | "class_array": [path, at]}` or `{"object": [[name, hint], …]}`. `rule` is `written` (an annotation) or the
 /// inference's rule that made it. Sorted, so two dumps of one build are the same text.
@@ -337,6 +379,18 @@ pub fn dump(types: &Types, cm: &SourceMap) -> String {
     }
     for (at, f) in &types.typed {
         line("typed", at, json!({ "fields": f.iter().map(|(n, k)| json!([n, k.map(num)])).collect::<Vec<_>>(), "rule": "written" }));
+    }
+    for (at, t) in &types.targets {
+        let (path, off) = place(t.func);
+        let kind = match t.kind {
+            TargetKind::Method => "method",
+            TargetKind::Getter => "getter",
+        };
+        let rule = match t.source {
+            TargetSource::Class => "class",
+            TargetSource::Name => "name",
+        };
+        line("target", at, json!({ "callee": [path, off], "target": kind, "overridden": t.overridden, "rule": rule }));
     }
     lines.sort();
     let mut out = lines.join("\n");

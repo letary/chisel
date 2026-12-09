@@ -488,12 +488,16 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         // After the linker: the inliner adds the locals it proves hold a struct's instance to the
         // predictions, and the inference what flows into the places nobody annotated
         // (`infer.rs`): for a back end, the one reader of the table.
+        // With them the function each member site reaches, for the engine to inline
+        // (`Types::targets`; `CHISEL_TARGETS=0` turns them off, an A/B measurement's switch).
         if back_end.is_some() {
             if let Some(typing) = &g.typing {
-                infer::run(&merged, &mut g.types, typing, input.number_hints, infer::Rules::from_env());
-                // `CHISEL_SITES_DUMP=<file>`: a measurement of the member sites (`infer::sites`).
+                let targets = std::env::var("CHISEL_TARGETS").map_or(true, |v| v != "0");
+                infer::run(&merged, &mut g.types, typing, input.number_hints, infer::Rules::from_env(), targets);
+                // `CHISEL_SITES_DUMP=<file>`: a measurement of the member sites (`infer::sites`),
+                // each with its target or why it has none.
                 if let Some(path) = std::env::var_os("CHISEL_SITES_DUMP") {
-                    let _ = std::fs::write(path, infer::sites(&merged, typing, &cm, &names));
+                    let _ = std::fs::write(path, infer::sites(&merged, typing, &cm, &names, &g.types));
                 }
             }
         }

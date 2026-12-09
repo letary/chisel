@@ -11,3 +11,5 @@ mod comptime;
 mod values;
 #[path = "typed.rs"]
 mod typed;
+#[path = "targets.rs"]
+mod targets;

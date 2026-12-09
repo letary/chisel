@@ -47,6 +47,9 @@
 //!   `fields` (fields nobody annotated), `results` (functions nobody annotated), `objects` (an
 //!   object literal's shape). Each entry the pass adds is noted with what made it
 //!   (`Types::inferred`), which the debug dump shows (`types::dump`).
+//! - **The member sites' targets** (`targets.rs`, `Types::targets`): with the fixpoint solved, the
+//!   function each call `x.m(...)` and read `x.p` most likely reaches, by the receiver's class (or
+//!   a name one class alone has), for the engine to inline behind a guard. A hint, never trusted.
 
 use std::collections::{HashMap, HashSet};
 
@@ -62,6 +65,9 @@ use crate::types::{Hint, NumType, TypedArray, Types};
 // A measurement over the inference's results (`CHISEL_SITES_DUMP`): no pass.
 mod sites;
 pub use sites::{dump as sites, keys as site_keys};
+// The function each member site reaches, for the engine's inlining (`Types::targets`).
+mod targets;
+pub use targets::sites as member_sites;
 
 /// The sources of knowledge the inference uses (see the module comment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,9 +323,11 @@ fn prop_name(p: &PropName) -> Option<Atom> {
 }
 
 /// Runs the inference over the linked `module` and adds what it finds to `types` (see the module
-/// comment). `typing`: the declared types; `number_hints`: whether a number's hint is handed over.
-pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bool, rules: Rules) {
-    if rules == Rules::NONE {
+/// comment). `typing`: the declared types; `number_hints`: whether a number's hint is handed over;
+/// `targets`: whether the member sites' targets are named too (`targets.rs`, `Types::targets`: by
+/// what the inference says of the receivers, only by a unique name with no rule on).
+pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bool, rules: Rules, targets: bool) {
+    if rules == Rules::NONE && !targets {
         return;
     }
     let t0 = std::time::Instant::now();
@@ -362,19 +370,26 @@ pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bo
         field_srcs: HashMap::new(),
     };
     copy.visit_with(&mut inf);
-    drop(copy);
     let t2 = std::time::Instant::now();
     inf.link();
     let rounds = inf.solve();
     let t3 = std::time::Instant::now();
+    if targets {
+        let found = targets::find(&mut inf, &copy);
+        (types.targets, types.member_sites) = (found.targets, found.sites);
+    }
+    drop(copy);
+    let t4 = std::time::Instant::now();
     let before = (types.inferred.len(), types.inferred_fields.len());
-    inf.emit(types, number_hints);
+    if rules != Rules::NONE {
+        inf.emit(types, number_hints);
+    }
     // `CHISEL_TYPES_LOG` (the back end's report, `1`: on stderr, else the file it is appended to):
     // what the inference added and what it cost.
     if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG") {
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
         let text = format!(
-            "chisel's inference: {} bindings and results, {} fields typed; {} bindings, {} functions, {} classes read, {} rounds; {:.0} ms (resolve {:.0}, walk {:.0}, fixpoint {:.0}, table {:.0})
+            "chisel's inference: {} bindings and results, {} fields typed; {} bindings, {} functions, {} classes read, {} rounds; {:.0} ms (resolve {:.0}, walk {:.0}, fixpoint {:.0}, targets {:.0}, table {:.0})
 ",
             types.inferred.len() - before.0,
             types.inferred_fields.len() - before.1,
@@ -386,7 +401,8 @@ pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bo
             ms(t0, t1),
             ms(t1, t2),
             ms(t2, t3),
-            ms(t3, std::time::Instant::now()),
+            ms(t3, t4),
+            ms(t4, std::time::Instant::now()),
         );
         if log == "1" {
             eprint!("{text}");

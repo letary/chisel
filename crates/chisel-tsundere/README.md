@@ -228,6 +228,37 @@ as without. For a measurement: `CHISEL_TYPES_INFER=off` (or a comma list of the 
 `CHISEL_TYPES_DUMP=<file>` writes the table the engine is handed, one entry a line, each by its
 module, its byte offset in the module as parsed and its rule (`written` for an annotation's).
 
+## The functions member sites reach
+
+The engine puts a small method's or getter's body where it is called, behind a guard that proves
+at run time that the call or the read runs exactly that function (its docs/language.md, "Inlined
+calls"); it does not guess what a site reaches, the bundler names it (`TypeTable::targets`). chisel
+does (`chisel_core::infer`, `targets.rs`, `Types::targets`), for every call `x.m(...)` and read `x.p`
+of the linked tree, by where the member's name starts, the callee by where its function starts:
+
+- **by the receiver's class**: what the inference knows of the receiver (`this` in a class's code,
+  a declared or an inferred type, `new C`, a union with `null`; a class itself for a static
+  method), the name resolved along the class's chain to the method (a call) or the getter (a read)
+  an instance of the declared class reaches. A class below it that overrides the name makes the
+  site polymorphic: it is named all the same, and its instances miss;
+- **by a unique name**, a weaker guess where nothing is known of the receiver: a name exactly one
+  class has a member of (a method, or a getter with a setter beside it), which no other class, no
+  object literal and no write on another object has, and no builtin's prototype.
+
+A target is a hint, never trusted: a wrong one costs a guard that misses (about a nanosecond), and
+the declarations are believed as TypeScript checked them. Not named: a builtin's value (an array, a
+string), a global's member (`Math.max`), an object literal, a field holding a function, a static
+getter; nor, as cheap filters of what the engine refuses anyway, an async callee or a generator,
+one with no body or past 256 nodes, one whose class is not at the module's top level, a call with a
+spread or more arguments than parameters. The engine decides the rest (a body compiled to more
+than 16 instructions, one with a closure, a `try`, `super` ...). `CHISEL_TARGETS=0` names nothing
+(an A/B switch). With `CHISEL_TYPES_LOG` the report has a `targets:` line (how many named, by
+which source, methods and getters, how many polymorphic), the calls and the reads of the tree the
+engine got (named, and why the others are not) and the sites the engine inlined, counted in the
+file's disassembly (its guards: `chisel_tsundere::inlined`, a measurement's cost). `CHISEL_TYPES_DUMP`
+lists each target (`kind: "target"`, its `callee`), and `CHISEL_SITES_DUMP` each member site with
+its `target` (its callee's real name and place) or why it has none (`untargeted`).
+
 ## Compile-time evaluation
 
 The calls an app or the SDK marks `comptime` (chisel's README, "Compile-time evaluation") are

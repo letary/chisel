@@ -13,7 +13,9 @@
 //! `f64` / `i32` as its `field_types` and the class hints (`Hint::Class`, `Hint::ClassArray`), one
 //! that still says `implements Struct` as the engine's deprecated struct entries (`structs`, the
 //! predictions, `Hint::Struct`, `Hint::StructArray`), which it reads as the same thing; the locals
-//! chisel wrote out of a typed class's `f64` fields as `field_locals`. The engine compiles typed code where
+//! chisel wrote out of a typed class's `f64` fields as `field_locals`; the function each member
+//! site most likely reaches (`chisel_core::infer`'s targets) as `targets`, which the engine may
+//! inline behind a guard ([`targets_report`], [`inlined`]). The engine compiles typed code where
 //! the minified tree still bears a type out and drops the type where it does not, never an error
 //! (`tsundere_vm::bundler::bytecode_tree`). Before linking, the modules that declare them
 //! are checked by the same rules as written (`check`): an error there is the program's, and fails
@@ -40,7 +42,7 @@ use std::collections::HashMap;
 pub mod comptime;
 
 use chisel_core::host::{self, Kind};
-use chisel_core::types::{self, Checks, Hint, NumType, Signature, TypedArray};
+use chisel_core::types::{self, Checks, Hint, NumType, Signature, TargetKind, TargetSource, TypedArray};
 use chisel_core::{Input, Output, Tree};
 use tsundere_vm::bundler as engine;
 
@@ -127,6 +129,16 @@ pub fn table(t: &types::Types) -> engine::TypeTable {
         // A local chisel made of a typed class's `f64` field is named by its class's place
         // (`inline::field_local`).
         field_locals: t.typed.iter().filter(|(_, f)| f.iter().any(|(_, k)| *k == Some(NumType::F64))).map(|(at, _)| (*at, engine::NumType::F64)).collect(),
+        // The function each member site reaches (`chisel_core::infer`'s targets), which the engine
+        // may inline behind a guard: a hint, never trusted.
+        targets: t.targets.iter().map(|(at, t)| (*at, engine::Target { func: t.func, kind: target_kind(t.kind) })).collect(),
+    }
+}
+
+fn target_kind(k: TargetKind) -> engine::TargetKind {
+    match k {
+        TargetKind::Method => engine::TargetKind::Method,
+        TargetKind::Getter => engine::TargetKind::Getter,
     }
 }
 
@@ -233,8 +245,9 @@ pub fn bytecode_with(tree: Tree, options: &Options) -> Result<Vec<u8>, String> {
         let _ = std::fs::write(path, types::dump(tree.types, tree.cm));
     }
     // `CHISEL_TYPES_LOG=1`: the report on stderr; any other value is a file it is appended to.
-    if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG").filter(|_| tree.types.declared()) {
-        let text = report(&tree, &used);
+    if let Some(log) = std::env::var_os("CHISEL_TYPES_LOG").filter(|_| tree.types.declared() || !tree.types.targets.is_empty()) {
+        let mut text = report(&tree, &used);
+        text += &targets_report(&tree, &bytes);
         if log == "1" {
             eprint!("{text}");
         } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
@@ -315,6 +328,106 @@ pub fn report(tree: &Tree, used: &engine::TableReport) -> String {
     );
     for (_, why) in &used.dropped {
         out += &format!("  dropped: {why}\n");
+    }
+    out
+}
+
+/// What the engine inlined of a bytecode file's member sites (`inlined`): its guards.
+#[derive(Clone, Debug, Default)]
+pub struct Inlined {
+    /// The calls inlined (`GuardFn`) and the reads (`GuardGetter`).
+    pub methods: usize,
+    pub getters: usize,
+    /// Each inlined function's guards, by its real name (`get Wheel.spin`), where the file has its
+    /// debug section, else its name in the file.
+    pub by_callee: HashMap<String, usize>,
+}
+
+/// The guards of a bytecode file: each a site whose call or read the engine put its target's body
+/// at (`TypeTable::targets`). The engine reports none, so they are counted in the file's
+/// disassembly (`tsundere_vm::file::disassemble`, which loads and verifies it): a measurement's
+/// cost, `None` when the file does not load.
+pub fn inlined(file: &[u8]) -> Option<Inlined> {
+    let text = tsundere_vm::file::disassemble(file).ok()?;
+    let mut names: HashMap<usize, String> = HashMap::new();
+    let mut guards: Vec<usize> = Vec::new();
+    let mut out = Inlined::default();
+    for line in text.lines() {
+        // A function: `fn #<index> <name> `<real name>` (params …`.
+        if let Some(rest) = line.strip_prefix("fn #") {
+            let Some((index, rest)) = rest.split_once(' ') else { continue };
+            let Ok(index) = index.parse() else { continue };
+            let head = rest.split(" (params").next().unwrap_or(rest);
+            let name = match head.split_once(" `") {
+                Some((_, real)) => real.trim_end_matches('`'),
+                None => head,
+            };
+            names.insert(index, name.to_string());
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let op = words.nth(1);
+        let (Some("GuardFn" | "GuardGetter"), Some(f)) = (op, line.split(" fn#").nth(1)) else { continue };
+        if op == Some("GuardFn") {
+            out.methods += 1;
+        } else {
+            out.getters += 1;
+        }
+        if let Some(f) = f.split_whitespace().next().and_then(|n| n.parse().ok()) {
+            guards.push(f);
+        }
+    }
+    for f in guards {
+        *out.by_callee.entry(names.get(&f).cloned().unwrap_or_else(|| format!("#{f}"))).or_default() += 1;
+    }
+    Some(out)
+}
+
+/// The report's lines on the member sites' targets (`chisel_core::infer`'s, `Types::targets`): how
+/// many were named and by what, the calls and the reads of the tree the engine got by whether they
+/// have a target and why not, and the sites the engine inlined (`inlined`: counted in `file`).
+pub fn targets_report(tree: &Tree, file: &[u8]) -> String {
+    let t = &tree.types.targets;
+    let count = |f: &dyn Fn(&types::Target) -> bool| t.values().filter(|x| f(x)).count();
+    let mut out = format!(
+        "targets: {} named ({} by the receiver's class, {} by a unique name; {} methods, {} getters; {} with an override below the class)\n",
+        t.len(),
+        count(&|x| x.source == TargetSource::Class),
+        count(&|x| x.source == TargetSource::Name),
+        count(&|x| x.kind == TargetKind::Method),
+        count(&|x| x.kind == TargetKind::Getter),
+        count(&|x| x.overridden),
+    );
+    // The handed tree's sites, by what the pass made of their place.
+    for call in [true, false] {
+        let (mut total, mut class, mut name) = (0, 0, 0);
+        let mut why: HashMap<&str, usize> = HashMap::new();
+        for (at, c) in chisel_core::infer::member_sites(tree.module) {
+            if c != call {
+                continue;
+            }
+            total += 1;
+            let kind = if call { TargetKind::Method } else { TargetKind::Getter };
+            match (t.get(&at), tree.types.member_sites.get(&at)) {
+                (Some(x), _) if x.kind == kind && x.source == TargetSource::Class => class += 1,
+                (Some(x), _) if x.kind == kind => name += 1,
+                (Some(_), _) => *why.entry("named for the other kind").or_default() += 1,
+                (None, Some((_, Some(w)))) => *why.entry(w).or_default() += 1,
+                (None, _) => *why.entry(if at.is_dummy() { "no place (a node the bundler made)" } else { "not in the linked tree" }).or_default() += 1,
+            }
+        }
+        let mut why: Vec<(&str, usize)> = why.into_iter().collect();
+        why.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let why: Vec<String> = why.iter().map(|(w, n)| format!("{w} {n}")).collect();
+        out += &format!(
+            "  {} in the tree: {total}, {} named ({class} by the class, {name} by a unique name); not named: {}\n",
+            if call { "calls" } else { "reads" },
+            class + name,
+            why.join(", ")
+        );
+    }
+    if let Some(i) = inlined(file) {
+        out += &format!("  inlined by the engine: {} sites ({} calls, {} getter reads)\n", i.methods + i.getters, i.methods, i.getters);
     }
     out
 }
@@ -431,14 +544,17 @@ mod tests {
     }
 
     /// A program that declares no type bundles as it did, its text and its file the same with the
-    /// check and the table as without them.
+    /// check and the table as without them: the table has nothing but the member sites' targets
+    /// (`p.update(i)` on the parameter declared `Player`), which go to the engine either way.
     #[test]
     fn a_program_without_declared_types_is_bundled_as_before() {
         let files = [("/main.ts", MAIN), ("/player.ts", PLAYER), ("/sdk/inject.ts", SDK_INJECT), ("/sdk/typed.ts", TYPED_SDK)];
         let (out, file) = checked(&files);
         let (code, plain) = build(&files, |tree| {
             assert!(!tree.types.declared());
-            engine::bytecode_tree(tree.module, tree.cm, tree.names, &engine::TypeTable::default(), &engine::Options::default()).unwrap().0
+            assert_eq!(tree.types.targets.len(), 1);
+            let targets = engine::TypeTable { targets: super::table(tree.types).targets, ..Default::default() };
+            engine::bytecode_tree(tree.module, tree.cm, tree.names, &targets, &engine::Options::default()).unwrap().0
         });
         assert_eq!(out.code, code);
         assert_eq!(file.unwrap().unwrap(), plain);

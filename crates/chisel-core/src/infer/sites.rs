@@ -18,6 +18,7 @@ use swc_core::ecma::visit::{Visit, VisitMutWith, VisitWith};
 
 use super::{prop_name, Inference, Rules, This, T, X};
 use crate::structs::Typing;
+use crate::types::{TargetKind, TargetSource, Types};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
@@ -55,6 +56,10 @@ struct Feats {
     calls: usize,
     new_target: usize,
     async_gen: bool,
+    /// A parameter that is no plain name (a default, a pattern, a rest).
+    pattern_params: bool,
+    /// The reads of its class's own name (bound inside the class).
+    own_name: usize,
 }
 
 impl Visit for Feats {
@@ -107,14 +112,28 @@ impl Visit for Feats {
     }
 }
 
-fn callee_of(f: &Function, names: &HashMap<BytePos, String>, fallback: String) -> MemberFn {
+fn callee_of(f: &Function, names: &HashMap<BytePos, String>, fallback: String, class: Option<&str>) -> MemberFn {
     let (cost, why, form) = crate::inline::measure(f);
     let mut feats = Feats { async_gen: f.is_async || f.is_generator, ..Default::default() };
+    feats.pattern_params = !f.params.iter().all(|p| matches!(p.pat, Pat::Ident(_)));
     for p in &f.params {
         p.visit_with(&mut feats);
     }
     if let Some(b) = &f.body {
         b.stmts.visit_with(&mut feats);
+        if let Some(c) = class {
+            struct Own<'a>(&'a str, usize);
+            impl Visit for Own<'_> {
+                fn visit_ident(&mut self, id: &Ident) {
+                    if &*id.sym == self.0 {
+                        self.1 += 1;
+                    }
+                }
+            }
+            let mut own = Own(c, 0);
+            b.stmts.visit_with(&mut own);
+            feats.own_name = own.1;
+        }
     }
     MemberFn { name: names.get(&f.span.lo).cloned().unwrap_or(fallback), at: f.span.lo, cost, why, form, feats }
 }
@@ -168,7 +187,8 @@ impl Visit for Members<'_> {
                 _ => continue,
             };
             let fallback = format!("{}.{name}", self.class_names.get(&pos).map_or("<class>", |s| s.as_str()));
-            self.out.insert((pos, name, kind), callee_of(f, self.names, fallback));
+            let class = self.class_names.get(&pos).map(String::as_str);
+            self.out.insert((pos, name, kind), callee_of(f, self.names, fallback, class));
         }
         c.visit_children_with(self);
     }
@@ -399,6 +419,7 @@ impl Sites<'_, '_> {
             "stmts": f.stmts, "returns": f.returns, "locals": f.locals, "loops": f.loops, "closures": f.closures,
             "private": f.private, "super": f.sup, "arguments": f.arguments, "tries": f.tries, "throws": f.throws,
             "switches": f.switches, "calls": f.calls, "new_target": f.new_target, "async_gen": f.async_gen,
+            "pattern_params": f.pattern_params, "own_name": f.own_name,
         });
     }
 
@@ -572,8 +593,11 @@ impl Visit for Sites<'_, '_> {
 /// `getter`, `setter`, `accessor`, `field`, `none`), its `owner`, whether a class below the owner
 /// has the name too (`overridden`), the member's function (`callee`, its place, its size `cost`
 /// and `why` not as the inliner reads it, its `feats`), the enclosing function (`fn`), and the
-/// places that could key the site (`key`: the member's name, `lo` / `hi`: the expression).
-pub fn dump(module: &Module, typing: &Typing, cm: &SourceMap, names: &HashMap<BytePos, String>) -> String {
+/// places that could key the site (`key`: the member's name, `lo` / `hi`: the expression). A call or a
+/// read the target pass named (`types`: the table it filled, `Types::targets`) has its `target`
+/// (`callee`, `callee_at`, `kind` `method` / `getter`, `source` `class` / `name`, `overridden`);
+/// one it read and did not name, why (`untargeted`).
+pub fn dump(module: &Module, typing: &Typing, cm: &SourceMap, names: &HashMap<BytePos, String>, types: &Types) -> String {
     let mut copy = module.clone();
     let (unresolved_mark, top_level_mark) = (Mark::new(), Mark::new());
     copy.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, false));
@@ -622,6 +646,27 @@ pub fn dump(module: &Module, typing: &Typing, cm: &SourceMap, names: &HashMap<By
     copy.visit_with(&mut sites);
     let mut text = json!({ "classes": sites.inf.classes.len(), "open_bases": open }).to_string();
     text.push('\n');
+    let place = |at: BytePos| {
+        let l = cm.lookup_char_pos(at);
+        format!("{}:{}:{}", l.file.name, l.line, l.col_display + 1)
+    };
+    for v in &mut sites.out {
+        if v["kind"] == "write" {
+            continue;
+        }
+        let Some(key) = v["key"].as_u64().map(|k| BytePos(k as u32)) else { continue };
+        if let Some(t) = types.targets.get(&key) {
+            v["target"] = json!({
+                "callee": names.get(&t.func).cloned().unwrap_or_default(),
+                "callee_at": place(t.func),
+                "kind": match t.kind { TargetKind::Method => "method", TargetKind::Getter => "getter" },
+                "source": match t.source { TargetSource::Class => "class", TargetSource::Name => "name" },
+                "overridden": t.overridden,
+            });
+        } else if let Some((_, Some(why))) = types.member_sites.get(&key) {
+            v["untargeted"] = json!(why);
+        }
+    }
     for v in sites.out {
         text.push_str(&v.to_string());
         text.push('\n');
