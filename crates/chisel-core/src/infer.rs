@@ -11,6 +11,12 @@
 //!   (`resolver`: each binding one identity) and read; the tree itself is not changed, so the text
 //!   of the bundle is the same with the inference as without. Each entry is keyed by where its
 //!   node starts, as an annotation's is, which the minifier keeps.
+//! - **Once more before the inliner** ([`receivers`]), on the modules as the linker unified them
+//!   (each binding one identity already: no resolver, no copy): what it proves an instance of a
+//!   typed class (a binding, an array binding's elements, a receiver or an argument by its place)
+//!   is an instance to the inliner (`inline::Known`), and what it says of the objects and the keys
+//!   of the writes a typed class's members are held against narrows them (`inline::Program`). The
+//!   inliner changes the code, so the table's run after it reads the program again.
 //! - **What it reads**: the declared types (`structs::Typing`: a binding's, a result's, a class's
 //!   field's annotation, resolved across the modules: classes, interfaces, aliases, unions,
 //!   arrays), and the tree. The walk keeps each value that flows somewhere as a small expression
@@ -245,7 +251,12 @@ type Added = Vec<(String, Hint, &'static str)>;
 struct Inference<'t> {
     typing: &'t Typing,
     rules: Rules,
-    unresolved: SyntaxContext,
+    /// The contexts of the free names (globals): one for a resolved copy, each module's for the
+    /// modules the linker unified (`receivers`).
+    unresolved: HashSet<SyntaxContext>,
+    /// The typed classes that are no struct classes (`Types::typed`): a class hint whatever their
+    /// fields' hints, and an array of their instances a `Hint::ClassArray` (`emit`).
+    typed: HashSet<BytePos>,
     binds: Vec<Bind>,
     bind_of: HashMap<Id, u32>,
     fns: Vec<Fun>,
@@ -320,7 +331,8 @@ pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bo
     let mut inf = Inference {
         typing,
         rules,
-        unresolved: SyntaxContext::empty().apply_mark(unresolved_mark),
+        unresolved: [SyntaxContext::empty().apply_mark(unresolved_mark)].into_iter().collect(),
+        typed: HashSet::new(),
         binds: Vec::new(),
         bind_of: HashMap::new(),
         fns: Vec::new(),
@@ -381,6 +393,271 @@ pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bo
         } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
             let _ = std::io::Write::write_all(&mut f, text.as_bytes());
         }
+    }
+}
+
+/// What the inference proves an instance of a typed class (or of a class below it; `undefined` or
+/// `null` too, which a join takes away) before chisel's inliner runs (`inline::Known`): a
+/// binding's every value and an array binding's elements, by the binding's identity, and a
+/// receiver or an argument, by where the expression starts and ends.
+#[derive(Default)]
+pub struct Receivers {
+    pub bindings: HashMap<Id, BytePos>,
+    pub elements: HashMap<Id, BytePos>,
+    pub exprs: HashMap<(BytePos, BytePos), BytePos>,
+    /// What it says of each expression asked about (`probes`), by its place.
+    pub probes: HashMap<(BytePos, BytePos), Probe>,
+}
+
+/// What the inference says an expression is, for the proof that a class's members are its own
+/// (`inline::Program::refine`: the object a write of a name the program does not spell is made on,
+/// and its key). As every type here, it follows the declarations, which TypeScript checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Probe {
+    /// A number (or `NaN`).
+    Number,
+    /// No object of a class of the program, nor a prototype: a string, a boolean, `undefined`, an
+    /// array, a typed array, an object literal's shape, a function.
+    Plain,
+    /// An instance of the class (by where its node starts) or of a class below it.
+    Inst(BytePos),
+    /// The class itself, by where its node starts.
+    Class(BytePos),
+    Unknown,
+}
+
+/// The inference's walk and fixpoint over `modules` as they are, before the inliner: the
+/// linker's unified identities, each binding one already (no resolver, no copy), `unresolved` the
+/// free names' contexts. What it proves an instance of one of `classes` (by where each one's node
+/// starts): each binding, each array binding's elements, the receiver of each member named in
+/// `names` and each argument of a call or a `new` that is a member, a call or an optional chain,
+/// by its place (two expressions of one place that disagree say nothing). The same rules as the
+/// table's inference (`Rules::from_env`); the tree is not changed.
+pub fn receivers(modules: &[&Module], unresolved: HashSet<SyntaxContext>, typing: &Typing, classes: &HashSet<BytePos>, names: &HashSet<Atom>, probes: &HashSet<(BytePos, BytePos)>) -> Receivers {
+    let rules = Rules::from_env();
+    if rules == Rules::NONE || classes.is_empty() {
+        return Receivers::default();
+    }
+    let mut inf = Inference {
+        typing,
+        rules,
+        unresolved,
+        typed: HashSet::new(),
+        binds: Vec::new(),
+        bind_of: HashMap::new(),
+        fns: Vec::new(),
+        fn_by_addr: HashMap::new(),
+        fn_of: HashMap::new(),
+        classes: Vec::new(),
+        class_by_pos: HashMap::new(),
+        class_of: HashMap::new(),
+        assigned: HashSet::new(),
+        this_writes: Vec::new(),
+        other_writes: Vec::new(),
+        callbacks: HashMap::new(),
+        this: This::None,
+        fun: None,
+        decls: Vec::new(),
+        decl_ids: HashMap::new(),
+        decl_ts: HashMap::new(),
+        summaries: HashMap::new(),
+        props: HashMap::new(),
+        methods: HashMap::new(),
+        chains: Vec::new(),
+        shapes: Vec::new(),
+        shape_ids: HashMap::new(),
+        bind_t: Vec::new(),
+        fn_t: Vec::new(),
+        field_t: HashMap::new(),
+        field_srcs: HashMap::new(),
+    };
+    for m in modules {
+        m.visit_with(&mut inf);
+    }
+    inf.link();
+    inf.solve();
+    let mut out = Receivers::default();
+    let mut binds: Vec<(Id, u32)> = inf.bind_of.iter().map(|(id, b)| (id.clone(), *b)).collect();
+    binds.sort_by_key(|(_, b)| *b);
+    for (id, b) in binds {
+        let t = inf.bind_type(b);
+        if let T::Inst(c) = &t {
+            if classes.contains(c) {
+                out.bindings.insert(id.clone(), *c);
+            }
+        }
+        if let T::Inst(c) = inf.elem(t) {
+            if classes.contains(&c) {
+                out.elements.insert(id, c);
+            }
+        }
+    }
+    let mut r = Recv { inf: &mut inf, classes, names, this: This::None, seen: HashMap::new(), probes, probed: HashMap::new() };
+    for m in modules {
+        m.visit_with(&mut r);
+    }
+    out.exprs = r.seen.into_iter().filter_map(|(at, c)| Some((at, c?))).collect();
+    out.probes = r.probed;
+    out
+}
+
+/// The walk of [`receivers`], `this` as the inference's walk has it.
+struct Recv<'a, 't> {
+    inf: &'a mut Inference<'t>,
+    classes: &'a HashSet<BytePos>,
+    names: &'a HashSet<Atom>,
+    this: This,
+    /// Each expression's class by its place (`None`: none, or two that disagree).
+    seen: HashMap<(BytePos, BytePos), Option<BytePos>>,
+    probes: &'a HashSet<(BytePos, BytePos)>,
+    /// What the inference says of each of `probes` (two expressions of one place that disagree:
+    /// `Unknown`).
+    probed: HashMap<(BytePos, BytePos), Probe>,
+}
+
+impl Recv<'_, '_> {
+    fn probe(&mut self, e: &Expr) {
+        let s = swc_core::common::Spanned::span(e);
+        if s.lo.is_dummy() || !self.probes.contains(&(s.lo, s.hi)) {
+            return;
+        }
+        self.inf.this = self.this;
+        let x = self.inf.x(e);
+        let t = self.inf.ty(&x);
+        let p = match t {
+            T::Num => Probe::Number,
+            T::Str | T::Bool | T::Nil | T::Arr(_) | T::Dense(_) | T::Typed(_) | T::Obj(_) | T::Fn(_) => Probe::Plain,
+            T::Inst(c) => Probe::Inst(c),
+            T::Class(c) => Probe::Class(c),
+            // A union of plain members (no class, no object type, nothing undeclared).
+            T::Decl(id) => {
+                let v = self.inf.typing.view(&self.inf.decls[id as usize]);
+                if !v.any && v.classes.is_empty() && v.objects.is_empty() && !v.other {
+                    if v.num && v.arrays.is_empty() && v.typed.is_empty() && !v.str { Probe::Number } else { Probe::Plain }
+                } else {
+                    Probe::Unknown
+                }
+            }
+            T::Bottom | T::Unknown => Probe::Unknown,
+        };
+        let at = self.probed.entry((s.lo, s.hi)).or_insert(p);
+        if *at != p {
+            *at = Probe::Unknown;
+        }
+    }
+
+    fn note(&mut self, e: &Expr) {
+        let e = match e {
+            Expr::Paren(p) => {
+                return self.note(&p.expr);
+            }
+            e => e,
+        };
+        if !matches!(e, Expr::Member(_) | Expr::Call(_) | Expr::OptChain(_)) {
+            return;
+        }
+        let s = swc_core::common::Spanned::span(e);
+        if s.lo.is_dummy() {
+            return;
+        }
+        self.inf.this = self.this;
+        let x = self.inf.x(e);
+        let c = match self.inf.ty(&x) {
+            T::Inst(c) if self.classes.contains(&c) => Some(c),
+            _ => None,
+        };
+        let at = self.seen.entry((s.lo, s.hi)).or_insert(c);
+        if *at != c {
+            *at = None;
+        }
+    }
+
+    fn class_body(&mut self, c: &Class) {
+        let k = self.inf.class_by_pos.get(&c.span.lo).copied();
+        let (inst, stat) = (k.map_or(This::None, This::Inst), k.map_or(This::None, This::Class));
+        c.decorators.visit_with(self);
+        c.super_class.visit_with(self);
+        let saved = self.this;
+        for m in &c.body {
+            match m {
+                ClassMember::ClassProp(p) => {
+                    p.key.visit_with(self);
+                    self.this = if p.is_static { stat } else { inst };
+                    p.value.visit_with(self);
+                }
+                ClassMember::PrivateProp(p) => {
+                    self.this = if p.is_static { stat } else { inst };
+                    p.value.visit_with(self);
+                }
+                ClassMember::Method(m) => {
+                    m.key.visit_with(self);
+                    self.this = if m.is_static { stat } else { inst };
+                    m.function.params.visit_with(self);
+                    m.function.body.visit_with(self);
+                }
+                ClassMember::PrivateMethod(m) => {
+                    self.this = if m.is_static { stat } else { inst };
+                    m.function.params.visit_with(self);
+                    m.function.body.visit_with(self);
+                }
+                ClassMember::Constructor(ctor) => {
+                    self.this = inst;
+                    ctor.params.visit_with(self);
+                    ctor.body.visit_with(self);
+                }
+                ClassMember::StaticBlock(b) => {
+                    self.this = stat;
+                    b.body.visit_with(self);
+                }
+                other => other.visit_children_with(self),
+            }
+            self.this = saved;
+        }
+    }
+}
+
+impl Visit for Recv<'_, '_> {
+    fn visit_expr(&mut self, e: &Expr) {
+        if !self.probes.is_empty() {
+            self.probe(e);
+        }
+        e.visit_children_with(self);
+    }
+    fn visit_class(&mut self, c: &Class) {
+        self.class_body(c);
+    }
+    fn visit_function(&mut self, f: &Function) {
+        let saved = std::mem::replace(&mut self.this, This::None);
+        f.visit_children_with(self);
+        self.this = saved;
+    }
+    fn visit_getter_prop(&mut self, g: &GetterProp) {
+        let saved = std::mem::replace(&mut self.this, This::None);
+        g.visit_children_with(self);
+        self.this = saved;
+    }
+    fn visit_setter_prop(&mut self, s: &SetterProp) {
+        let saved = std::mem::replace(&mut self.this, This::None);
+        s.visit_children_with(self);
+        self.this = saved;
+    }
+    fn visit_member_expr(&mut self, m: &MemberExpr) {
+        if matches!(&m.prop, MemberProp::Ident(n) if self.names.contains(&n.sym)) {
+            self.note(&m.obj);
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &CallExpr) {
+        for a in c.args.iter().filter(|a| a.spread.is_none()) {
+            self.note(&a.expr);
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_new_expr(&mut self, n: &NewExpr) {
+        for a in n.args.iter().flatten().filter(|a| a.spread.is_none()) {
+            self.note(&a.expr);
+        }
+        n.visit_children_with(self);
     }
 }
 
@@ -982,7 +1259,7 @@ impl Inference<'_> {
             return s.clone();
         }
         let v = self.typing.view(&self.decls[id as usize]);
-        let kinds = v.classes.len() + v.objects.len() + v.arrays.len() + v.typed.len() + v.num as usize + v.str as usize + v.other as usize;
+        let kinds = v.classes.len() + v.objects.len() + v.arrays.len() + v.typed.len() + v.num as usize + v.str as usize + v.other as usize + v.map as usize;
         let array = (v.arrays.len() == 1).then(|| self.intern(v.arrays[0].clone()));
         let s = std::rc::Rc::new(Summary {
             any: v.any,
@@ -1023,7 +1300,7 @@ impl Inference<'_> {
         // A recursive type reads itself as a declared one meanwhile.
         self.decl_ts.insert(id, T::Decl(id));
         let v = self.typing.view(&self.decls[id as usize]);
-        let kinds = v.classes.len() + v.objects.len() + v.arrays.len() + v.typed.len() + v.num as usize + v.str as usize + v.other as usize;
+        let kinds = v.classes.len() + v.objects.len() + v.arrays.len() + v.typed.len() + v.num as usize + v.str as usize + v.other as usize + v.map as usize;
         let out = if v.any {
             T::Unknown
         } else if kinds == 0 {
@@ -1038,7 +1315,7 @@ impl Inference<'_> {
         } else if v.str {
             T::Str
         } else if let Some(e) = v.arrays.first() {
-            match self.typing.hint(&self.decls[id as usize], &HashMap::new(), &HashSet::new(), false) {
+            match self.typing.hint(&self.decls[id as usize], &HashMap::new(), &HashSet::new(), &HashSet::new(), false) {
                 Some(Hint::Dense(k)) => T::Dense(k),
                 _ => {
                     let e = self.of_decl(e);
@@ -1047,7 +1324,7 @@ impl Inference<'_> {
             }
         } else if let Some(k) = v.typed.first() {
             T::Typed(*k)
-        } else if !v.objects.is_empty() {
+        } else if !v.objects.is_empty() || v.map {
             T::Decl(id)
         } else {
             // A boolean, a literal type, a function type, a tuple.
@@ -1059,7 +1336,7 @@ impl Inference<'_> {
 
     fn global<'x>(&self, x: &'x X) -> Option<&'x str> {
         match x {
-            X::Ident(id) if id.1 == self.unresolved => Some(id.0.as_str()),
+            X::Ident(id) if self.unresolved.contains(&id.1) => Some(id.0.as_str()),
             _ => None,
         }
     }
@@ -1147,7 +1424,7 @@ impl Inference<'_> {
     }
 
     fn ident(&mut self, id: &Id) -> T {
-        if id.1 == self.unresolved {
+        if self.unresolved.contains(&id.1) {
             return match id.0.as_str() {
                 "undefined" => T::Nil,
                 "NaN" | "Infinity" if self.rules.builtins => T::Num,
@@ -1598,16 +1875,17 @@ impl Inference<'_> {
             T::Str => Some(Hint::String),
             T::Arr(e) => match &**e {
                 T::Inst(c) if structs.contains_key(c) => Some(Hint::Elements(*c)),
+                T::Inst(c) if self.typed.contains(c) => Some(Hint::ClassArray(*c)),
                 _ => Some(Hint::Array),
             },
             T::Typed(k) => Some(Hint::Typed(*k)),
             T::Inst(c) if structs.contains_key(c) => Some(Hint::Struct(*c)),
-            T::Inst(c) if hinted.contains(c) => Some(Hint::Class(*c)),
+            T::Inst(c) if hinted.contains(c) || self.typed.contains(c) => Some(Hint::Class(*c)),
             // A union's member an annotation's rules would pick (`Vec3Like` is a `Vec3`) is no
             // flow's: where a value of it flows in, TypeScript may have narrowed it to another.
             T::Decl(id) if self.summary(*id).kinds == 1 => {
                 let d = self.decls[*id as usize].clone();
-                self.typing.hint(&d, structs, hinted, field)
+                self.typing.hint(&d, structs, hinted, &self.typed, field)
             }
             T::Obj(s) => {
                 let props = self.shapes[*s as usize].clone();
@@ -1621,6 +1899,7 @@ impl Inference<'_> {
     /// What the table gets (see the module comment).
     fn emit(&mut self, types: &mut Types, number_hints: bool) {
         let structs = types.structs.clone();
+        self.typed = types.typed.keys().copied().filter(|c| !structs.contains_key(c)).collect();
         // Without `number_hints` a number's hint says nothing (`Types::strip_numbers` takes what
         // is left of them out at the end).
         let says = |h: &Hint| number_hints || !h.numbers_only(&HashMap::new(), 0) || matches!(h, Hint::Class(_));
@@ -1666,7 +1945,7 @@ impl Inference<'_> {
                         if types.fields.get(&class.pos).is_some_and(|f| f.iter().any(|(n, _)| n == name.as_str())) {
                             continue;
                         }
-                        if let Some(h) = self.typing.hint(t, &structs, &hinted, true).filter(|h| says(h)) {
+                        if let Some(h) = self.typing.hint(t, &structs, &hinted, &self.typed, true).filter(|h| says(h)) {
                             added.entry(class.pos).or_default().push((name.to_string(), h, "rehint"));
                         }
                     }
@@ -1697,7 +1976,7 @@ impl Inference<'_> {
                     continue;
                 }
                 let Some(t) = self.typing.binding(at) else { continue };
-                if let Some(h) = self.typing.hint(&t, &structs, &hinted, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
+                if let Some(h) = self.typing.hint(&t, &structs, &hinted, &self.typed, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
                     types.hints.insert(at, h);
                     types.inferred.insert(at, "rehint");
                 }
@@ -1709,7 +1988,7 @@ impl Inference<'_> {
                     continue;
                 }
                 let Some(t) = self.typing.result(at) else { continue };
-                if let Some(h) = self.typing.hint(&t, &structs, &hinted, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
+                if let Some(h) = self.typing.hint(&t, &structs, &hinted, &self.typed, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
                     types.hint_results.insert(at, h);
                     types.inferred.insert(at, "rehint");
                 }

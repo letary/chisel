@@ -40,14 +40,16 @@ place in the module).
 chisel changes the program; the engine executes it.
 
 - **chisel** turns the program into another program that is still ordinary JS and runs on every
-  engine: linking, tree-shaking, inlining a struct class's methods and replacing its objects by
+  engine: linking, tree-shaking, inlining a typed class's methods and replacing its objects by
   their fields, chain fusion, the minifier. It knows the modules, the types as
   written, and the SDK (through the vocabulary).
 - **The engine** decides how the tree it is given runs: how values and objects lie in memory, the
   instructions, the checks at run time, the JIT. It knows nothing of the SDK: a name reaches it
   only as a string in the table.
 - **One table beside the tree** is all that passes between them: the declared number types, the
-  struct classes, the predictions, the functions' real names. chisel says what the author declared
+  typed classes' fields (`field_types`; a class that still says `implements Struct` as the
+  engine's deprecated `structs` and predictions, which it reads as the same thing), the class
+  hints, the predictions, the functions' real names. chisel says what the author declared
   and what it inferred; the engine decides what to trust and checks it.
 - **Types for what declares none are the engine's.** chisel hands over declarations only (fields,
   parameters, results, a variable that declares one); the engine types the locals that declare
@@ -192,11 +194,13 @@ value is a file the report is appended to.
 
 ## Hints
 
-Beside the number types and the struct classes, chisel hands the engine what a place is declared
+Beside the number types and the typed classes, chisel hands the engine what a place is declared
 to hold where the engine can guard its reads by it (`chisel_core::structs`, `Types::hints`,
 `hint_results`, `fields`, the engine's `TypeTable::hints`, `result_hints`, `field_hints`): a dense array (`f64[]`, `i32[]`, `Array<f64>`, an alias of one), a typed
-array by its global class's name, an array of struct instances (`Vec3[]`), an instance of a class
-whose fields are declared so, an object type with such properties. chisel says what the author
+array by its global class's name, an array of a typed class's instances (`Vec3[]`: `ClassArray`,
+or `StructArray` for a class that says `implements Struct`), an instance of a class whose fields
+are declared so (a typed class's whatever its fields' hints, number hints or not), an object type
+with such properties. chisel says what the author
 declared; the engine decides: a variable, a field or a result declared `f64[]` makes the arrays
 stored into it dense, a parameter so declared is a prediction only. A number type written with a
 name the module imports (`import { f64 } from "./typed"`, as the SDK's own modules write it) is

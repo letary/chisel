@@ -9,3 +9,5 @@ mod bytecode;
 mod comptime;
 #[path = "values.rs"]
 mod values;
+#[path = "typed.rs"]
+mod typed;

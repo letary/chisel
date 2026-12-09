@@ -8,8 +8,12 @@
 //! `tsun_eval`, which verifies it. The file comes with the bundle, in the one answer (chisel-cli's
 //! protocol).
 //!
-//! The declared number types (`f64` / `i32`, `chisel_core::types`) and the struct classes with
-//! their predictions (`chisel_core::structs`) go with the tree: the engine compiles typed code where
+//! The declared number types (`f64` / `i32`, `chisel_core::types`) and the typed classes with
+//! their predictions (`chisel_core::structs`) go with the tree: a class with fields declared
+//! `f64` / `i32` as its `field_types` and the class hints (`Hint::Class`, `Hint::ClassArray`), one
+//! that still says `implements Struct` as the engine's deprecated struct entries (`structs`, the
+//! predictions, `Hint::Struct`, `Hint::StructArray`), which it reads as the same thing; the locals
+//! chisel wrote out of a typed class's `f64` fields as `field_locals`. The engine compiles typed code where
 //! the minified tree still bears a type out and drops the type where it does not, never an error
 //! (`tsundere_vm::bundler::bytecode_tree`). Before linking, the modules that declare them
 //! are checked by the same rules as written (`check`): an error there is the program's, and fails
@@ -96,6 +100,7 @@ fn hint(h: &Hint) -> engine::Hint {
         Hint::Object(fields) => engine::Hint::Object(fields.iter().map(|(n, h)| (n.clone(), hint(h))).collect()),
         Hint::Dense(n) => engine::Hint::DenseArray(num(*n)),
         Hint::Elements(p) => engine::Hint::StructArray(*p),
+        Hint::ClassArray(p) => engine::Hint::ClassArray(*p),
         Hint::Typed(t) => engine::Hint::TypedArray(typed(*t)),
         Hint::Array => engine::Hint::Array,
         Hint::String => engine::Hint::String,
@@ -119,9 +124,9 @@ pub fn table(t: &types::Types) -> engine::TypeTable {
         result_hints: t.hint_results.iter().map(|(at, h)| (*at, hint(h))).collect(),
         field_hints: t.fields.iter().map(|(at, f)| (*at, f.iter().map(|(n, h)| (n.clone(), hint(h))).collect())).collect(),
         field_types: t.field_types.iter().map(|(at, f)| (*at, f.iter().map(|(n, k)| (n.clone(), num(*k))).collect())).collect(),
-        // A local chisel made of a struct's `f64` field is named by its class's place
+        // A local chisel made of a typed class's `f64` field is named by its class's place
         // (`inline::field_local`).
-        field_locals: t.structs.iter().filter(|(_, f)| f.iter().any(|(_, k)| *k == Some(NumType::F64))).map(|(at, _)| (*at, engine::NumType::F64)).collect(),
+        field_locals: t.typed.iter().filter(|(_, f)| f.iter().any(|(_, k)| *k == Some(NumType::F64))).map(|(at, _)| (*at, engine::NumType::F64)).collect(),
     }
 }
 
@@ -276,6 +281,15 @@ pub fn report(tree: &Tree, used: &engine::TableReport) -> String {
             made,
             used.synthetic_reads,
             used.synthetic_property_reads,
+        );
+    }
+    if !tree.types.typed.is_empty() {
+        out += &format!(
+            "typed classes: {} ({} of them say `implements Struct`, {} hand over their `field_types`)
+",
+            tree.types.typed.len(),
+            tree.types.typed.keys().filter(|c| tree.types.structs.contains_key(c)).count(),
+            tree.types.typed.keys().filter(|c| tree.types.field_types.contains_key(c)).count(),
         );
     }
     let hints = tree.types.hints.len() + tree.types.hint_results.len() + tree.types.fields.len() + tree.types.field_types.len();
@@ -538,19 +552,44 @@ console.log(f(1, out), f(2, out), out.length);
 {}", out.code);
     }
 
-    /// A struct class that breaks the rules fails the build at its place in the module.
+    /// The struct class's rules are gone with the engine's struct kind: a class that says
+    /// `implements Struct` is an ordinary class with typed fields, which may have a field of another
+    /// type and lose one to `delete`, and builds. A typed field with no initialiser in a class that
+    /// does not say so fails the build at its place in the module (`x: f64 = 0`).
     #[test]
-    fn a_struct_class_that_breaks_the_rules_fails_the_build_at_its_place() {
-        let bad = "export class Named implements Struct {\n  x: f64 = 0;\n  name: string = \"\";\n}\nexport function drop(n: Named) {\n  delete (n as any).name;\n  delete n.x;\n}\n";
-        let main = "import { Named, drop } from \"./bad\";\ndrop(new Named());\n";
+    fn a_struct_class_is_an_ordinary_class_and_a_typed_field_has_an_initialiser() {
+        let named = "export class Named implements Struct {
+  x: f64 = 0;
+  name: string = \"\";
+}
+export function drop(n: Named) {
+  delete (n as any).name;
+  delete (n as any).x;
+}
+";
+        let main = "import { Named, drop } from \"./bad\";
+drop(new Named());
+";
         let mut files = struct_files();
         files[0] = ("/main.ts", main);
+        files.push(("/bad.ts", named));
+        let (out, file) = checked(&files);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(file.unwrap().is_ok());
+        let bad = "export class Bare {
+  x: f64;
+  constructor() { this.x = 1; }
+}
+";
+        files[0] = ("/main.ts", "import { Bare } from \"./bad\";
+console.log(new Bare().x);
+");
+        files.pop();
         files.push(("/bad.ts", bad));
         let (out, _) = checked(&files);
         let e = out.error.expect("the check fails the build");
-        assert!(e.lines().any(|l| l.starts_with("/bad.ts:3:3: the field `name` of a struct class is declared f64 or i32")), "{e}");
-        assert!(e.lines().any(|l| l.starts_with("/bad.ts:7:10: a struct's field cannot be deleted")), "{e}");
-        assert_eq!(e.lines().count(), 2, "{e}");
+        assert!(e.lines().any(|l| l.starts_with("/bad.ts:2:3: the field `x` is declared f64: a typed field has an initialiser")), "{e}");
+        assert_eq!(e.lines().count(), 1, "{e}");
     }
 
     /// A matrix class of the SDK's kind: its field `f64[]`, its typed code behind the gates it

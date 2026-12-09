@@ -10,9 +10,10 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
   unused modules. To a general bundler a class is a single binding: use one static factory and you
   keep every method. chisel discovers classes/members structurally from the AST and drops the long
   tail of unused methods (and everything only they pulled in).
-- **Inlining and scalar replacement for struct classes** — a method of a class that implements the
-  SDK's `Struct` marker is replaced by its body at a call on a known instance, and an object of such
-  a class that does not escape is replaced by its fields as locals, so `a.add(b).scale(s).dot(c)` is
+- **Inlining and scalar replacement for typed classes** — a method of a class whose fields are
+  declared `f64` / `i32` is replaced by its body at a call on a known instance, where the whole
+  program proves the method the class's own, and an object of such a class that does not escape is
+  replaced by its fields as locals, so `a.add(b).scale(s).dot(c)` is
   arithmetic on numbers and allocates nothing. No method is known by name: the rule reads the classes'
   source. A single-scalar value type is fused by role: a `date()` chain like
   `date(x).add(1,'day').format(p)` lowers to `formatImpl(toMs(x) + 86400000, p)`.
@@ -51,13 +52,36 @@ dynamic-looking code: a dynamic `store[key]` *read* (e.g. a uniform `Proxy`) can
 so it doesn't force keep-all — only a dynamic `obj[key](...)` *call* does, and a numeric index `v[0]`
 is array access, not dispatch.
 
-### Struct classes: inlining and scalar replacement (opt-in: `"fuse": true`)
+### Typed classes: inlining and scalar replacement (opt-in: `"fuse": true`)
 
-A class is a **struct class** when it implements the SDK's `Struct` marker (the vocabulary's
-`types.struct`, resolved through the modules as `structs.rs` resolves it for the engine): its
-prototype's methods are not replaced at run time and nothing extends it, so a call on a known
-instance can only reach the class's own method. chisel then changes the program into another
-ordinary program, the same expressions in the same order (`inline.rs`):
+A class is a **typed class** when it declares instance fields `f64` / `i32` (`structs.rs`,
+`Types::typed`); one that implements the SDK's `Struct` marker (the vocabulary's `types.struct`)
+is one too, whatever its fields' initialisers. A typed class is a contract, trusted both ways:
+
+- **A declaration that names it holds one.** A binding, a parameter, a field, an array's elements
+  or a result declared `Vec3` holds a `Vec3` (or an instance of a class below it). So does what
+  chisel's inference proves of a receiver before the pass (a field nobody annotated, a call's
+  result, a loop's element: `inline::Known`).
+- **Its methods are its own; replacing one through an untyped reference is not seen.** A member
+  is inlined unless the program visibly says otherwise (`inline::Proof`): a class below overrides
+  it, another member of the chain has its name, a class of the chain is out of view; or a write,
+  a definition or a deletion of its name (or of a name the program does not spell) is made on
+  what is known to be an instance of the class or of a class above or below it (`this` in their
+  code, `new C`, a value the inference types so), on its prototype (`C.prototype.m = f`,
+  `Object.defineProperty(C.prototype, "m", d)`), or on the class itself for a static member; or
+  its prototype is taken as a value off what is known to be the class's (`C.prototype` passed
+  somewhere, `Object.getPrototypeOf(c)` of a known instance not merely compared), the class
+  itself used as a value for a static member. A write through a reference nothing types (`any`,
+  `object`, an unknown parameter: `o[k] = v`, `o.scale = v`, `Object.assign(o, src)`) is trusted
+  not to reach a typed class, its prototype or its class object, as a declaration is trusted to
+  hold one. Where the rule refuses, the member stays a call, with why in `CHISEL_INLINE_SITES`.
+
+`CHISEL_INLINE_STRICT=1` holds a typed class's members to every write of the program instead (a
+write through a reference nothing types reaches any object, and a prototype or a constructor taken
+off one any class's), with chisel's inference narrowing what such a write's object and key may be
+by the declarations (`inline::Program`). An ordinary class's `this.m(…)` keeps its own rule: no
+write spells `m` anywhere. chisel then changes the program into another ordinary program, the same
+expressions in the same order (`inline.rs`):
 
 - **Inlining.** `recv.m(args)` on a known instance (`new C(...)`, `this` in `C`'s methods, a binding,
   a result, a field or an array's elements declared exactly `C`, a local a fixpoint proves holds

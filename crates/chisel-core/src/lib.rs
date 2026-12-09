@@ -453,13 +453,14 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         // The declared number types: the gates are the inject entries' functions; the modules as
         // parsed are checked before the linker merges them.
         g.types.gates = types::gates(&g, &inject_ids, &vocab.types);
-        // The struct classes and the predictions, resolved across the modules.
+        // The typed classes (the struct classes among them), the predictions and the hints,
+        // resolved across the modules.
         let s = structs::resolve(&g, &g.type_info, &inject_ids, &vocab.types);
         // What the inliner trusts of the declarations (`inline.rs`).
         g.declared = structs::declared(&g, &g.type_info, &inject_ids, &vocab.types);
         g.typing = Some(structs::Typing::take(&mut g, &inject_ids, &vocab.types));
         (g.types.structs, g.types.predicted, g.types.predicted_results) = (s.structs, s.predicted, s.predicted_results);
-        (g.types.hints, g.types.hint_results, g.types.fields, g.types.field_types) = (s.hints, s.hint_results, s.fields, s.field_types);
+        (g.types.hints, g.types.hint_results, g.types.fields, g.types.field_types, g.types.typed) = (s.hints, s.hint_results, s.fields, s.field_types, s.typed);
         if !input.number_hints {
             g.types.strip_numbers();
         }

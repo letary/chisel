@@ -20,15 +20,23 @@
 //!   pass does not read); the class's binding is never assigned.
 //! - **The use is a read.** A call `this.g()` of a getter's function passes `this` to it, a
 //!   tagged template too; `this.g++`, `delete this.g` and a pattern's target write: they stay.
+//! - **Of a typed class** (one of the chain or below it: `Types::typed`), **nothing visibly defines
+//!   another `g`** (`inline::Program`, the rule the inliner holds a typed class's members to): no
+//!   `Object.defineProperty`, `delete` or other prototype on what is known to be an instance of
+//!   the class or its prototype, no such prototype taken as a value; a definition on what nothing
+//!   classifies is trusted not to reach one (`CHISEL_INLINE_STRICT=1`: it does). An assignment does
+//!   not count: it does not pass the accessor (it calls its setter, or fails).
 //!
 //! What `E` reads on `this` is written out in turn (another getter, to a depth of [`DEPTH`];
 //! never a getter inside itself). The pass runs on the unified identities, before the passes that
 //! read the code as it will ship: what it writes out they see as written (`aspects.rs` turns the
 //! `this.node.get(Body)` of a getter into `this.node.body`).
 //!
-//! One thing is taken from the declarations and not proved: that a class's accessors are the ones
-//! its declaration has. A program that redefines one at run time (`Object.defineProperty` on the
-//! prototype or on an instance) is not seen. `CHISEL_INLINE_OFF=getters` turns the pass off.
+//! What is taken from the declarations and not proved: of an ordinary class, that its accessors are
+//! the ones its declaration has (a program that redefines one at run time, `Object.defineProperty`
+//! on the prototype or on an instance, is not seen); of any class, that a getter is called with
+//! `this` an instance of its class (a getter's function read off the prototype and called on
+//! another object reads that object). `CHISEL_INLINE_OFF=getters` turns the pass off.
 
 use std::collections::{HashMap, HashSet};
 
@@ -225,8 +233,9 @@ impl Visit for Targets<'_> {
 }
 
 /// What `this.<name>` reads in a class's instance code when the read can only run a getter of the
-/// form `return E` (see the module comment): by the class and the name.
-fn readable(found: &Classes) -> HashMap<(Key, Atom), Expr> {
+/// form `return E` (see the module comment): by the class and the name. `program`: what the whole
+/// program defines; `typed`: the typed classes' bindings.
+fn readable(found: &Classes, program: &crate::inline::Program, typed: &HashSet<Key>) -> HashMap<(Key, Atom), Expr> {
     // A class and the classes above it, when the chain is whole: it ends at a class that
     // extends nothing, and every class of it is a declaration in view that nothing assigns.
     let chain = |k: &Key| {
@@ -270,9 +279,15 @@ fn readable(found: &Classes) -> HashMap<(Key, Atom), Expr> {
             for (name, value) in &found.classes[class].members {
                 let Some(value) = value else { continue };
                 let mut others = up.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, c)| c).chain(down.iter().copied());
-                if others.all(|c| !found.classes[c].members.contains_key(name)) {
-                    out.insert(((*k).clone(), name.clone()), value.clone());
+                if !others.all(|c| !found.classes[c].members.contains_key(name)) {
+                    continue;
                 }
+                let of_typed = up.iter().chain(down.iter().copied()).any(|c| typed.contains(c));
+                let (chain, below) = (|c: &Key| up.contains(c), |c: &Key| down.contains(&c));
+                if of_typed && (program.writes(name, crate::inline::MemberKind::Getter, k, &chain, &below).is_some() || program.leaks(false, k, &chain, &below).is_some()) {
+                    continue;
+                }
+                out.insert(((*k).clone(), name.clone()), value.clone());
             }
         }
     }
@@ -432,7 +447,21 @@ pub fn run(graph: &mut ModuleGraph) -> Stats {
     for m in &graph.modules {
         m.module.visit_with(&mut found);
     }
-    let readable = readable(&found);
+    // The typed classes' bindings: their getters are held against what the whole program defines.
+    let typed: HashSet<Key> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.module.body.iter())
+        .filter_map(|item| match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Class(c))) => Some(c),
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl { decl: Decl::Class(c), .. })) => Some(c),
+            _ => None,
+        })
+        .filter(|c| graph.types.typed.contains_key(&c.class.span.lo))
+        .map(|c| key(&c.ident))
+        .collect();
+    let program = if typed.is_empty() { crate::inline::Program::default() } else { crate::inline::Program::scan(graph) };
+    let readable = readable(&found, &program, &typed);
     let mut stats = Stats { getters: readable.len(), reads: 0 };
     if readable.is_empty() {
         return stats;

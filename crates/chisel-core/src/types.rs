@@ -29,8 +29,11 @@
 //!   does, as parsed and stripped, before linking, with the signatures of their typed imports; a
 //!   back end with the engine checks them by its rules, and an error fails the build at its place
 //!   in the module (`Hooks::check`).
-//! - **Struct classes** are `structs.rs`'s: collected beside these, resolved across the modules,
-//!   and carried in the same table (`Types::structs`, the predictions).
+//! - **Typed classes** are `structs.rs`'s: a class with instance fields declared `f64` / `i32`
+//!   (`Types::typed`), collected beside these, resolved across the modules, and carried in the
+//!   same table: an ordinary class's fields as `Types::field_types`, a class that still says
+//!   `implements Struct` (the engine's struct kind, which it no longer has) as `Types::structs`
+//!   and the predictions, which the engine reads as the same thing.
 
 use std::collections::{HashMap, HashSet};
 
@@ -85,14 +88,22 @@ impl TypedArray {
 /// What a place is predicted to hold besides an instance of a struct class (`Types::predicted`
 /// keeps those), for the engine (its `Hint`): a dense array (`f64[]`, `i32[]`, `Array<f64>`), a
 /// typed array, an array of struct instances (`Vec3[]`), an instance of a class whose fields are
-/// declared with hints, an object of an annotated type (an object literal type, an interface).
+/// declared with hints or types, an object of an annotated type (an object literal type, an
+/// interface).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hint {
+    /// An instance of a class that says `implements Struct` (the engine's deprecated
+    /// `Hint::Struct`, which it reads as `Hint::Class`).
     Struct(BytePos),
     Class(BytePos),
     Object(Vec<(String, Hint)>),
     Dense(NumType),
+    /// An array of instances of a class that says `implements Struct` (the engine's deprecated
+    /// `Hint::StructArray`, which it reads as `Hint::ClassArray`).
     Elements(BytePos),
+    /// An array of instances of a typed class that does not say `implements Struct` (`Types::typed`:
+    /// the engine's `Hint::ClassArray`).
+    ClassArray(BytePos),
     Typed(TypedArray),
     /// An array of any other elements, or a tuple (`Enemy[]`, `unknown[]`, `[number, string]`):
     /// only its `length` is predicted, an int32 (the engine's `Hint::Array`).
@@ -148,6 +159,14 @@ pub struct Types {
     /// where the tree defines the field with an initialiser; a hint where it does not). A type,
     /// not a number's hint: a build without `number_hints` keeps it.
     pub field_types: HashMap<BytePos, Vec<(String, NumType)>>,
+    /// The typed classes, by where each one's node starts: a class with instance fields declared
+    /// `f64` / `i32` (not optional), or one that says `implements Struct` (whatever its fields'
+    /// initialisers: the SDK's `Vec3` assigns its fields in its constructor), with its instance
+    /// fields in order, each with its number type (`None`: neither, or optional). What chisel's
+    /// inliner trusts a declaration of and may dissolve (`inline.rs`); the engine gets each one's
+    /// fields as `field_types`, or, for one that says `implements Struct`, as `structs`. A binding
+    /// or a result declared with one is a `Hint::Class` (`Hint::Struct`) even without number hints.
+    pub typed: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
     /// The entries chisel inferred (`infer.rs`) where nothing was written: each one's rule, by its
     /// place (a binding's, a result's), and a class's field's by the class's place and the name.
     /// What the debug dump says of an entry ([`dump`]); the engine is told nothing of it.
@@ -182,11 +201,18 @@ impl Types {
             || self.fields.values().any(|f| f.iter().any(|(_, h)| said(h)))
     }
 
+    /// Whether the class whose node starts at `class` is a typed class that does not say
+    /// `implements Struct` (its hints are `Hint::Class` / `Hint::ClassArray`).
+    pub fn typed_class(&self, class: BytePos) -> bool {
+        self.typed.contains_key(&class) && !self.structs.contains_key(&class)
+    }
+
     /// Leaves out the hints of numbers (`Hint::Number`), and what is left empty without them: a
     /// build that does not ask for them (`Input::number_hints`).
     pub fn strip_numbers(&mut self) {
         // `live`: the classes that still have a hinted field (a class's hint with none left says
-        // nothing). A field may name a class that loses its fields in turn: until nothing changes.
+        // nothing), and the typed classes (their fields' types are no hints). A field may name a
+        // class that loses its fields in turn: until nothing changes.
         fn keep(h: &Hint, live: &dyn Fn(&BytePos) -> bool) -> Option<Hint> {
             match h {
                 Hint::Number => None,
@@ -198,9 +224,10 @@ impl Types {
                 h => Some(h.clone()),
             }
         }
+        let typed: HashSet<BytePos> = self.typed.keys().copied().collect();
         loop {
             let before = self.fields.clone();
-            let live = |c: &BytePos| before.contains_key(c);
+            let live = |c: &BytePos| before.contains_key(c) || typed.contains(c);
             let next: HashMap<BytePos, Vec<(String, Hint)>> = before
                 .iter()
                 .filter_map(|(at, f)| {
@@ -215,7 +242,7 @@ impl Types {
             }
         }
         let fields = &self.fields;
-        let live = |c: &BytePos| fields.contains_key(c);
+        let live = |c: &BytePos| fields.contains_key(c) || typed.contains(c);
         let map = |m: &HashMap<BytePos, Hint>| -> HashMap<BytePos, Hint> { m.iter().filter_map(|(at, h)| Some((*at, keep(h, &live)?))).collect() };
         self.hints = map(&self.hints);
         self.hint_results = map(&self.hint_results);
@@ -233,9 +260,9 @@ impl Types {
 /// entry's node starts: the module (its key in the file map) and the byte offset in its text as
 /// chisel parsed it. `kind` is `num` / `num_result` (`f64` / `i32`), `gate`, `struct` (its fields),
 /// `predicted` / `predicted_result` (a struct class), `hint` / `hint_result`, `fields` (a class's
-/// hinted fields, each with its rule) or `field_types`; a hint is `"array"`, `"string"`,
-/// `"number"`, `{"dense": "f64"}`, `{"typed": "Float32"}`, `{"struct" | "class" | "elements":
-/// [path, at]}` or `{"object": [[name, hint], …]}`. `rule` is `written` (an annotation) or the
+/// hinted fields, each with its rule), `field_types` or `typed` (a typed class's fields); a hint is
+/// `"array"`, `"string"`, `"number"`, `{"dense": "f64"}`, `{"typed": "Float32"}`, `{"struct" |
+/// "class" | "elements" | "class_array": [path, at]}` or `{"object": [[name, hint], …]}`. `rule` is `written` (an annotation) or the
 /// inference's rule that made it. Sorted, so two dumps of one build are the same text.
 pub fn dump(types: &Types, cm: &SourceMap) -> String {
     use serde_json::{json, Value};
@@ -259,6 +286,7 @@ pub fn dump(types: &Types, cm: &SourceMap) -> String {
             Hint::Struct(p) => json!({ "struct": at(*p) }),
             Hint::Class(p) => json!({ "class": at(*p) }),
             Hint::Elements(p) => json!({ "elements": at(*p) }),
+            Hint::ClassArray(p) => json!({ "class_array": at(*p) }),
             Hint::Object(ps) => json!({ "object": ps.iter().map(|(n, h)| json!([n, hint(h, place)])).collect::<Vec<_>>() }),
             Hint::Dense(n) => json!({ "dense": if *n == NumType::F64 { "f64" } else { "i32" } }),
             Hint::Typed(t) => json!({ "typed": format!("{t:?}") }),
@@ -306,6 +334,9 @@ pub fn dump(types: &Types, cm: &SourceMap) -> String {
     }
     for (at, f) in &types.field_types {
         line("field_types", at, json!({ "fields": f.iter().map(|(n, k)| json!([n, num(*k)])).collect::<Vec<_>>(), "rule": "written" }));
+    }
+    for (at, f) in &types.typed {
+        line("typed", at, json!({ "fields": f.iter().map(|(n, k)| json!([n, k.map(num)])).collect::<Vec<_>>(), "rule": "written" }));
     }
     lines.sort();
     let mut out = lines.join("\n");

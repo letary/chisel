@@ -1261,11 +1261,11 @@ fn program(graph: &ModuleGraph, shaker: &dyn Shaker, ctx: &Ctx, thunks: &[Expr])
     declarator(&mut runtime, "__chisel_emit").unwrap().init = Some(Box::new(emit));
 
     let mut body = shaker.program(graph, runtime.iter().collect());
-    // The struct classes the program defines that a value can be written as.
+    // The typed classes the program defines that a value can be written as.
     let mut classes = Vec::new();
     for item in &body {
         if let ModuleItem::Stmt(Stmt::Decl(Decl::Class(c))) = item {
-            if graph.types.structs.contains_key(&c.class.span.lo) {
+            if graph.types.typed.contains_key(&c.class.span.lo) {
                 classes.push(key(&c.ident));
             }
         }

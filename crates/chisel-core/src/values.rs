@@ -18,7 +18,9 @@
 //! object. A struct class is a *value type* when every field of it is a number (`f64` / `i32`) or
 //! an owned value of another value type, and it has no private member (`Mat4`, whose field is an
 //! `f64[]`, is none: a `Mat4` field stays a reference). A field with no annotation is owned when
-//! its initialiser is `new V(…)` of a value type `V`.
+//! its initialiser is `new V(…)` of a value type `V`. The rule is the author's word `implements
+//! Struct` (`Types::structs`): a typed class whose fields alone say so (`Types::typed`, an
+//! ordinary class with `x: f64 = 0`) is no value type, and a field declared with it is a reference.
 //!
 //! The pass changes the program into another ordinary program, the same on every engine:
 //!
@@ -2853,7 +2855,10 @@ pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<So
     // no field the engine predicts (its accessor answers).
     for t in model.vtypes.values() {
         if t.fields.iter().any(|(_, k)| matches!(k, VKind::Owned(_))) {
-            graph.types.structs.insert(t.pos, t.leaves.iter().map(|l| (l.suffix.clone(), Some(l.num))).collect());
+            let flat: Vec<(String, Option<NumType>)> = t.leaves.iter().map(|l| (l.suffix.clone(), Some(l.num))).collect();
+            graph.types.structs.insert(t.pos, flat.clone());
+            // The inliner's typed class too (`Types::typed`): its fields are the flat ones.
+            graph.types.typed.insert(t.pos, flat);
         }
     }
     // The inliner's: the flat fields are numbers (a struct's fields are, by its declarations), of

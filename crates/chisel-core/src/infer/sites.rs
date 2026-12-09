@@ -7,7 +7,7 @@
 //! [`keys`] lists the member sites of another tree (the minified one the back end gets) by the
 //! places that could key them in the engine's table, to see which places the minifier keeps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 use swc_core::atoms::Atom;
@@ -580,7 +580,8 @@ pub fn dump(module: &Module, typing: &Typing, cm: &SourceMap, names: &HashMap<By
     let mut inf = Inference {
         typing,
         rules: Rules::from_env(),
-        unresolved: SyntaxContext::empty().apply_mark(unresolved_mark),
+        unresolved: [SyntaxContext::empty().apply_mark(unresolved_mark)].into_iter().collect(),
+        typed: HashSet::new(),
         binds: Vec::new(),
         bind_of: HashMap::new(),
         fns: Vec::new(),
