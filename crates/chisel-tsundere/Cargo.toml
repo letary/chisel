@@ -27,11 +27,11 @@ chisel-core = { path = "../chisel-core" }
 serde_json = "1"
 # The engine through its library, `tsundere-vm`, with its `bundler` feature: chisel's tree to a
 # bytecode file, and the check of the declared types. A bytecode file belongs to one minor version
-# of the engine (0.1.x reads what 0.1.x wrote), so the hosts that load what this binary writes
+# of the engine (0.2.x reads what 0.2.x wrote), so the hosts that load what this binary writes
 # take the same one. To build against a checkout beside this repository instead (a change in both
 # projects at once; the same flag for `cargo test`):
 #   cargo build -j 8 --release --config 'patch.crates-io.tsundere-vm.path="../../../../Research/tsundere/crates/vm"'
-tsundere-vm = { version = "0.1", features = ["bundler"] }
+tsundere-vm = { version = "0.2", features = ["bundler"] }
 
 # The shipped binary's profile: chisel's own (a workspace does not take another's).
 [profile.release]

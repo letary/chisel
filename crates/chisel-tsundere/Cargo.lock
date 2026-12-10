@@ -1561,9 +1561,9 @@ checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 
 [[package]]
 name = "tsundere-builtins"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc35b71c2e37df38fe8fb52a76be30a07709890a9c1487abc4254d45962db4cf"
+checksum = "01836bb427085e0d6cd7cbf95c94d55bcfd0043a97dd5a035fabb4b4cf3ca643"
 dependencies = [
  "icu_normalizer",
  "libm",
@@ -1573,9 +1573,9 @@ dependencies = [
 
 [[package]]
 name = "tsundere-compiler"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42d81531f23c7ce4c501601dd14e5d6879256d8d60d0613b39b72853531999ec"
+checksum = "8eb2f37efa6511cea5d1851a2f45da4ed5cc12bae44ce9a6b6a96ed9b0098374"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",
@@ -1587,9 +1587,9 @@ dependencies = [
 
 [[package]]
 name = "tsundere-core"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c3921ac0b7a17bc7d0bc4d414dbde028267f57d817b15d4e8b32e72af908607"
+checksum = "36c8bb9d8ab6092d33fd5c16155e11ba8e8e785a0f6591789e71fa27c41a5c89"
 dependencies = [
  "libc",
  "ryu-js",
@@ -1597,18 +1597,18 @@ dependencies = [
 
 [[package]]
 name = "tsundere-regexp"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940fd7bce48fa613d9974b01869272343ba15565342090193e45fce59d474779"
+checksum = "ac52d22af2d79dbd317c5165561acb384e39a470a4ca7971b35cd41674134fc0"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "tsundere-vm"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d47d8602046dddee821e318ffef640bb1e4ed8221653c056334f14ae8e6b6a64"
+checksum = "bf5611b3bca2e5ca3d45c1d637bc776b62b5553b504f518508faec612b3c9db1"
 dependencies = [
  "swc_common",
  "swc_ecma_ast",
