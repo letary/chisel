@@ -8,8 +8,9 @@ if (getLayer) getLayer(id)          // a member a host may lack: tested
 
 A host's native functions are reached as named imports of a module that is no file, modelled on
 WebAssembly's imports (`host.rs`). The request's `host` describes them; without it a `host:` import
-is an error and the globals are the code as written. A `host:` specifier is chisel's either way:
-never resolved, never a file.
+is an error. A `host:` specifier is chisel's either way: never resolved, never a file. Code that
+calls a bridge on its global object (`_creator.setPosition(…)`) is the code as written, with a table
+or without.
 
 ## The table
 
@@ -17,7 +18,6 @@ The request's `host` describes the bridges; chisel never reads a `.d.ts`:
 
 ```json
 "host": {
-  "compat": true,
   "bridges": {
     "gl": { "global": "_creator", "min": 3, "members": {
       "setPosition":  { "params": ["u32", "f32", "f32", "f32"], "result": "void" },
@@ -62,7 +62,8 @@ A member is **present** when `since` ≤ the bridge's `min` and it is not `optio
 build targets has it. Any other member may be absent, and the program tests it.
 
 The table is checked first. A global or a member that is no identifier, two bridges of one global,
-`since: 0`, or a property with a signature or `args` fail the request.
+`since: 0`, a property with a signature or `args`, or a field the table does not have fail the
+request.
 
 ## In the module graph
 
@@ -100,7 +101,7 @@ it sees are imports.
 - A bridge whose global the host does not define at all (a host built without that engine:
   `typeof _creatorNav === "undefined"`) leaves its imports `undefined`. The bundle loads, a test of
   one is false, and a call fails where it is made: `TypeError: a is not a function`, with the
-  minified name where the old form named `_creatorNav.load`.
+  minified name of the import.
 - The functions are called with `this` undefined, as an imported function is. The hosts' bridge
   functions read no `this`: the QuickJS / JSC handlers take their arguments only, and the web hosts'
   bridges are closures.
@@ -134,8 +135,8 @@ So the table's types must be **the host's own**, not the TypeScript an SDK write
 - the count of parameters, each `?` and the result must be the host's too.
 
 A member typed wrongly does not link; an untyped one links to any function of its name. What still
-reads a global (a data property, a test of the whole bridge, what the compatibility mode leaves as
-written) reads the one the host installs.
+reads a global (a data property, a test of the whole bridge, a call on the global) reads the one
+the host installs.
 
 ## Presence tests folded by level
 
@@ -144,8 +145,8 @@ if (setPosition) …          // setPosition is present (since 1 ≤ min 3): alw
 if (getPosition) …          // since 4 > min 3: stays a test
 ```
 
-After the identities are unified (an import, a re-export and, in the compatibility mode, a member
-of a global are one binding), a test of a present import is its value. The branch it rules out goes
+After the identities are unified (an import and a re-export are one binding), a test of a present
+import is its value. The branch it rules out goes
 with the `define` folding's pass, then the tree-shaking. The tests:
 
 - `if (m)`, `m ? a : b`, `!m`;
@@ -160,50 +161,6 @@ the output: a JS build passes low ones, a bytecode build the levels of the hosts
 A test of the whole bridge, `typeof _creatorNav !== "undefined"`, stays as written: a bridge with
 `min: 0` may be absent, one with a higher `min` is present, and the program says which it tests.
 
-## The compatibility mode
-
-With `"compat": true`, a member read by name on a bridge's global is the import of that member, as
-if the module imported it: `_creator.setPosition(…)`, `_creator["setPosition"](…)`,
-`_creator.findNode?.(…)`, `typeof _creator.x === "function"`, `_creator.x ? … : …`,
-`const f = _creator.setPosition`, `_creator.x.bind(…)`, a call with a spread, `new _creator.X()`.
-These are imported, folded by level, and in the back end's table. A name that is not the free global
-(a parameter, a local or a module's own binding called `_creator`) is left alone.
-
-What stays as written:
-
-- **A data property** (`_creator.backend`).
-- **A member the bundle writes or deletes anywhere** (`_creator.x = f`, `x++`, `delete`, a
-  destructuring or `for` target): every access of that member stays a read of the global, so it sees
-  the write.
-- **A member the table does not name** (`_creator.fromPlugin(…)`: a plugin or a host shell can
-  register one on the bridge's object at run time, which no table can list). It is an ordinary read
-  of the global when it runs, as with no table, so it sees a member added after the bundle has
-  started, in the text and in the back end's tree alike. Each read of it that ships is a warning at
-  its place, once a place, of its own kind: `kind: "host-unknown-member"` in `warnings`
-  (`ProblemKind::HostUnknownMember`), its message starting with `host: unknown member: `:
-
-  ```text
-  /main.ts:2:13: host: unknown member: "fromPlugin" of `_creator` (the bridge "gl") is not in the host's table: it is read on the global at run time, not imported
-  ```
-
-  A client that wants every member its own code reads in the table turns the ones in its files (the
-  warning's `path`) into errors. Its presence tests (`_creator.fromPlugin ? … : …`,
-  `typeof _creator.fromPlugin`) stay as written, never folded, and it is none of the back end's
-  imports. It names its member, so the bridge's other members are imported as ever, and none of them
-  is made `dynamic` ([below](#constant-arguments)). An `import { fromPlugin } from "host:gl"` of it
-  stays an error. A write or a `delete` of it is a member the bundle writes (above) and warned as
-  one; its reads are warned as here.
-- **A test of the whole bridge**: `typeof _creatorNav`, and the global tested for its truth
-  (`if (_creatorNav)`, `!!_creatorNav`, `_creatorNav && …`, `_creatorNav !== null`). It reads the
-  global when it runs; the bridge's imports were read once at load, from the same object.
-- **What cannot be told at build**: a computed member (`_creatorDevice[name]`), an optional chain on
-  the global itself (`_creator?.x`, whose short-circuit spans the chain), and the global as a value
-  (`const g = _creator`, returned, passed on, `"x" in _creator`), whose calls are no imports. Each of
-  these that ships is a warning at its place (`diagnostics` / `warnings`, once a place), so the code
-  can be cleaned up.
-
-A host that serves the imports itself still installs the globals, for what stays.
-
 ## What the bundle uses
 
 ```json
@@ -211,15 +168,13 @@ A host that serves the imports itself still installs the globals, for what stays
 ```
 
 The answer's `host` gives, for each bridge, the members the bundle imports (what ships) and whether
-it also reads the global itself (a test of the whole bridge, a property, a read no import stands
-for). The text names an import by its minified local, so a client that tells a bundle's engines by
+it also reads the global itself (a call on the global, a data property, a test of the whole
+bridge). The text names an import by its minified local, so a client that tells a bundle's engines by
 the text (`_creator.createScene` in it) reads this instead.
 
-`CHISEL_HOST_LOG` reports the compatibility mode's rewrites (calls, other reads; and the properties,
-written members and members the table does not name, left), the presence tests folded and kept, the
-members the modules name, the imports that ship, the warnings, the same reads of a global in every
-module, shipped or not, and for the members marked `args` their counts and every place that makes
-one `dynamic` ([debugging.md](debugging.md)).
+`CHISEL_HOST_LOG` reports the presence tests folded and kept, the members the modules name, the
+imports that ship, and for the members marked `args` their counts and every place that makes one
+`dynamic` ([debugging.md](debugging.md)).
 
 ## Constant arguments
 
@@ -239,9 +194,8 @@ answer's `host` says it:
 - **`dynamic`** (absent when false): the list may not be all.
 
 **What is a call**: `m(…)` and `m?.(…)` of the import's binding, whatever a module calls it (a
-renamed import, a re-export and the compatibility mode's rewrite are one binding); and `G.m(…)`,
-`G["m"](…)`, `G?.m(…)`, `G.m?.(…)` on the bridge's global (what the compatibility mode leaves as
-written, a member the bundle writes, a build without the mode).
+renamed import and a re-export are one binding); and `G.m(…)`, `G["m"](…)`, `G?.m(…)`, `G.m?.(…)`
+on the bridge's global.
 
 **What is a constant**: what the bundle has as a literal at the call once the linker is done, the
 earlier passes included (a `define` substituted, a branch it rules out folded, a `comptime` call
@@ -265,8 +219,8 @@ array). On the wire each is its JSON value, an integer as one (`-2`, not `-2.0`)
 A test of a member's presence is no use: `typeof m`, `!m`, `void m`, `m` compared with `==` / `!=` /
 `===` / `!==`, `m` as the test of an `if` or a `?:` or the left of `&&`, and `&&` / `||` / `??` /
 `!` / `?:` of those inside a test. Neither is a write of `G.m`, nor a test of the whole bridge
-(`typeof G`, `if (G)`). The global is known by its free name only, as the compatibility mode knows
-it: a call through `globalThis._creator` is not seen.
+(`typeof G`, `if (G)`). The global is known by its free name only: a call through
+`globalThis._creator` is not seen.
 
 **Where**: what ships, after the tree-shaking (a function, a method or a branch the bundle drops
 takes its calls with it; a member whose calls all go is not reported), before the minifier. So it is

@@ -47,9 +47,8 @@ chisel changes the program; the engine executes it.
   only as a string in the table.
 - **One table beside the tree** is all that passes between them: the declared number types, the
   typed classes' fields (`field_types`, whether or not a class says `implements Struct`: the
-  marker is chisel's alone, the owned values), the class hints, the functions' real names. The
-  engine's deprecated struct entries (`structs`, `predictions`) stay empty. chisel says what the author declared
-  and what it inferred; the engine decides what to trust and checks it.
+  marker is chisel's alone, the owned values), the class hints, the functions' real names. chisel
+  says what the author declared and what it inferred; the engine decides what to trust and checks it.
 - **Types for what declares none are the engine's.** chisel hands over declarations only (fields,
   parameters, results, a variable that declares one); the engine types the locals that declare
   none from what flows into them, on the tree it is given (its ARCHITECTURE.md, "Inference"). A
@@ -110,8 +109,8 @@ the host's function does not match (or a function that declares none), and the f
 the engine's link error listing every problem; an optional import the host lacks is `undefined`,
 which the program tests. `tsundere_vm::file::imports` reads a file's table with no engine, so a
 host can leave the engines a program does not need unstarted. What still reads a global (a data
-property, a whole-bridge test, what the compatibility mode leaves as written: a member the table
-does not name among it) reads the one the host installs, as on the JS hosts.
+property, a test of the whole bridge, a call on the global) reads the one the host installs, as on
+the JS hosts.
 
 The types are the engine's declared ones; each kind of chisel's table has its counterpart:
 
@@ -143,8 +142,8 @@ converting the arguments as for a function read from an object.
 Before linking, `check` checks the modules as written with the whole table
 (`tsundere_vm::bundler::check_with`, `host_table`): a typed host function's result is typed in a
 module that imports it as in the file (`const t: f64 = now()` passes; a function the table leaves
-untyped gives a dynamic value). A member the compatibility mode reads on a global is no import in
-the module as written, so its result is dynamic there.
+untyped gives a dynamic value). A call on a bridge's global is no import, so its result is
+dynamic.
 
 ## Building
 

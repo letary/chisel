@@ -1063,11 +1063,8 @@ pub fn link(
     }
 
     // --- the host imports' presence tests a level decides (`host.rs`): every reference of a member
-    // is its binding's identity now, an import's, a re-export's or a read of a global's alike. ---
+    // is its binding's identity now, an import's or a re-export's alike. ---
     crate::host::fold(graph);
-    if std::env::var_os("CHISEL_HOST_LOG").is_some() && graph.host.as_ref().is_some_and(|h| h.table.compat) {
-        crate::host::scan_all(cm, graph);
-    }
 
     // --- getters read on `this` written out (`getters.rs`): with the inliner's passes (`fuse`),
     // first of them, so what a getter's expression holds is code of its class for every pass
@@ -1133,9 +1130,9 @@ pub fn link(
         }
     }
 
-    // --- struct classes: their methods inlined, their objects replaced by their fields (`inline.rs`),
+    // --- typed classes: their methods inlined, their objects replaced by their fields (`inline.rs`),
     // before DCE so the methods no call reaches any more are dropped. The locals left holding an
-    // instance become the engine's predictions. ---
+    // instance become the engine's class hints. ---
     let mut inlined = None;
     if passes.fuse {
         let names = &vocab.fusion;
@@ -1196,15 +1193,13 @@ pub fn link(
     let unresolved: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
     crate::text_code::check(cm, &body, &unresolved)?;
 
-    // The host imports that ship: the bundle's import declarations, at its top; what still reads a
-    // bridge's global, a warning at its place in the compatibility mode; the constant arguments of
-    // the members the table marks `args` (`host.rs`).
+    // The host imports that ship: the bundle's import declarations, at its top; whether it reads a
+    // bridge's global itself; the constant arguments of the members the table marks `args`
+    // (`host.rs`).
     if let Some(l) = graph.host.as_mut() {
-        let warn = l.table.compat;
-        crate::host::scan(cm, &body, &unresolved, l, warn);
+        crate::host::scan(&body, &unresolved, l);
         crate::host::args(cm, &body, &unresolved, l);
         crate::host::hoist(&mut body, l);
-        diagnostics.extend(l.warnings.iter().cloned());
         if let Some(log) = std::env::var_os("CHISEL_HOST_LOG") {
             let text = l.report();
             if log == "1" {

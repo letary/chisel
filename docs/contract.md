@@ -26,7 +26,7 @@ and 2 for a bad invocation or a request it cannot read.
 | `format` | `"esm"` | `"esm"`, or `"iife"`: a script that runs itself. |
 | `minify` | `false` | The SWC minifier: compress, and mangle the top level ([how-it-works.md](how-it-works.md)). |
 | `sourcemap` | `false` | A v3 source map in the answer's `map`. Its `sources` are the module paths, with no `sourcesContent`. |
-| `define` | `{}` | Global substitutions (esbuild's `define:`): a free identifier a key names becomes the value, parsed as a number (`DEG2RAD` → `0.0174…`). Other values are ignored. |
+| `define` | `{}` | Global substitutions (esbuild's `define:`): a free identifier a key names becomes the value: `true` / `false`, or a number (`DEG2RAD` → `0.0174…`). Other values are ignored. |
 | `assets` | `{}` | Asset path → URL. [Below](#assets). |
 | `keep` | `[]` | Method names the host calls. [Below](#keep). |
 | `resolved` | none | The imports the client resolves itself. [Below](#resolved). |
@@ -244,13 +244,12 @@ A place is the module's key in `files`, and a line and a column of the module as
 1, the column in characters (a tab is one). A message of the build as a whole has no place.
 
 `diagnostics` are findings that do not fail the build: a `comptime` value too large for its call,
-an evaluator that could not run, a read of a host bridge's global that no import stands for.
+an evaluator that could not run, the bytecode back end's reason for giving no file.
 
 `errors` and `warnings` are `error` and `diagnostics` structured, `{ path?, line?, col?, message,
 kind? }` each (`chisel_core::Problem`). `kind` says what the message is, for a client that acts on
-one kind without reading the text (`ProblemKind`): `"syntax"` for a syntax error,
-`"host-unknown-member"` for a read of a member the host table does not name
-([host-imports.md](host-imports.md)). It is absent for a message of no kind.
+one kind without reading the text (`ProblemKind`): `"syntax"` for a syntax error. It is absent
+for a message of no kind.
 
 ### `modules`
 

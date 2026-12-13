@@ -1,8 +1,9 @@
-//! chisel-core — a method-granular bundler for TypeScript SDK-as-globals projects.
+//! chisel-core — a TypeScript bundler for apps on an SDK of classes injected as globals.
 //!
-//! Pipeline (built up across milestones): parse → graph → inject → resolve-types →
-//! struct inlining and chain fusion → method-DCE → link → emit. M0 wires parse → strip → codegen for a single
-//! entry file so the toolchain is proven end to end.
+//! [`bundle`] takes an [`Input`] (the files, the entry, the options) and gives an [`Output`]: the
+//! module graph is read (`graph.rs`), the linker unifies the identities and runs the passes over the
+//! program as a whole, then tree-shakes it by member and concatenates it (`link.rs`), and the
+//! printer emits it (`emit.rs`). The passes in the order they run: docs/how-it-works.md.
 
 use std::collections::HashMap;
 
@@ -39,7 +40,7 @@ pub enum Format {
     /// ES module (what the platform ships).
     #[default]
     Esm,
-    /// Self-running script that reads `_creator*` host primitives as free globals (local renderer).
+    /// A script that runs itself, one function scope (the scene editor's and the server's bundles).
     Iife,
 }
 
@@ -75,8 +76,7 @@ pub struct Input {
     /// instruction of its own), so it is for a build whose hosts compile.
     #[serde(default)]
     pub number_hints: bool,
-    /// Owned values (`values.rs`): a field declared with a struct class's type is a value its
-    /// object owns (a read is a copy, a write through the owner the owner's). On by default; off
+    /// Owned values (`values.rs`): a field declared with a value type is a value its object owns (a read is a copy, a write through the owner the owner's). On by default; off
     /// (`false`) bundles the classes as written, references all.
     #[serde(default = "on")]
     pub values: bool,
@@ -87,8 +87,8 @@ pub struct Input {
     #[serde(default)]
     pub assets: HashMap<String, String>,
     /// Compile-time global substitutions (esbuild `define:` semantics). A free identifier matching a
-    /// key is replaced by the value parsed as a numeric literal — e.g. `DEG2RAD` → `0.0174…`. Only
-    /// numeric values are supported (all the SDK needs); non-numeric entries are ignored.
+    /// key is replaced by the value: `true` / `false`, or a number (`DEG2RAD` → `0.0174…`). Any other
+    /// value is ignored.
     #[serde(default)]
     pub define: HashMap<String, String>,
     /// Emit a source map (`Output.map`, standard JSON). `sources` are the original module paths; no
@@ -134,9 +134,8 @@ pub struct Input {
     pub comptime: comptime::Options,
     /// The host's bridges ([`host::Host`]): what `import { … } from "host:<bridge>"` names, each
     /// bridge's global, the minimum level the build targets, each member's level, whether it may be
-    /// missing, and its signature; and the compatibility mode (`compat`), in which a member read on
-    /// a bridge's global (`_creator.setPosition`) is that import. Absent: a host import is an error,
-    /// and the globals are the code as written.
+    /// missing, and its signature. Absent: a host import is an error. A call on a bridge's global
+    /// (`_creator.setPosition(…)`) is the code as written either way.
     #[serde(default)]
     pub host: Option<host::Host>,
 }
@@ -200,8 +199,8 @@ pub struct Output {
     pub modules: Vec<BundledModule>,
     /// With a `host` table, what the bundle uses of each bridge ([`host::Shipped`]): the members it
     /// imports (`imports`, by name, what ships after the tree-shaking), whether it also reads the
-    /// bridge's global itself (`global`: a whole-bridge test, a data property, a read no import
-    /// stands for), and the constant arguments of the calls of the members the table marks `args`
+    /// bridge's global itself (`global`: a call on it, a data property, a test of the whole
+    /// bridge), and the constant arguments of the calls of the members the table marks `args`
     /// (`args`, [`host::Args`]). A bridge the bundle does not use is not there. What a client tells
     /// a bundle's engines by, where the text names an import by its minified local.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -235,7 +234,7 @@ pub struct Problem {
 }
 
 /// What a [`Problem`] is, for a client that acts on one kind without reading the text. On the
-/// wire, its name in kebab case (`"syntax"`, `"host-unknown-member"`).
+/// wire, its name in kebab case (`"syntax"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -243,25 +242,13 @@ pub enum ProblemKind {
     /// A module's text does not parse (its TypeScript; a `.json` file's JSON): `syntax error:
     /// <the parser's message>`, at the place the parser stopped.
     Syntax,
-    /// A warning: in the host table's compatibility mode, a member read on a bridge's global that
-    /// the table does not name (one a plugin or a host shell registers at run time), left a read of
-    /// the global when it runs (``host: unknown member: "x" of `_creator` (the bridge "gl") is not
-    /// in the host's table: …``, [`host::UNKNOWN_MEMBER`]), at the read. A client that wants every
-    /// member its own code reads in the table turns the ones in its files (by `path`) into errors.
-    HostUnknownMember,
 }
 
 impl Problem {
-    /// What the message is, by the label it starts with ([`parse::SYNTAX_ERROR`],
-    /// [`host::UNKNOWN_MEMBER`]); `None` for a message with no label.
+    /// What the message is, by the label it starts with ([`parse::SYNTAX_ERROR`]); `None` for a
+    /// message with no label.
     pub fn kind(&self) -> Option<ProblemKind> {
-        if self.message.starts_with(parse::SYNTAX_ERROR) {
-            Some(ProblemKind::Syntax)
-        } else if self.message.starts_with(host::UNKNOWN_MEMBER) {
-            Some(ProblemKind::HostUnknownMember)
-        } else {
-            None
-        }
+        self.message.starts_with(parse::SYNTAX_ERROR).then_some(ProblemKind::Syntax)
     }
 }
 
@@ -486,8 +473,8 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
 
         let mut diagnostics = Vec::new();
         let merged = link::link(&mut g, entry_id, &inject_ids, link::Passes { fuse: input.fuse, values: input.values }, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
-        // After the linker: the inliner adds the locals it proves hold a struct's instance to the
-        // predictions, and the inference what flows into the places nobody annotated
+        // After the linker: the inliner adds the class hints of the locals it proves hold a typed
+        // class's instance, and the inference what flows into the places nobody annotated
         // (`infer.rs`): for a back end, the one reader of the table.
         // With them the function each member site reaches, for the engine to inline
         // (`Types::targets`; `CHISEL_TARGETS=0` turns them off, an A/B measurement's switch).

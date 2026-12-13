@@ -348,10 +348,10 @@ impl ReactiveUi<'_> {
 impl VisitMut for ReactiveUi<'_> {
     fn visit_mut_expr(&mut self, e: &mut Expr) {
         if let Expr::Call(call) = e {
-            // A UI factory call: walk arguments with position awareness.
+            // A UI factory call: its arguments are its children (a text's parts).
             if let Some(name) = self.free_factory(call) {
                 let is_text = name == self.ui.text;
-                for (i, arg) in call.args.iter_mut().enumerate() {
+                for arg in call.args.iter_mut() {
                     if arg.spread.is_some() {
                         arg.expr.visit_mut_with(self);
                         continue;
@@ -366,8 +366,6 @@ impl VisitMut for ReactiveUi<'_> {
                     }
                     expr.visit_mut_with(self);
                     match expr {
-                        // a leading style bag (the legacy `(style, …)` form): per-property bindings
-                        Expr::Object(obj) if i == 0 => self.wrap_style_object(obj),
                         // a literal array: its elements are the call's parts / children (flattened)
                         Expr::Array(arr) => {
                             for el in arr.elems.iter_mut().flatten() {

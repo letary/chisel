@@ -23,19 +23,19 @@ export interface CompileRequest {
   /** The entry module, a key of `files`. Required unless `scan`. */
   entry?: string
   /** Modules whose every export is a global that code uses without an import (esbuild's `inject:`). */
-  inject?: string[]
+  inject?: readonly string[]
   /** Default `"esm"`; `"iife"` is a script that runs itself. */
   format?: "esm" | "iife"
   /** The SWC minifier: compress, and mangle the top level. */
   minify?: boolean
   /** A v3 source map in the answer's `map`. */
   sourcemap?: boolean
-  /** A free identifier a key names becomes the value, parsed as a number (esbuild's `define:`). */
+  /** A free identifier a key names becomes the value: `"true"` / `"false"`, or a number (esbuild's `define:`). */
   define?: Record<string, string>
   /** Asset path → URL, for `import x from "./x.png"` and the SDK's asset macro. */
   assets?: Record<string, string>
   /** Instance-method names the host calls by name: kept on every class that defines them. A `*` at the end is a prefix. */
-  keep?: string[]
+  keep?: readonly string[]
   /** The imports the client resolves itself: importer → specifier as written → the key in `files`. */
   resolved?: Record<string, Record<string, string>>
   /** Typed classes inlined, getters on `this` written out, `date()` chains fused. Default false. */
@@ -50,8 +50,8 @@ export interface CompileRequest {
   reactive_ui?: boolean
   /** The SDK's UI factory calls lowered to its raw builders. Needs `vocab`. */
   flatten_ui?: boolean
-  /** The SDK's vocabulary manifest: the names its passes key on. */
-  vocab?: Vocabulary
+  /** The SDK's vocabulary manifest, `{ schema, ...groups }`: the names its passes key on (docs/contract.md). */
+  vocab?: object
   /** Name tables and key gates: what a string selects at run time. */
   names?: Names
   /** `number` declarations handed to the bytecode engine as hints. Default false. */
@@ -79,8 +79,6 @@ export interface ComptimeOptions {
 export interface HostTable {
   /** Each bridge by its name, the `<name>` of `host:<name>`. */
   bridges?: Record<string, HostBridge>
-  /** A member read by name on a bridge's global is that member's import. */
-  compat?: boolean
 }
 
 export interface HostBridge {
@@ -99,22 +97,16 @@ export interface HostMember {
   /** A data property, read on the global on every access: never an import. */
   property?: boolean
   /** `i8` `u8` `i16` `u16` `i32` `u32` `i64` `u64` `f32` `f64` `bool` `string`, a typed array or `ArrayBuffer` by its JS name, `function`, `any`, `rest`; `?` after one, a value that may be missing. */
-  params?: string[]
+  params?: readonly string[]
   /** As a parameter's, or `void`. */
   result?: string
   /** Report its calls' constant arguments in the answer's `host`. */
   args?: boolean
 }
 
-/** The SDK's vocabulary manifest; its groups: docs/contract.md. */
-export interface Vocabulary {
-  schema: number
-  [group: string]: unknown
-}
-
 export interface Names {
-  tables?: { module: string, name: string }[]
-  gates?: { module: string, name: string, key: string, otherwise: string }[]
+  tables?: readonly { module: string, name: string }[]
+  gates?: readonly { module: string, name: string, key: string, otherwise: string }[]
 }
 
 export interface CompileAnswer {
@@ -147,7 +139,7 @@ export interface Problem {
   /** From 1, in characters. */
   col?: number
   message: string
-  kind?: "syntax" | "host-unknown-member"
+  kind?: "syntax"
 }
 
 export interface HostUse {

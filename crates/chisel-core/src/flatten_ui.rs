@@ -8,8 +8,8 @@
 //!    way, so the rewrite is behavior-preserving while saving one array allocation per call site.
 //!    A literal is left alone whenever splicing could change what the dispatcher sees: spreads,
 //!    holes, nested array literals, function elements (a lone function argument means reactive
-//!    children), a leading object literal in first position (the legacy style bag), and an empty
-//!    first array followed by more arguments.
+//!    children), and an empty array beside other arguments (dropped, it could leave a lone
+//!    function).
 //!
 //! 2. **Raw lowering.** When *every* argument is provably a plain child — a call to a known
 //!    node-returning factory (possibly through a builder-method chain like `.style()`/`.onClick()`),
@@ -164,22 +164,14 @@ impl FlattenUi<'_> {
     }
 
     /// May the array literal at argument position `i` (of `argc` args) be spliced in place?
-    fn can_splice(i: usize, argc: usize, arr: &ArrayLit) -> bool {
-        if i == 0 && arr.elems.is_empty() && argc > 1 {
-            return false; // would shift the next argument into style position
+    fn can_splice(argc: usize, arr: &ArrayLit) -> bool {
+        if arr.elems.is_empty() && argc > 1 {
+            return false; // dropped, it could leave a lone function: reactive children
         }
-        for (el_idx, el) in arr.elems.iter().enumerate() {
-            let Some(el) = el else { return false }; // hole
-            if el.spread.is_some() {
-                return false;
-            }
-            match &*el.expr {
-                Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_) => return false,
-                Expr::Object(_) if i == 0 && el_idx == 0 => return false,
-                _ => {}
-            }
-        }
-        true
+        arr.elems.iter().all(|el| {
+            // a hole, a spread, a nested array or a function: not one argument each as it is
+            el.as_ref().is_some_and(|el| el.spread.is_none() && !matches!(&*el.expr, Expr::Array(_) | Expr::Arrow(_) | Expr::Fn(_)))
+        })
     }
 }
 
@@ -195,14 +187,12 @@ impl VisitMut for FlattenUi<'_> {
 
         // Stage 1: splice literal array arguments.
         let argc = call.args.len();
-        let splice_at = |i: usize, a: &ExprOrSpread| {
-            a.spread.is_none() && matches!(&*a.expr, Expr::Array(arr) if Self::can_splice(i, argc, arr))
-        };
-        if call.args.iter().enumerate().any(|(i, a)| splice_at(i, a)) {
+        let splice = |a: &ExprOrSpread| a.spread.is_none() && matches!(&*a.expr, Expr::Array(arr) if Self::can_splice(argc, arr));
+        if call.args.iter().any(splice) {
             let old = std::mem::take(&mut call.args);
             let mut out: Vec<ExprOrSpread> = Vec::with_capacity(old.len());
-            for (i, a) in old.into_iter().enumerate() {
-                if splice_at(i, &a) {
+            for a in old {
+                if splice(&a) {
                     let Expr::Array(arr) = *a.expr else { unreachable!() };
                     for el in arr.elems.into_iter().flatten() {
                         out.push(el);

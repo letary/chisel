@@ -19,8 +19,8 @@ use tsundere_vm::{Context, Engine, Error, Imports, Program, Value};
 /// whatever its level (`maybe`), one the program does not import, a data property; a bridge
 /// `audio` of no minimum (a host may lack it, so its members are optional); a bridge `nav` the
 /// program does not import.
-fn table(compat: bool) -> Host {
-    serde_json::from_value(serde_json::json!({ "compat": compat, "bridges": {
+fn table() -> Host {
+    serde_json::from_value(serde_json::json!({ "bridges": {
         "gl": { "global": "_creator", "min": 2, "members": {
             "scale": { "params": ["f64", "f32"], "result": "f64" },
             "label": { "params": ["u32"], "result": "string" },
@@ -52,19 +52,6 @@ play(\"ping\");
 (globalThis as any).r = out.join(\" \");
 ";
 
-/// The same program in the compatibility mode: the members read on the bridges' globals.
-const COMPAT: &str = "const out: string[] = [];
-out.push(String(_creator.scale(2, 1.1)));
-out.push(_creator.label(7));
-out.push(String(_creator.count(1, 2, 3)));
-out.push(String(_creator.half(9)));
-if (_creator.later) out.push(String(_creator.later(5))); else out.push(\"no later here\");
-if (_creator.maybe) out.push(\"maybe here\"); else out.push(\"no maybe here\");
-if (_creator.count) out.push(\"count here\"); else out.push(\"a host without count\");
-_creatorAudio.play(\"ping\");
-(globalThis as any).r = out.join(\" \");
-";
-
 /// The bundle of `main` with the table (minified, checked, as chisel's binary makes it): its text
 /// and its file.
 fn bundle(main: &str, host: Host) -> (String, Vec<u8>) {
@@ -93,7 +80,7 @@ fn s(b: &str, n: &str, optional: bool, typed: bool) -> (String, String, bool, bo
 
 #[test]
 fn the_file_lists_what_the_bundle_imports() {
-    let (code, file) = bundle(IMPORTS, table(false));
+    let (code, file) = bundle(IMPORTS, table());
     let t = tsundere_vm::file::imports(&file).unwrap();
     let mut bridges: Vec<(&str, u32)> = t.bridges.iter().map(|b| (b.name.as_str(), b.level)).collect();
     bridges.sort();
@@ -128,52 +115,14 @@ fn the_file_lists_what_the_bundle_imports() {
     assert!(code.contains("_creator") && code.contains("_creatorAudio"), "{code}");
 }
 
-#[test]
-fn the_compatibility_mode_makes_the_same_table() {
-    let (_, imported) = bundle(IMPORTS, table(false));
-    let (code, compat) = bundle(COMPAT, table(true));
-    assert_eq!(tsundere_vm::file::imports(&compat).unwrap(), tsundere_vm::file::imports(&imported).unwrap());
-    assert!(!has(&compat, "_creator"));
-    assert!(!has(&compat, "a host without count") && has(&compat, "no later here"), "{code}");
-}
-
-/// A member the table does not name, in the compatibility mode (one a plugin registers on the
-/// bridge's global at run time): none of the file's import table, a read of the global the host
-/// installs, as in the text; the bridge's other members are linked as ever.
-#[test]
-fn an_unknown_member_is_read_on_the_global() {
-    let main = COMPAT.replace("(globalThis as any).r = ", "out.push(_creator.extra ? String(_creator.extra(4)) : \"no extra\");\n(globalThis as any).r = ");
-    let (code, file) = bundle(&main, table(true));
-    let (_, plain) = bundle(COMPAT, table(true));
-    assert_eq!(tsundere_vm::file::imports(&file).unwrap(), tsundere_vm::file::imports(&plain).unwrap());
-    assert!(has(&file, "_creator") && has(&file, "extra") && code.contains("_creator.extra"), "{code}");
-    Engine::shared(|engine| {
-        let program = load(&file);
-        let want = format!("{} node7 3 4.5 no later here no maybe here count here", 2.0 * 1.1f32 as f64);
-        // A host whose global has no `extra`: its test is false.
-        let ctx = engine.context();
-        host(&ctx, 2, Rc::default());
-        ctx.global().set(&ctx, "_creator", ctx.object()).unwrap();
-        assert_eq!(run(&ctx, &program), Ok(format!("{want} no extra")));
-        // One where a plugin has registered it there.
-        let ctx = engine.context();
-        host(&ctx, 2, Rc::default());
-        let global = ctx.object();
-        global.set(&ctx, "extra", ctx.function("extra", |x: f64| x * 10.0)).unwrap();
-        ctx.global().set(&ctx, "_creator", global).unwrap();
-        assert_eq!(run(&ctx, &program), Ok(format!("{want} 40")));
-    })
-    .unwrap();
-}
-
 /// The constant arguments of the members the table marks `args` are the bundle's: a build that
 /// makes the file reports what one that does not reports.
 #[test]
 fn a_marked_member_s_arguments_are_the_same_with_the_file() {
-    let mut t = table(true);
+    let mut t = table();
     t.bridges.get_mut("gl").unwrap().members.get_mut("label").unwrap().args = true;
     t.bridges.get_mut("audio").unwrap().members.get_mut("play").unwrap().args = true;
-    let input = || Input { files: [("/main.ts".to_string(), COMPAT.to_string())].into_iter().collect(), entry: "/main.ts".into(), minify: true, host: Some(t.clone()), ..Default::default() };
+    let input = || Input { files: [("/main.ts".to_string(), IMPORTS.to_string())].into_iter().collect(), entry: "/main.ts".into(), minify: true, host: Some(t.clone()), ..Default::default() };
     let plain = chisel_core::bundle(input(), Hooks::default());
     let mut file = None;
     let made = chisel_core::bundle(input(), Hooks { check: Some(&chisel_tsundere::check), tree: Some(&mut |tree: Tree| file = Some(chisel_tsundere::bytecode(tree))), ..Default::default() });
@@ -212,26 +161,23 @@ fn run(ctx: &Context, program: &Program) -> Result<String, String> {
 
 #[test]
 fn the_file_runs_against_a_context_s_bridges() {
-    let (_, imported) = bundle(IMPORTS, table(false));
-    let (_, compat) = bundle(COMPAT, table(true));
+    let (_, file) = bundle(IMPORTS, table());
     Engine::shared(|engine| {
-        for file in [&imported, &compat] {
-            // Read in the turn (`load`).
-            let program = &load(file);
-            // A host at the minimum: `later` and `maybe` absent, their tests false. `scale` takes an
-            // `f32`, so 1.1 reaches it as one.
-            let ctx = engine.context();
-            let played = Rc::new(RefCell::new(Vec::new()));
-            host(&ctx, 2, played.clone());
-            assert!(ctx.link(program).is_ok());
-            let want = format!("{} node7 3 4.5 no later here no maybe here count here", 2.0 * 1.1f32 as f64);
-            assert_eq!(run(&ctx, program), Ok(want));
-            assert_eq!(*played.borrow(), ["ping"]);
-            // A host of level 3 has `later`.
-            let ctx = engine.context();
-            host(&ctx, 3, Rc::default());
-            assert!(run(&ctx, program).unwrap().contains(" 50 no maybe here"));
-        }
+        // Read in the turn (`load`).
+        let program = &load(&file);
+        // A host at the minimum: `later` and `maybe` absent, their tests false. `scale` takes an
+        // `f32`, so 1.1 reaches it as one.
+        let ctx = engine.context();
+        let played = Rc::new(RefCell::new(Vec::new()));
+        host(&ctx, 2, played.clone());
+        assert!(ctx.link(program).is_ok());
+        let want = format!("{} node7 3 4.5 no later here no maybe here count here", 2.0 * 1.1f32 as f64);
+        assert_eq!(run(&ctx, program), Ok(want));
+        assert_eq!(*played.borrow(), ["ping"]);
+        // A host of level 3 has `later`.
+        let ctx = engine.context();
+        host(&ctx, 3, Rc::default());
+        assert!(run(&ctx, program).unwrap().contains(" 50 no maybe here"));
     })
     .unwrap();
 }
@@ -243,7 +189,7 @@ fn load(file: &[u8]) -> Program {
 
 #[test]
 fn a_host_that_does_not_fit_hears_every_problem_and_nothing_runs() {
-    let (_, file) = bundle(IMPORTS, table(false));
+    let (_, file) = bundle(IMPORTS, table());
     Engine::shared(|engine| {
         let program = load(&file);
         // Level 1 where the program needs 2, no `label`, `scale` of two `f64`s where it declares
@@ -305,12 +251,12 @@ fn the_check_takes_the_table() {
         let input = Input { files, entry: "/main.ts".into(), inject: vec!["/sdk/inject.ts".into()], minify: true, host: Some(host), ..Default::default() };
         chisel_core::bundle(input, Hooks { check: Some(&chisel_tsundere::check), ..Default::default() }).error
     };
-    assert_eq!(check(main, table(false)), None);
+    assert_eq!(check(main, table()), None);
     // `count` declares nothing: its result is dynamic, which the check refuses for an `f64`.
-    let e = check(&main.replace("f64(count(1))", "count(1)"), table(false)).expect("the check fails the build");
+    let e = check(&main.replace("f64(count(1))", "count(1)"), table()).expect("the check fails the build");
     assert!(e.starts_with("/main.ts:4:") && e.lines().count() == 1, "{e}");
     // And so is `scale`'s, in a table that gives it no signature.
-    let mut untyped = table(false);
+    let mut untyped = table();
     let scale = untyped.bridges.get_mut("gl").unwrap().members.get_mut("scale").unwrap();
     (scale.params, scale.result) = (None, None);
     let e = check(main, untyped).expect("the check fails the build");

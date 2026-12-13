@@ -8,8 +8,8 @@
 //! `tsun_eval`, which verifies it. The file comes with the bundle, in the one answer (chisel-cli's
 //! protocol).
 //!
-//! The declared number types (`f64` / `i32`, `chisel_core::types`) and the typed classes with
-//! their predictions (`chisel_core::structs`) go with the tree: a typed class's number fields as
+//! The declared number types (`f64` / `i32`, `chisel_core::types`) and the typed classes
+//! (`chisel_core::structs`) go with the tree: a typed class's number fields as
 //! its `field_types` and the class hints (`Hint::Class`, `Hint::ClassArray`), whether or not it
 //! says `implements Struct` (which makes its fields values their owner holds, `values.rs`: the
 //! engine is told the owners' flat fields, nothing of the marker); the locals chisel wrote out of
@@ -614,7 +614,7 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
     }
 
     /// Inlining composes with the typed classes: an object that stays one (it escapes) is held by
-    /// a local whose prediction is its class (its name's place survives the minifier, which splits
+    /// a local hinted as its class (its name's place survives the minifier, which splits
     /// a declaration from its value), so the field reads the inlined methods make on it are
     /// guarded reads; the objects that do not escape are their fields, plain locals.
     #[test]

@@ -743,7 +743,7 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
 /// `Vec3Like` may be a tuple), the bindings and results declared a number (`number`, `f64`, `i32`),
 /// and the bindings declared with a type that is never a number (a class, an interface, an object
 /// type, an array, a tuple, a typed array, a union of those: their `typeof` is not "number").
-/// TypeScript's declarations are trusted, as the engine's predictions trust them, never checked: a
+/// TypeScript's declarations are trusted, as the engine's hints trust them, never checked: a
 /// program that goes around them (`as any`) goes around them here too.
 #[derive(Default, Debug, Clone)]
 pub struct Declared {

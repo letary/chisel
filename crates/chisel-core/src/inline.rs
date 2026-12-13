@@ -5,7 +5,7 @@
 //! `Types::typed`; whether it says `implements Struct` is no concern here). The author marked it so, and a
 //! declaration that names it is trusted: a binding, a parameter, a field, an array's elements or
 //! a function's result declared `C` holds an instance of `C` (or of a class below it), as the
-//! engine's predictions trust it. Nothing in the language keeps such a class's methods its own (a
+//! engine's hints trust it. Nothing in the language keeps such a class's methods its own (a
 //! class may extend it and override one, a program may replace one on its prototype or give an
 //! instance its own), so the whole program is read, member by member ([`Proof`]), for what it
 //! visibly does to the class: a call or a read of a member it may replace stays as written. A
@@ -92,7 +92,7 @@
 //!   so read once by a constant index (`p.mul(m).m[8]`) its element, where the other values run no
 //!   code. An `i32` field (which the engine converts with `x | 0`) dissolves only when every value
 //!   stored in it is proved an int32; an `f64` field trusts TypeScript, as the engine's
-//!   predictions do, and so do the elements of an array declared `f64[]`: numbers, or undefined
+//!   hints do, and so do the elements of an array declared `f64[]`: numbers, or undefined
 //!   out of its range, on which arithmetic runs no code.
 //! - **Sealed tuples.** A module-level `const` array literal (16 elements at most) every use of
 //!   which is an element read or write by a constant index in range, `.length` or `.slice()`
@@ -114,8 +114,8 @@
 //!   all of what `new` runs) and its fields declared (each one a data property `new` defines,
 //!   whatever its prototype holds); a class that extends it changes nothing of its own instances.
 //!
-//! What remains an object keeps its prediction for the engine (`structs.rs`): the locals proven to
-//! hold an instance, and the temps holding one, whose names take the place of the value they hold.
+//! What remains an object keeps its class hint for the engine (`Hint::Class`): the locals proven
+//! to hold an instance, and the temps holding one, whose names take the place of the value they hold.
 //! An inlined body keeps its spans, so a position in it (a bytecode file's debug section, the text's
 //! source map) is the method's line; its frame is the caller's.
 
@@ -3222,7 +3222,7 @@ struct Facts {
     inst: HashMap<Key, Inst>,
     nums: HashSet<Key>,
     /// Bindings that hold an array declared `f64[]` (a field's, a variable's): its elements are
-    /// numbers, or undefined out of its range (TypeScript's word, as the predictions take it).
+    /// numbers, or undefined out of its range (TypeScript's word, as the engine's hints take it).
     dense: HashSet<Key>,
     /// Temps that hold such an element, or arithmetic on them: a number or undefined, so an
     /// operator on it runs no code.
@@ -3850,7 +3850,7 @@ impl<'r> Know<'r, '_> {
             Expr::Lit(_) | Expr::Array(_) | Expr::Object(_) | Expr::Fn(_) | Expr::Arrow(_) | Expr::Tpl(_) | Expr::New(_) => Some(false),
             e if self.num(e) || self.inst(e).is_some_and(|i| i.fresh) || self.tuple(e).is_some() => Some(false),
             // A binding declared with a type that is not undefined (TypeScript's word, trusted as
-            // the predictions trust it), or proved to hold an instance.
+            // the engine's hints trust it), or proved to hold an instance.
             Expr::Ident(id) if self.facts.objects.contains(&key(id)) || self.facts.inst.contains_key(&key(id)) => Some(false),
             _ => None,
         }
@@ -4390,7 +4390,7 @@ impl<'r> Inliner<'r, '_> {
     fn bind_as(&mut self, v: Expr, hoist: bool, parts: &mut Vec<Expr>, name: &str, assigned: bool) -> Expr {
         let mut id = self.fresh(name);
         if self.know().inst(&v).is_some() {
-            // The engine's prediction for an object that may stay one, by the place of its value.
+            // The engine's class hint for an object that may stay one, by the place of its value.
             let lo = v.span().lo;
             if !lo.is_dummy() {
                 id.span = Span::new(lo, lo);
@@ -7494,7 +7494,7 @@ impl Visit for Preds<'_> {
 
 /// Runs the pass over every module of `graph` (after the linker's identities are unified, before
 /// tree-shaking). The bindings left holding an instance of a typed class the engine is handed
-/// become its predictions (a `Hint::Class`).
+/// become its class hints (`Hint::Class`).
 pub fn run(graph: &mut ModuleGraph) -> Stats {
     let t0 = std::time::Instant::now();
     let g = Global::scan(graph);

@@ -16,7 +16,7 @@ a file path, which it appends to.
 | `CHISEL_VALUES_LOG` | `1` or a file | What the owned values pass rewrote: the value types, the owners and their flat fields, the sites by form, the owner known or not. |
 | `CHISEL_VALUES_REPORT` | a file | The migration report: every site where the owned values change what existing code does ([owned-values.md](owned-values.md)). |
 | `CHISEL_COMPTIME_LOG` | `1` or a file | Each `comptime` call, folded (and its value's length) or kept and why, and the evaluations' count and time. |
-| `CHISEL_HOST_LOG` | `1` or a file | The host imports: the compatibility mode's rewrites, the presence tests folded and kept, the imports that ship, the warnings, the `args` counts ([host-imports.md](host-imports.md)). |
+| `CHISEL_HOST_LOG` | `1` or a file | The host imports: the presence tests folded and kept, the imports that ship, the `args` counts ([host-imports.md](host-imports.md)). |
 
 ## The bytecode back end
 

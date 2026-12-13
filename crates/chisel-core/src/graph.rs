@@ -438,7 +438,7 @@ fn host_member(b: &host::Bridge, bridge: &str, member: &str) -> Result<(), Strin
 /// not parse, an import that does not resolve, …) does not stop the walk: every module it can
 /// reach is read, and the build fails with all of them ([`failure`]). With a host table
 /// (`host_table`), a host import (`host:<bridge>`) is the bridge's module, which the graph makes
-/// (`host.rs`), and in the compatibility mode a member read on a bridge's global is that import.
+/// (`host.rs`).
 pub fn build(
     cm: &Lrc<SourceMap>,
     imports: &resolve::Resolver,
@@ -452,7 +452,7 @@ pub fn build(
 ) -> anyhow::Result<ModuleGraph> {
     let define_exprs = parse_define(define);
     // The host table's bridges (`host.rs`), and the members each module names of each bridge (an
-    // import, a re-export, a read in the compatibility mode), and the bridges an import names.
+    // import, a re-export), and the bridges an import names.
     let mut linked = host_table.map(host::Linked::new);
     let mut requested: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
     let mut named: std::collections::BTreeSet<String> = Default::default();
@@ -835,22 +835,6 @@ pub fn build(
             star_exports,
             host: None,
         });
-    }
-
-    // The compatibility mode: a member read by name on a bridge's global is its import, in every
-    // module (a member some module writes stays the global's everywhere, and one the table does not
-    // name stays as written).
-    if let Some(l) = linked.as_mut().filter(|l| l.table.compat) {
-        let globals = host::Globals::new(l);
-        let mut written = HashSet::new();
-        for m in &modules {
-            host::writes(&m.module, m.unresolved_ctxt, &globals, &mut written);
-        }
-        let mut stats = host::Stats::default();
-        for m in modules.iter_mut() {
-            m.module.visit_mut_with(&mut host::Compat { globals: &globals, unresolved: m.unresolved_ctxt, written: &written, used: &mut requested, stats: &mut stats });
-        }
-        l.stats = stats;
     }
 
     // Every module read: the build fails with all their errors.

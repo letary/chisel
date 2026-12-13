@@ -25,8 +25,9 @@ and the `__UI*` raw builders.
 
 **Literal array arguments are spliced into variadic arguments**: `UIColumn([a, b])` →
 `UIColumn(a, b)`. The SDK's runtime flattens array arguments one level anyway, so this drops an
-array allocation per call site. Left alone: spreads, holes, nested array literals, function elements,
-and a leading object literal (the legacy style position).
+array allocation per call site. Left alone: spreads, holes, nested array literals, function elements
+(a lone function argument is reactive children), and an empty array beside other arguments (dropped,
+it could leave a lone function).
 
 **Calls whose arguments are all provably plain children go to the raw builders**:
 `UIColumn(a, b)` → `__UIColumn([a, b])`. That skips the runtime's style probe and its scan of each

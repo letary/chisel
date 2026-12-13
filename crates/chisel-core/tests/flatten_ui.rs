@@ -191,13 +191,6 @@ fn signal_reading_template_child_becomes_a_lowered_reactive_text() {
 // ---- dispatch fallbacks (still spliced where safe, but no raw lowering) -------------------------
 
 #[test]
-fn legacy_style_plus_array_keeps_dispatch_but_splices() {
-    let code = run("const c = UIRow({ gap: 4 }, [UIText('a')])\nconsole.log(c)", true);
-    assert!(has(&code, "UIRow({ gap: 4 }, UIText('a'))"), "not spliced:\n{code}");
-    assert!(!has(&code, "__UIRow"), "style call must not raw-lower:\n{code}");
-}
-
-#[test]
 fn unknown_ident_falls_back_to_dispatch() {
     let code = run(
         "function render(x: any) { return UIColumn(x, UIText('a')) }\nconsole.log(render(1))",
@@ -247,9 +240,9 @@ fn function_behind_identifier_stays_on_dispatch() {
 }
 
 #[test]
-fn style_plus_closure_stays_on_dispatch() {
-    let code = run("const c = UIRow({ gap: 4 }, () => [UIText('a')])\nconsole.log(c)", true);
-    assert!(!has(&code, "__UIRow"), "style+closure must not raw-lower:\n{code}");
+fn a_closure_beside_children_stays_on_dispatch() {
+    let code = run("const c = UIRow(UIText('h'), () => [UIText('a')])\nconsole.log(c)", true);
+    assert!(!has(&code, "__UIRow"), "a closure beside a child must not raw-lower:\n{code}");
 }
 
 // ---- guards -------------------------------------------------------------------------------------
@@ -284,16 +277,14 @@ fn function_element_is_left_alone() {
     assert!(has(&code, "UIColumn(["), "function element was spliced:\n{code}");
 }
 
+/// An empty array beside other arguments stays: dropped, it would leave a lone closure, which the
+/// dispatch takes for reactive children, where it was a child.
 #[test]
-fn leading_object_literal_in_first_arg_is_left_alone() {
-    let code = run("const c = UIColumn([{ gap: 4 }, UIText('a')])\nconsole.log(c)", true);
-    assert!(has(&code, "UIColumn(["), "would-be-style literal was spliced:\n{code}");
-}
-
-#[test]
-fn empty_first_array_with_more_args_is_left_alone() {
-    let code = run("const c = UIColumn([], { gap: 4 })\nconsole.log(c)", true);
-    assert!(has(&code, "UIColumn(["), "empty first array was spliced:\n{code}");
+fn an_empty_array_beside_other_arguments_is_left_alone() {
+    for main in ["UIColumn([], () => [UIText('a')])", "UIColumn(() => [UIText('a')], [])"] {
+        let code = run(&format!("const c = {main}\nconsole.log(c)"), true);
+        assert!(has(&code, "[]"), "the empty array was spliced:\n{code}");
+    }
 }
 
 #[test]

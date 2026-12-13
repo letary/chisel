@@ -26,7 +26,7 @@ Every file is a module of one test program, `all.rs`: `cargo test inline::` runs
 | `aspects.rs` | The aspects pass, on a model of an SDK's aspects in `fixtures/aspects-sdk/`. |
 | `values.rs`, `values_programs.rs` | Owned values ([owned-values.md](owned-values.md)): every program with the pass and without, with the inliner and without. |
 | `comptime.rs` | `comptime` without an engine: the wrappers go and nothing is evaluated. |
-| `host.rs` | Host imports: each presence-test shape folded and kept, the compatibility mode, unknown members, the errors, the constant arguments; every program run against a fake bridge, present and absent. |
+| `host.rs` | Host imports: each presence-test shape folded and kept, code on the globals, the errors, the constant arguments; every program run against a fake bridge, present and absent. |
 | `infer.rs` | chisel's own type inference and the typed fields it hands a back end. |
 | `types.rs` | The declared number types: what is collected, the gates, the check, the two minifications. |
 | `vocab.rs` | The vocabulary: the passes key only on the names the SDK declares. |

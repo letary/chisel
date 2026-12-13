@@ -68,9 +68,9 @@ fn map_inside_children_closure_is_memoized() {
 }
 
 #[test]
-fn map_in_style_first_children_closure_and_nested_maps() {
+fn map_in_children_closure_and_nested_maps() {
     let code = run(
-        "const groups = signal([[1], [2]])\nconst col = UIColumn({ gap: 8 }, () => groups.value.map(g => UIRow(g.map(n => UIText('' + n)))))\nconsole.log(col)",
+        "const groups = signal([[1], [2]])\nconst col = UIColumn(() => groups.value.map(g => UIRow(g.map(n => UIText('' + n)))))\nconsole.log(col)",
         true,
     );
     // both the outer and the nested map get their own slots
@@ -227,10 +227,9 @@ console.log(label)",
 #[test]
 fn style_object_values_are_wrapped_per_property() {
     let code = run(
-        "const on = signal(false)\nconst t = UIText({ opacity: on.value ? 1 : 0.5, color: 'red' }, 'x')\nt && (t as any).style({ fontSize: on.value ? 20 : 14 })\nconsole.log(t)",
+        "const on = signal(false)\nconst t = UIText('x')\nt && (t as any).style({ fontSize: on.value ? 20 : 14, color: 'red' })\nconsole.log(t)",
         true,
     );
-    assert!(has(&code, "opacity: () =>"), "factory style value not wrapped:\n{code}");
     assert!(has(&code, "fontSize: () =>"), ".style() value not wrapped:\n{code}");
     assert!(!has(&code, "color: () =>"), "static value must stay static:\n{code}");
 }
@@ -240,7 +239,7 @@ fn class_batch_values_are_wrapped_per_property() {
     // `.class({...})` (the SDK's style-class proxy batch form) takes boolean | () => boolean —
     // same wrap rule as style values.
     let code = run(
-        "const on = signal(false)\nconst t = UIText({}, 'x')\nt && (t as any).class({ active: on.value, done: true })\nconsole.log(t)",
+        "const on = signal(false)\nconst t = UIText('x')\nt && (t as any).class({ active: on.value, done: true })\nconsole.log(t)",
         true,
     );
     assert!(has(&code, "active: () =>"), ".class() value not wrapped:\n{code}");
