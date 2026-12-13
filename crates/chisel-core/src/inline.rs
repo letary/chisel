@@ -1,8 +1,8 @@
 //! Inlining and scalar replacement for typed classes.
 //!
-//! chisel knows nothing of vectors. A class is a **typed class** when it declares instance fields
-//! `f64` / `i32` (`structs.rs`, `Types::typed`; one that says `implements Struct`, the vocabulary's
-//! `types.struct`, is one too, whatever its fields' initialisers). The author marked it so, and a
+//! chisel knows nothing of vectors. A class is a **typed class** when it declares an instance
+//! field `f64` / `i32`, `f64[]` / `i32[]` or with another typed class (`structs.rs`,
+//! `Types::typed`; whether it says `implements Struct` is no concern here). The author marked it so, and a
 //! declaration that names it is trusted: a binding, a parameter, a field, an array's elements or
 //! a function's result declared `C` holds an instance of `C` (or of a class below it), as the
 //! engine's predictions trust it. Nothing in the language keeps such a class's methods its own (a
@@ -1135,9 +1135,8 @@ impl Registry {
             let pos = c.class.span.lo;
             let k = key(&c.ident);
             let Some(fs) = graph.types.typed.get(&pos) else { continue };
-            // A struct class's listed fields are each given `= 0` by the engine; another typed
-            // class's keep a contract where they have an initialiser.
-            let is_struct = graph.types.structs.contains_key(&pos);
+            // A typed class's number fields keep a contract where they have an initialiser (the
+            // engine's rule: a typed field with none is a hint).
             let valued: HashSet<&str> = c
                 .class
                 .body
@@ -1152,7 +1151,7 @@ impl Registry {
                 .collect();
             let fields = fs
                 .iter()
-                .map(|(n, t)| Field { name: Atom::from(n.as_str()), num: t.is_some(), int: *t == Some(NumType::I32), contract: t.is_some() && (is_struct || valued.contains(n.as_str())) })
+                .map(|(n, t)| Field { name: Atom::from(n.as_str()), num: t.is_some(), int: *t == Some(NumType::I32), contract: t.is_some() && valued.contains(n.as_str()) })
                 .collect();
             let mut class = class_of(c, fields, &graph.declared, &r.any_class);
             proof.settle(&k, &mut class);
@@ -3708,8 +3707,10 @@ impl<'r> Know<'r, '_> {
             if let Some(g) = cls.getters.get(f) {
                 return !int && g.ret == Ret::Number;
             }
-            return false;
         }
+        // A field the class's model does not list: the owned values' flat fields (`pos$x` of a
+        // typed class that owns a `pos`, whose model lists the declared `pos`), numbers by the
+        // value type's declarations.
         !int && self.reg.declared.number_fields.get(&i.class).is_some_and(|s| s.contains(f.as_str()))
     }
 
@@ -6139,30 +6140,45 @@ impl<'r> Dissolver<'r, '_> {
             }
         }
         // The fields' initialisers, before the parameters' defaults (a base class's order). A number
-        // literal the body's top level stores over (the owned values' `pos$x = 0`) is no store: it
-        // has no effect, and a read of the field before the body's store is not modelled.
-        let assigned_at_top: HashSet<Atom> = stmts
-            .iter()
-            .filter_map(|s| match s {
-                Stmt::Expr(es) => match unparen(&es.expr) {
-                    Expr::Assign(a) if a.op == AssignOp::Assign => match &a.left {
-                        AssignTarget::Simple(SimpleAssignTarget::Member(m)) if matches!(unparen(&m.obj), Expr::This(_)) => match &m.prop {
-                            MemberProp::Ident(f) => Some(f.sym.clone()),
-                            _ => None,
-                        },
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
+        // literal the body stores over (the owned values' `pos$x = 0`; a typed field's `x: f64 = 0`
+        // that each branch of the constructor assigns, as `Vec3`'s does) is no store: it has no
+        // effect where every path stores the field before reading it, which the walk holds the
+        // body to (a read of a field not stored yet, a second store and a path that ends without
+        // a store each refuse the model).
+        let assigned: HashSet<Atom> = {
+            fn collect(stmts: &[Stmt], out: &mut HashSet<Atom>) {
+                for s in stmts {
+                    match s {
+                        Stmt::Expr(es) => {
+                            if let Expr::Assign(a) = unparen(&es.expr) {
+                                if let (AssignOp::Assign, AssignTarget::Simple(SimpleAssignTarget::Member(m))) = (a.op, &a.left) {
+                                    if let (Expr::This(_), MemberProp::Ident(f)) = (unparen(&m.obj), &m.prop) {
+                                        out.insert(f.sym.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Stmt::If(f) => {
+                            collect(std::slice::from_ref(&*f.cons), out);
+                            if let Some(alt) = &f.alt {
+                                collect(std::slice::from_ref(&**alt), out);
+                            }
+                        }
+                        Stmt::Block(b) => collect(&b.stmts, out),
+                        _ => {}
+                    }
+                }
+            }
+            let mut out = HashSet::new();
+            collect(stmts, &mut out);
+            out
+        };
         let mut stored: Vec<bool> = vec![false; cls.fields.len()];
         for (fi, x) in &cls.field_inits {
             if has_this(x) || stored[*fi] {
                 return None;
             }
-            if matches!(unparen(x), Expr::Lit(Lit::Num(_))) && assigned_at_top.contains(&cls.fields[*fi].name) {
+            if matches!(unparen(x), Expr::Lit(Lit::Num(_))) && assigned.contains(&cls.fields[*fi].name) {
                 continue;
             }
             stored[*fi] = true;
@@ -7478,7 +7494,7 @@ impl Visit for Preds<'_> {
 
 /// Runs the pass over every module of `graph` (after the linker's identities are unified, before
 /// tree-shaking). The bindings left holding an instance of a typed class the engine is handed
-/// become its predictions (`Types::predicted` for a struct class, a `Hint::Class` for another).
+/// become its predictions (a `Hint::Class`).
 pub fn run(graph: &mut ModuleGraph) -> Stats {
     let t0 = std::time::Instant::now();
     let g = Global::scan(graph);
@@ -7520,11 +7536,7 @@ pub fn run(graph: &mut ModuleGraph) -> Stats {
         preds.extend(p.out);
     }
     for (at, c) in preds {
-        if types.structs.contains_key(&c) {
-            types.predicted.entry(at).or_insert(c);
-        } else {
-            types.hints.entry(at).or_insert(crate::types::Hint::Class(c));
-        }
+        types.hints.entry(at).or_insert(crate::types::Hint::Class(c));
     }
     stats.timing.push(("the pass", ms(t3, std::time::Instant::now())));
     stats

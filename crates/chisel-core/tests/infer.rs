@@ -103,8 +103,8 @@ fn what_flows_into_a_place_nobody_annotated_is_its_hint() {
     assert_eq!((types.hints.get(&one("b")), rule(one("b"))), (Some(&Hint::Class(body)), Some("for-of")));
     assert_eq!((types.hints.get(&one("c")), rule(one("c"))), (Some(&Hint::Class(body)), Some("callback")));
     assert_eq!((types.hint_results.get(&at.fns["make"]), rule(at.fns["make"])), (Some(&Hint::Class(body)), Some("result")));
-    // A struct's instance is a prediction (a method's declared result).
-    assert_eq!(types.predicted.get(&one("o")), Some(&v));
+    // A typed class's instance (a method's declared result).
+    assert_eq!(types.hints.get(&one("o")), Some(&Hint::Class(v)));
     // A string, an array: what a string's methods give.
     assert_eq!(types.hints.get(&one("label")), Some(&Hint::String));
     assert_eq!(types.hints.get(&one("parts")), Some(&Hint::Array));
@@ -118,7 +118,7 @@ fn what_flows_into_a_place_nobody_annotated_is_its_hint() {
     assert!(!types.hints.values().chain(types.hint_results.values()).any(|h| matches!(h, Hint::Dense(_))), "{types:?}");
     // Two classes that share nothing: no hint. A number's hint without `number_hints`: none
     // (`n`, the callback's `i`).
-    assert!(!types.hints.contains_key(&one("z")) && !types.predicted.contains_key(&one("z")));
+    assert!(!types.hints.contains_key(&one("z")));
     assert!(!types.hints.contains_key(&one("n")) && !types.hints.contains_key(&one("i")));
     // Never a number type: those the engine holds to its rules are the annotations' alone.
     assert!(types.bindings.keys().all(|at| !types.inferred.contains_key(at)));
@@ -172,9 +172,9 @@ console.log(c.owner, words.length)
     assert_eq!((types.hints.get(&at.bindings["words"][0]), types.inferred.get(&at.bindings["words"][0])), (Some(&Hint::Array), None));
 }
 
-/// An ordinary class's fields declared `f64` / `i32` and not optional are its typed fields
-/// (`Types::field_types`), a struct class's are its own (`Types::structs`); the module is one the
-/// check reads.
+/// A class's fields declared `f64` / `i32` and not optional are its typed fields
+/// (`Types::field_types`), whether or not it says `implements Struct` (`Types::structs` lists the
+/// classes that do, for the owned values alone); the module is one the check reads.
 #[test]
 fn an_ordinary_class_s_typed_fields_are_its_field_types() {
     let main = "export class P {\n  x: f64 = 0\n  n: i32 = 1\n  y?: f64\n  h: number = 2\n  name = \"p\"\n}\nclass S implements Struct { x: f64 = 0 }\nconsole.log(new P(), new S())\n";
@@ -187,8 +187,9 @@ fn an_ordinary_class_s_typed_fields_are_its_field_types() {
     let out = chisel_core::bundle(input(main, false), Hooks { check: Some(&check), tree: Some(&mut |tree: Tree| seen = Some(tree.types.clone())), ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
     let types = seen.unwrap();
-    let typed: Vec<&Vec<(String, NumType)>> = types.field_types.values().collect();
-    assert_eq!(typed, vec![&vec![("x".to_string(), NumType::F64), ("n".to_string(), NumType::I32)]]);
+    let mut typed: Vec<&Vec<(String, NumType)>> = types.field_types.values().collect();
+    typed.sort_by_key(|f| f.len());
+    assert_eq!(typed, vec![&vec![("x".to_string(), NumType::F64)], &vec![("x".to_string(), NumType::F64), ("n".to_string(), NumType::I32)]]);
     assert_eq!(types.structs.len(), 1);
     assert!(types.declared());
     assert!(checked.borrow().iter().any(|p| p == "/main.ts"), "{:?}", checked.borrow());

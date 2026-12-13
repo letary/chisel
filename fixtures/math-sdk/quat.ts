@@ -22,12 +22,12 @@ const EPS = 1e-6
 const approx = (a: number, b: number, eps: number): boolean => Math.abs(a - b) <= eps * Math.max(1, Math.abs(a), Math.abs(b))
 const clamp1 = (v: number): number => (v < -1 ? -1 : v > 1 ? 1 : v)
 
-/** A struct class (math/typed.ts): `f64` fields, one shape for life on the tsundere engine. */
+/** A value type (math/typed.ts): `f64` fields; a `Quat` field holds a value its object owns. */
 export class Quat implements Struct {
-  x: f64
-  y: f64
-  z: f64
-  w: f64
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
+  w: f64 = 0
 
   constructor(x: number | QuatLike = 0, y = 0, z = 0, w = 1) {
     if (typeof x === "number") { this.x = x; this.y = y; this.z = z; this.w = w }

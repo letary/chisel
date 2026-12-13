@@ -148,13 +148,14 @@ fn an_older_schema_is_a_hard_error() {
 
 #[test]
 fn the_struct_marker_follows_the_manifest() {
-    let sdk_main = "class P implements Marked {\n  x: number\n  constructor(x: number) { this.x = x }\n  twice(): number { return this.x * 2 }\n}\nconsole.log(new P(2).twice())";
+    // The marker makes a field declared with the class a value its owner holds (flat fields).
+    let sdk_main = "class P implements Marked {\n  x: f64 = 0\n  constructor(x: f64) { this.x = x }\n}\nclass Ship { pos: P = new P(1) }\nconsole.log(new Ship().pos.x)";
     let code = ok(sdk_main, common::sdk_vocab());
-    assert!(code.contains(".twice("), "a class that implements another name was inlined:\n{code}");
+    assert!(!code.contains("pos$x"), "a class that implements another name made a value:\n{code}");
     let mut v = common::sdk_vocab().unwrap();
     v["types"]["struct"] = json!("Marked");
     let code = ok(sdk_main, Some(v));
-    assert!(!code.contains(".twice("), "the manifest's marker was not followed:\n{code}");
+    assert!(code.contains("pos$x"), "the manifest's marker was not followed:\n{code}");
 }
 
 #[test]

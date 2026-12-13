@@ -33,9 +33,9 @@
 //!   element read is the element type; an `as` is gone with the types): every entry is a hint the
 //!   engine guards, so a program whose types lie computes what its text computes.
 //! - **What the table gets** (hints the engine already takes, nothing else): a binding's or a
-//!   result's prediction (`Types::predicted`, `predicted_results`: a struct class) and hint
-//!   (`hints`, `hint_results`: a class with hinted fields, an object type, an array, an array of
-//!   struct instances, a typed array, a string, a number), a class's fields' hints (`fields`); a
+//!   result's hint (`hints`, `hint_results`: a typed class or a class with hinted fields, an
+//!   object type, an array, an array of a typed class's instances, a typed array, a string, a
+//!   number), a class's fields' hints (`fields`); a
 //!   class a field typed here makes hinted makes the annotations that name it hints too
 //!   (`rehint`). Never an `f64` / `i32` (a type the engine holds to its rules) and never a dense
 //!   array (a place so declared converts the arrays stored into it): what this pass says can only
@@ -1333,7 +1333,7 @@ impl Inference<'_> {
         } else if v.str {
             T::Str
         } else if let Some(e) = v.arrays.first() {
-            match self.typing.hint(&self.decls[id as usize], &HashMap::new(), &HashSet::new(), &HashSet::new(), false) {
+            match self.typing.hint(&self.decls[id as usize], &HashSet::new(), &HashSet::new(), false) {
                 Some(Hint::Dense(k)) => T::Dense(k),
                 _ => {
                     let e = self.of_decl(e);
@@ -1884,7 +1884,7 @@ impl Inference<'_> {
 impl Inference<'_> {
     /// The hint `t` gives (`field`: a field's or a property's), with `hinted` the classes with
     /// hinted fields: what the engine's table can say of it.
-    fn hint(&mut self, t: &T, structs: &HashMap<BytePos, Vec<(String, Option<NumType>)>>, hinted: &HashSet<BytePos>, field: bool, depth: usize) -> Option<Hint> {
+    fn hint(&mut self, t: &T, hinted: &HashSet<BytePos>, field: bool, depth: usize) -> Option<Hint> {
         if depth > 6 {
             return None;
         }
@@ -1892,22 +1892,20 @@ impl Inference<'_> {
             T::Num => Some(Hint::Number),
             T::Str => Some(Hint::String),
             T::Arr(e) => match &**e {
-                T::Inst(c) if structs.contains_key(c) => Some(Hint::Elements(*c)),
                 T::Inst(c) if self.typed.contains(c) => Some(Hint::ClassArray(*c)),
                 _ => Some(Hint::Array),
             },
             T::Typed(k) => Some(Hint::Typed(*k)),
-            T::Inst(c) if structs.contains_key(c) => Some(Hint::Struct(*c)),
             T::Inst(c) if hinted.contains(c) || self.typed.contains(c) => Some(Hint::Class(*c)),
             // A union's member an annotation's rules would pick (`Vec3Like` is a `Vec3`) is no
             // flow's: where a value of it flows in, TypeScript may have narrowed it to another.
             T::Decl(id) if self.summary(*id).kinds == 1 => {
                 let d = self.decls[*id as usize].clone();
-                self.typing.hint(&d, structs, hinted, &self.typed, field)
+                self.typing.hint(&d, hinted, &self.typed, field)
             }
             T::Obj(s) => {
                 let props = self.shapes[*s as usize].clone();
-                let props: Vec<(String, Hint)> = props.iter().filter_map(|(n, t)| Some((n.to_string(), self.hint(t, structs, hinted, true, depth + 1)?))).collect();
+                let props: Vec<(String, Hint)> = props.iter().filter_map(|(n, t)| Some((n.to_string(), self.hint(t, hinted, true, depth + 1)?))).collect();
                 (!props.is_empty()).then_some(Hint::Object(props))
             }
             _ => None,
@@ -1916,8 +1914,7 @@ impl Inference<'_> {
 
     /// What the table gets (see the module comment).
     fn emit(&mut self, types: &mut Types, number_hints: bool) {
-        let structs = types.structs.clone();
-        self.typed = types.typed.keys().copied().filter(|c| !structs.contains_key(c)).collect();
+        self.typed = types.typed.keys().copied().collect();
         // Without `number_hints` a number's hint says nothing (`Types::strip_numbers` takes what
         // is left of them out at the end).
         let says = |h: &Hint| number_hints || !h.numbers_only(&HashMap::new(), 0) || matches!(h, Hint::Class(_));
@@ -1925,7 +1922,7 @@ impl Inference<'_> {
         let mut inferred: Vec<(BytePos, Atom, T)> = Vec::new();
         if self.rules.fields {
             for (k, class) in self.classes.iter().enumerate() {
-                if class.pos.is_dummy() || structs.contains_key(&class.pos) {
+                if class.pos.is_dummy() {
                     continue;
                 }
                 for name in class.fields.keys() {
@@ -1941,7 +1938,7 @@ impl Inference<'_> {
         }
         // The classes with hinted fields: the table's, and those a field typed here or an
         // annotation naming such a class makes hinted (until none is added).
-        let mut hinted: HashSet<BytePos> = types.fields.keys().copied().filter(|p| !structs.contains_key(p)).collect();
+        let mut hinted: HashSet<BytePos> = types.fields.keys().copied().collect();
         let mut added: HashMap<BytePos, Added> = HashMap::new();
         for _ in 0..8 {
             added.clear();
@@ -1949,13 +1946,13 @@ impl Inference<'_> {
                 if types.fields.get(pos).is_some_and(|f| f.iter().any(|(n, _)| n == name.as_str())) {
                     continue;
                 }
-                if let Some(h) = self.hint(t, &structs, &hinted, true, 0).filter(|h| says(h)) {
+                if let Some(h) = self.hint(t, &hinted, true, 0).filter(|h| says(h)) {
                     added.entry(*pos).or_default().push((name.to_string(), h, "field"));
                 }
             }
             if self.rules.fields {
                 for class in &self.classes {
-                    if class.pos.is_dummy() || structs.contains_key(&class.pos) {
+                    if class.pos.is_dummy() {
                         continue;
                     }
                     for (name, t) in &class.declared {
@@ -1963,7 +1960,12 @@ impl Inference<'_> {
                         if types.fields.get(&class.pos).is_some_and(|f| f.iter().any(|(n, _)| n == name.as_str())) {
                             continue;
                         }
-                        if let Some(h) = self.typing.hint(t, &structs, &hinted, &self.typed, true).filter(|h| says(h)) {
+                        // A declared field the tree answers with an accessor is no field any more
+                        // (an owned value's, `values.rs`: its flat fields are the class's).
+                        if class.getters.contains_key(name) || class.setters.contains(name) {
+                            continue;
+                        }
+                        if let Some(h) = self.typing.hint(t, &hinted, &self.typed, true).filter(|h| says(h)) {
                             added.entry(class.pos).or_default().push((name.to_string(), h, "rehint"));
                         }
                     }
@@ -1990,11 +1992,11 @@ impl Inference<'_> {
             let mut bindings: Vec<BytePos> = self.typing.declared_bindings().collect();
             bindings.sort();
             for at in bindings {
-                if types.hints.contains_key(&at) || types.predicted.contains_key(&at) || types.bindings.contains_key(&at) {
+                if types.hints.contains_key(&at) || types.bindings.contains_key(&at) {
                     continue;
                 }
                 let Some(t) = self.typing.binding(at) else { continue };
-                if let Some(h) = self.typing.hint(&t, &structs, &hinted, &self.typed, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
+                if let Some(h) = self.typing.hint(&t, &hinted, &self.typed, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
                     types.hints.insert(at, h);
                     types.inferred.insert(at, "rehint");
                 }
@@ -2002,11 +2004,11 @@ impl Inference<'_> {
             let mut results: Vec<BytePos> = self.typing.declared_results().collect();
             results.sort();
             for at in results {
-                if types.hint_results.contains_key(&at) || types.predicted_results.contains_key(&at) || types.results.contains_key(&at) {
+                if types.hint_results.contains_key(&at) || types.results.contains_key(&at) {
                     continue;
                 }
                 let Some(t) = self.typing.result(at) else { continue };
-                if let Some(h) = self.typing.hint(&t, &structs, &hinted, &self.typed, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
+                if let Some(h) = self.typing.hint(&t, &hinted, &self.typed, false).filter(|h| matches!(h, Hint::Class(_) | Hint::Object(_)) && says(h)) {
                     types.hint_results.insert(at, h);
                     types.inferred.insert(at, "rehint");
                 }
@@ -2034,10 +2036,10 @@ impl Inference<'_> {
         let mut places: Vec<(BytePos, (T, Made))> = by_place.into_iter().collect();
         places.sort_by_key(|(at, _)| *at);
         for (at, (t, made)) in places {
-            if types.hints.contains_key(&at) || types.predicted.contains_key(&at) || types.bindings.contains_key(&at) || self.typing.binding(at).is_some() {
+            if types.hints.contains_key(&at) || types.bindings.contains_key(&at) || self.typing.binding(at).is_some() {
                 continue;
             }
-            let Some(h) = self.hint(&t, &structs, &hinted, false, 0).filter(|h| says(h)) else { continue };
+            let Some(h) = self.hint(&t, &hinted, false, 0).filter(|h| says(h)) else { continue };
             let rule = match made {
                 Made::Var => "binding",
                 Made::ForOf => "for-of",
@@ -2045,10 +2047,7 @@ impl Inference<'_> {
                 Made::Pattern => "pattern",
                 Made::Param => "parameter",
             };
-            match h {
-                Hint::Struct(c) => _ = types.predicted.insert(at, c),
-                h => _ = types.hints.insert(at, h),
-            }
+            types.hints.insert(at, h);
             types.inferred.insert(at, rule);
         }
         // The results nobody annotated, by place.
@@ -2073,14 +2072,11 @@ impl Inference<'_> {
             let mut places: Vec<(BytePos, T)> = by_place.into_iter().collect();
             places.sort_by_key(|(at, _)| *at);
             for (at, t) in places {
-                if types.hint_results.contains_key(&at) || types.predicted_results.contains_key(&at) || types.results.contains_key(&at) {
+                if types.hint_results.contains_key(&at) || types.results.contains_key(&at) {
                     continue;
                 }
-                let Some(h) = self.hint(&t, &structs, &hinted, false, 0).filter(|h| says(h)) else { continue };
-                match h {
-                    Hint::Struct(c) => _ = types.predicted_results.insert(at, c),
-                    h => _ = types.hint_results.insert(at, h),
-                }
+                let Some(h) = self.hint(&t, &hinted, false, 0).filter(|h| says(h)) else { continue };
+                types.hint_results.insert(at, h);
                 types.inferred.insert(at, "result");
             }
         }

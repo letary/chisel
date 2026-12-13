@@ -1,15 +1,14 @@
 //! Typed classes, for a back end that compiles them (the tsundere engine: its docs/language.md,
 //! "Typed fields"), and the other declared types a back end and chisel's own passes read.
 //!
-//! A **typed class** is a class with instance fields declared `f64` / `i32` (not optional): the
-//! engine keeps each such field's contract (every store converts, a typed read has no test but
-//! its guard), and chisel's inliner trusts a declaration that names the class (`Types::typed`,
-//! `inline.rs`). TypeScript sees an ordinary class: the text of the bundle is the same. A class
-//! that implements the SDK's `Struct` (an empty interface, a global type like `f64`: the
-//! vocabulary's `types.struct`) is a typed class too, whatever its fields' initialisers: the
-//! engine had a struct kind for those, which it no longer has (it reads the entries chisel still
-//! sends for them, `Types::structs`, as the same class with `= 0` for each listed field), and the
-//! owned values (`values.rs`) take such a class's fields as values.
+//! A **typed class** is a class with an instance field (not optional) declared `f64` / `i32`,
+//! `f64[]` / `i32[]` or with another typed class (`Ray`'s `origin: Vec3`; rounds until none is
+//! added): the engine keeps each number field's contract (every store converts, a typed read has
+//! no test but its guard), and chisel's inliner trusts a declaration that names the class
+//! (`Types::typed`, `inline.rs`). TypeScript sees an ordinary class: the text of the bundle is
+//! the same. A class that implements the SDK's `Struct` (an empty interface, a global type like
+//! `f64`: the vocabulary's `types.struct`) says one thing more, which no back end is told: a
+//! field declared with it holds a value its object owns (`values.rs`, `Types::structs`).
 //!
 //! - **Collected before stripping** ([`collect`]), as the number types are (`types.rs`), from each
 //!   module right after the resolver: its classes (where each one's node starts, what it
@@ -17,25 +16,22 @@
 //!   type-only one too), and the types its bindings and its functions' results are annotated with.
 //! - **Resolved across the modules** ([`resolve`]) once the graph is built: a type's name is what
 //!   it refers to, through imports, re-exports and the inject entries for a global (free) name. A
-//!   class is a struct's when what it implements is the inject entries' `Struct` (or the free name
-//!   with no inject entry to find it in); a field's type is `f64` / `i32` when it is the inject
-//!   entries' (or a module's alias of one). A binding or a result is **predicted** a struct when its
-//!   type is the struct class, or an alias of a union that has it as its one struct member
-//!   (`Vec3Like = Vec3 | readonly [number, number, number] | number[]`), followed through the
-//!   modules that declare them. Each is kept by where its node starts, as the number types are; a
-//!   prediction names its class by where the class's node starts.
-//! - **Checked as written**: the modules that declare a typed class or a prediction are checked
-//!   with the others (`types::checks`): the engine's rules (a typed field has an initialiser and
-//!   is not optional) are errors of the build at their place.
-//! - **The other hints** (`types::Hint`), resolved the same way: a binding or a result declared
-//!   `f64[]` / `i32[]` (`Array<f64>`, an alias of one: a dense array, which the engine makes the
-//!   arrays stored into a variable so declared), `Vec3[]` (an array of a typed class's instances),
-//!   a typed array by its global name (`Float32Array`), an ordinary class whose fields are declared
-//!   with hints (its fields' hints go in `Types::fields`, as a struct class's own do) or types (a
-//!   typed class: its hint stands without number hints), an object literal type or an interface
-//!   with such properties (one declared `f64` / `i32` and not optional is a typed number,
-//!   `Hint::TypedNumber`, which stands without number hints too). A union predicts its one member
-//!   that is an instance, else its one other hinted member.
+//!   class says `implements Struct` when what it implements is the inject entries' `Struct` (or
+//!   the free name with no inject entry to find it in); a field's type is `f64` / `i32` when it is
+//!   the inject entries' (or a module's alias of one). Each is kept by where its node starts, as
+//!   the number types are.
+//! - **Checked as written**: the modules that declare a typed class are checked with the others
+//!   (`types::checks`): the engine's rules (a typed field has an initialiser and is not optional)
+//!   are errors of the build at their place.
+//! - **The hints** (`types::Hint`), resolved the same way: a binding or a result declared with a
+//!   class whose fields are declared with hints (its fields' hints go in `Types::fields`) or types
+//!   (a typed class: its hint stands without number hints), `f64[]` / `i32[]` (`Array<f64>`, an
+//!   alias of one: a dense array, which the engine makes the arrays stored into a variable so
+//!   declared), `Vec3[]` (an array of a typed class's instances), a typed array by its global name
+//!   (`Float32Array`), an object literal type or an interface with such properties (one declared
+//!   `f64` / `i32` and not optional is a typed number, `Hint::TypedNumber`, which stands without
+//!   number hints too). A union predicts its one member that is an instance, else its one other
+//!   hinted member (`Vec3Like = Vec3 | readonly [number, number, number] | number[]` is a `Vec3`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -376,33 +372,29 @@ impl Visit for Annotations<'_> {
     }
 }
 
-/// The bundle's struct classes and predictions ([`resolve`]).
+/// The bundle's typed classes and hints ([`resolve`]).
 #[derive(Default, Debug)]
 pub struct Structs {
-    /// Each struct class's fields in order with their types (`None`: neither `f64` nor `i32`), by
-    /// where its node starts.
+    /// The fields in order with their types (`None`: neither `f64` nor `i32`) of each class that
+    /// says `implements Struct`, by where its node starts (`types::Types::structs`).
     pub structs: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
-    /// The predicted bindings (by where their names start) and functions' results (by where their
-    /// nodes start), each the struct class by where its node starts.
-    pub predicted: HashMap<BytePos, BytePos>,
-    pub predicted_results: HashMap<BytePos, BytePos>,
-    /// The other hints of bindings and results, and the fields classes declare with hints
+    /// The hints of bindings and results, and the fields classes declare with hints
     /// (`types::Types::hints`, `hint_results`, `fields`).
     pub hints: HashMap<BytePos, Hint>,
     pub hint_results: HashMap<BytePos, Hint>,
     pub fields: HashMap<BytePos, Vec<(String, Hint)>>,
-    /// An ordinary class's instance fields declared `f64` / `i32` and not optional
+    /// A class's instance fields declared `f64` / `i32` and not optional
     /// (`types::Types::field_types`).
     pub field_types: HashMap<BytePos, Vec<(String, NumType)>>,
-    /// The typed classes (`types::Types::typed`): the struct classes and the classes with
-    /// `field_types`, each with its instance fields and their number types.
+    /// The typed classes (`types::Types::typed`), each with its instance fields and their number
+    /// types.
     pub typed: HashMap<BytePos, Vec<(String, Option<NumType>)>>,
     /// The number types declared with a name a module imports (`import { f64 } from "./typed"`,
     /// as the SDK's own modules write them), which `types::collect` (free names and a module's
     /// own aliases) does not see: bindings and results.
     pub numbers: HashMap<BytePos, NumType>,
     pub number_results: HashMap<BytePos, NumType>,
-    /// The modules that declare a struct class or a prediction (checked as written).
+    /// The modules that declare a typed class or a hint that is no number's (checked as written).
     pub modules: HashSet<usize>,
 }
 
@@ -491,29 +483,24 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The struct classes `t` (written in module `m`) names: a class, an alias, a union's members.
-    fn structs_of(&self, m: usize, t: &Raw, structs: &HashMap<BytePos, Vec<(String, Option<NumType>)>>, out: &mut HashSet<BytePos>, depth: usize) {
+    /// The class `t` (written in module `m`) names exactly: a class, or an alias of one (a union is
+    /// no class), by where its node starts.
+    fn class_named(&self, m: usize, t: &Raw, depth: usize) -> Option<BytePos> {
         if depth > 16 {
-            return;
+            return None;
         }
-        match t {
-            Raw::Ref(n, free) => {
-                let Some(o) = self.origin(m, n, *free, 0) else { return };
-                match self.decl(&o) {
-                    Some(Decl::Class(pos)) if structs.contains_key(pos) => _ = out.insert(*pos),
-                    Some(Decl::Alias(a)) => self.structs_of(o.0, &a.clone(), structs, out, depth + 1),
-                    _ => {}
-                }
-            }
-            Raw::Union(ts) => ts.iter().for_each(|t| self.structs_of(m, t, structs, out, depth + 1)),
-            Raw::Array(_) | Raw::Object(..) | Raw::Num | Raw::Tuple | Raw::Prim | Raw::Str | Raw::Nil | Raw::Inter(_) | Raw::Map(_) | Raw::Other => {}
+        let Raw::Ref(n, free) = t else { return None };
+        let o = self.origin(m, n, *free, 0)?;
+        match self.decl(&o)? {
+            Decl::Class(pos) => Some(*pos),
+            Decl::Alias(a) => self.class_named(o.0, &a.clone(), depth + 1),
+            _ => None,
         }
     }
 
-    /// The hint `t` (written in module `m`) is (see the module comment): `structs` the struct
-    /// classes, `hinted` the other classes with fields declared with hints or types (the typed
-    /// classes among them, `typed`), `num` the number type a type is (`f64` / `i32` through the
-    /// markers).
+    /// The hint `t` (written in module `m`) is (see the module comment): `hinted` the classes with
+    /// fields declared with hints, `typed` the typed classes, `num` the number type a type is
+    /// (`f64` / `i32` through the markers).
     fn hint(&self, m: usize, t: &Raw, k: &HintKeys, depth: usize) -> Option<Hint> {
         if depth > 16 {
             return None;
@@ -521,7 +508,6 @@ impl<'a> Resolver<'a> {
         match t {
             Raw::Ref(n, free) => match self.origin(m, n, *free, 0) {
                 Some(o) => match self.decl(&o)? {
-                    Decl::Class(pos) if k.structs.contains_key(pos) => Some(Hint::Struct(*pos)),
                     Decl::Class(pos) if k.hinted.contains(pos) || k.typed.contains(pos) => Some(Hint::Class(*pos)),
                     Decl::Alias(a) => self.hint(o.0, &a.clone(), k, depth + 1),
                     Decl::Interface(fields, _) => self.object(o.0, &fields.clone(), k, depth + 1),
@@ -534,7 +520,6 @@ impl<'a> Resolver<'a> {
             Raw::Array(e) => match (k.num)(m, e) {
                 Some(n) => Some(Hint::Dense(n)),
                 None => match self.hint(m, e, k, depth + 1) {
-                    Some(Hint::Struct(pos)) => Some(Hint::Elements(pos)),
                     Some(Hint::Class(pos)) if k.typed.contains(&pos) => Some(Hint::ClassArray(pos)),
                     _ => Some(Hint::Array),
                 },
@@ -569,9 +554,9 @@ impl<'a> Resolver<'a> {
         (!fields.is_empty()).then_some(Hint::Object(fields))
     }
 
-    /// The hint of an ordinary class's field (or an optional property) declared `t`: `f64` / `i32`
-    /// there are numbers' hints too (a class's typed fields go to the engine as types besides:
-    /// `field_types`, `structs`; an object type's own are `object`'s).
+    /// The hint of a class's field (or an optional property) declared `t`: `f64` / `i32` there are
+    /// numbers' hints too (a class's typed fields go to the engine as types besides:
+    /// `field_types`; an object type's own are `object`'s).
     fn field_hint(&self, m: usize, t: &Raw, k: &HintKeys, depth: usize) -> Option<Hint> {
         if (k.num)(m, t).is_some() { Some(Hint::Number) } else { self.hint(m, t, k, depth) }
     }
@@ -579,18 +564,17 @@ impl<'a> Resolver<'a> {
 
 /// What `Resolver::hint` resolves against.
 struct HintKeys<'a> {
-    structs: &'a HashMap<BytePos, Vec<(String, Option<NumType>)>>,
     hinted: &'a HashSet<BytePos>,
-    /// The typed classes that are no struct classes: a class hint whatever their fields' hints.
+    /// The typed classes: a class hint whatever their fields' hints.
     typed: &'a HashSet<BytePos>,
     num: &'a dyn Fn(usize, &Raw) -> Option<NumType>,
 }
 
-/// What a union predicts: its one member that is an instance (a struct's, a class's, an object
-/// type's), else its one member of any other hint (`Vec3Like = Vec3 | readonly [number, number,
-/// number] | number[]` is a `Vec3`). The engine's rule (its `structs::union_hint`).
+/// What a union predicts: its one member that is an instance (a class's, an object type's), else
+/// its one member of any other hint (`Vec3Like = Vec3 | readonly [number, number, number] |
+/// number[]` is a `Vec3`). The engine's rule (its `structs::union_hint`).
 fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
-    let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Struct(_) | Hint::Class(_) | Hint::Object(_)));
+    let (inst, other): (Vec<Hint>, Vec<Hint>) = hints.into_iter().partition(|h| matches!(h, Hint::Class(_) | Hint::Object(_)));
     // An object type that says only which properties are numbers yields to a class beside it
     // (`P | { x: number; m: f64 }` is a `P`).
     let (plain, inst): (Vec<Hint>, Vec<Hint>) = inst.into_iter().partition(|h| matches!(h, Hint::Object(ps) if ps.iter().all(|(_, h)| matches!(h, Hint::Number | Hint::TypedNumber(_)))));
@@ -607,8 +591,9 @@ fn union_hint(hints: Vec<Hint>) -> Option<Hint> {
     }
 }
 
-/// The struct classes and the predictions of the bundle (see the module comment): `infos` are the
-/// modules' collected types, by module id; `inject` the inject entries.
+/// The typed classes and the hints of the bundle, and the classes that say `implements Struct`
+/// (see the module comment): `infos` are the modules' collected types, by module id; `inject` the
+/// inject entries.
 pub fn resolve(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], names: &vocab::Types) -> Structs {
     let r = Resolver::of(graph, infos, inject);
     let marker = |name: &str| (!name.is_empty()).then(|| inject.iter().find_map(|i| r.export(*i, name, 0))).flatten();
@@ -629,40 +614,16 @@ pub fn resolve(graph: &ModuleGraph, infos: &[ModuleTypes], inject: &[usize], nam
                 }
             };
             out.structs.insert(c.pos, c.fields.iter().map(|(n, t)| (n.clone(), kind(t))).collect());
-            out.modules.insert(m);
         }
     }
     hints(&r, infos, names, &marker, &mut out);
-    if out.structs.is_empty() {
-        return out;
-    }
-    let structs = out.structs.clone();
-    for (m, info) in infos.iter().enumerate() {
-        let one = |t: &Raw| {
-            let mut found = HashSet::new();
-            r.structs_of(m, t, &structs, &mut found, 0);
-            if found.len() == 1 { found.into_iter().next() } else { None }
-        };
-        for (at, t) in &info.bindings {
-            if let Some(c) = one(t) {
-                out.predicted.insert(*at, c);
-                out.modules.insert(m);
-            }
-        }
-        for (at, t) in &info.results {
-            if let Some(c) = one(t) {
-                out.predicted_results.insert(*at, c);
-                out.modules.insert(m);
-            }
-        }
-    }
     out
 }
 
-/// The hints of the bundle (see the module comment): the typed classes (a class's instance fields
-/// declared `f64` / `i32`), each class's fields declared with a hint (a class is a hinted one,
-/// which a type can name, once one of its fields is, or once it is a typed class: rounds until
-/// none is added), then the bindings' and the results' that are no struct class's prediction.
+/// The hints of the bundle (see the module comment): the typed classes (rounds until none is
+/// added), each class's fields declared with a hint (a class is a hinted one, which a type can
+/// name, once one of its fields is, or once it is a typed class: rounds until none is added), then
+/// the bindings' and the results'.
 fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn Fn(&str) -> Option<Origin>, out: &mut Structs) {
     let (f64_marker, i32_marker) = (marker(&names.f64), marker(&names.i32));
     let num = |m: usize, t: &Raw| {
@@ -674,51 +635,61 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
             None
         }
     };
-    let structs = out.structs.clone();
-    // An ordinary class's fields declared `f64` / `i32` (not optional) are types, as they are in a
+    // A class's fields declared `f64` / `i32` (not optional) are types, as they are in a
     // TypeScript source the engine compiles: its module is checked (a typed field without an
     // initialiser is an error there), and the tree keeps each one's contract where it defines the
-    // field with an initialiser. Such a class is a typed class; so is a struct class.
-    for (m, info) in infos.iter().enumerate() {
-        for c in info.classes.iter().filter(|c| !c.pos.is_dummy() && !structs.contains_key(&c.pos)) {
-            let typed: Vec<(String, NumType)> = c.fields.iter().filter(|(n, _)| !c.optional.contains(n)).filter_map(|(n, t)| Some((n.clone(), num(m, t)?))).collect();
-            if !typed.is_empty() {
-                out.typed.insert(c.pos, c.fields.iter().map(|(n, t)| (n.clone(), if c.optional.contains(n) { None } else { num(m, t) })).collect());
-                out.field_types.insert(c.pos, typed);
-                out.modules.insert(m);
+    // field with an initialiser. Such a class is a typed class; so is one with a field (not
+    // optional) declared `f64[]` / `i32[]` or with another typed class: rounds until none is added.
+    let mut typed_set: HashSet<BytePos> = HashSet::new();
+    loop {
+        let mut added = Vec::new();
+        for (m, info) in infos.iter().enumerate() {
+            for c in info.classes.iter().filter(|c| !c.pos.is_dummy() && !typed_set.contains(&c.pos)) {
+                let typed_field = |t: &Raw| match t {
+                    Raw::Array(e) => num(m, e).is_some(),
+                    t => num(m, t).is_some() || r.class_named(m, t, 0).is_some_and(|p| typed_set.contains(&p)),
+                };
+                if c.fields.iter().any(|(n, t)| !c.optional.contains(n) && typed_field(t)) {
+                    added.push(c.pos);
+                }
             }
         }
+        if added.is_empty() {
+            break;
+        }
+        typed_set.extend(added);
     }
-    let typed_set: HashSet<BytePos> = out.typed.keys().copied().collect();
-    out.typed.extend(structs.iter().map(|(pos, f)| (*pos, f.clone())));
+    for (m, info) in infos.iter().enumerate() {
+        for c in info.classes.iter().filter(|c| typed_set.contains(&c.pos)) {
+            let kind = |n: &String, t: &Raw| if c.optional.contains(n) { None } else { num(m, t) };
+            out.typed.insert(c.pos, c.fields.iter().map(|(n, t)| (n.clone(), kind(n, t))).collect());
+            let numbers: Vec<(String, NumType)> = c.fields.iter().filter_map(|(n, t)| Some((n.clone(), kind(n, t)?))).collect();
+            if !numbers.is_empty() {
+                out.field_types.insert(c.pos, numbers);
+            }
+            out.modules.insert(m);
+        }
+    }
     let mut hinted_set: HashSet<BytePos> = HashSet::new();
     let mut fields: HashMap<BytePos, (usize, Vec<(String, Hint)>)> = HashMap::new();
     for _ in 0..8 {
-        let keys = HintKeys { structs: &structs, hinted: &hinted_set, typed: &typed_set, num: &num };
+        let keys = HintKeys { hinted: &hinted_set, typed: &typed_set, num: &num };
         fields.clear();
         for (m, info) in infos.iter().enumerate() {
             for c in info.classes.iter().filter(|c| !c.pos.is_dummy()) {
-                // A struct class's `f64` / `i32` fields are its types, not hints.
-                let of_struct = keys.structs.contains_key(&c.pos);
-                let hinted: Vec<(String, Hint)> = c
-                    .fields
-                    .iter()
-                    .filter_map(|(n, t)| Some((n.clone(), if of_struct { r.hint(m, t, &keys, 0)? } else { r.field_hint(m, t, &keys, 0)? })))
-                    // Nor is a string or an array of anything a reference a struct may hold.
-                    .filter(|(_, h)| !(of_struct && matches!(h, Hint::Number | Hint::Array | Hint::String)))
-                    .collect();
+                let hinted: Vec<(String, Hint)> = c.fields.iter().filter_map(|(n, t)| Some((n.clone(), r.field_hint(m, t, &keys, 0)?))).collect();
                 if !hinted.is_empty() {
                     fields.insert(c.pos, (m, hinted));
                 }
             }
         }
-        let now: HashSet<BytePos> = fields.keys().copied().filter(|p| !keys.structs.contains_key(p)).collect();
+        let now: HashSet<BytePos> = fields.keys().copied().collect();
         if now == hinted_set {
             break;
         }
         hinted_set = now;
     }
-    let keys = HintKeys { structs: &structs, hinted: &hinted_set, typed: &typed_set, num: &num };
+    let keys = HintKeys { hinted: &hinted_set, typed: &typed_set, num: &num };
     // (A module that declares only numbers is not one the check reads: `Types::declared`.)
     let by_class: HashMap<BytePos, Vec<(String, Hint)>> = fields.iter().map(|(pos, (_, f))| (*pos, f.clone())).collect();
     for (pos, (m, f)) in fields {
@@ -743,7 +714,7 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
         }
         for (at, t) in &info.bindings {
             match r.hint(m, t, &keys, 0) {
-                Some(Hint::Struct(_)) | None => {}
+                None => {}
                 Some(h) => {
                     if !h.numbers_only(&by_class, 0) {
                         out.modules.insert(m);
@@ -754,7 +725,7 @@ fn hints(r: &Resolver, infos: &[ModuleTypes], names: &vocab::Types, marker: &dyn
         }
         for (at, t) in &info.results {
             match r.hint(m, t, &keys, 0) {
-                Some(Hint::Struct(_)) | None => {}
+                None => {}
                 Some(h) => {
                     if !h.numbers_only(&by_class, 0) {
                         out.modules.insert(m);
@@ -963,48 +934,6 @@ pub fn hints_present(module: &Module, types: &crate::types::Types) -> usize {
     p.1.len()
 }
 
-/// How many of the struct classes and of the predictions of `types` have their node in `module`
-/// (in the minified tree: those the minifier kept the place of), and how many reads of a struct's
-/// field name the bundler made itself (fusion's: a node with no place), for a back end's report.
-pub fn present(module: &Module, types: &crate::types::Types) -> (usize, usize, usize) {
-    struct Present<'a>(&'a crate::types::Types, HashSet<BytePos>, HashSet<BytePos>, usize, HashSet<String>);
-    impl Visit for Present<'_> {
-        fn visit_member_expr(&mut self, m: &MemberExpr) {
-            if m.span.lo.is_dummy() && matches!(&m.prop, MemberProp::Ident(f) if self.4.contains(f.sym.as_str())) {
-                self.3 += 1;
-            }
-            m.visit_children_with(self);
-        }
-        fn visit_class(&mut self, c: &Class) {
-            if self.0.structs.contains_key(&c.span.lo) {
-                self.1.insert(c.span.lo);
-            }
-            c.visit_children_with(self);
-        }
-        fn visit_binding_ident(&mut self, b: &BindingIdent) {
-            if self.0.predicted.contains_key(&b.id.span.lo) {
-                self.2.insert(b.id.span.lo);
-            }
-        }
-        fn visit_function(&mut self, f: &Function) {
-            if self.0.predicted_results.contains_key(&f.span.lo) {
-                self.2.insert(f.span.lo);
-            }
-            f.visit_children_with(self);
-        }
-        fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
-            if self.0.predicted_results.contains_key(&a.span.lo) {
-                self.2.insert(a.span.lo);
-            }
-            a.visit_children_with(self);
-        }
-    }
-    let fields = types.structs.values().flatten().map(|(n, _)| n.clone()).collect();
-    let mut p = Present(types, HashSet::new(), HashSet::new(), 0, fields);
-    module.visit_with(&mut p);
-    (p.1.len(), p.2.len(), p.3)
-}
-
 // ---- the declared types, for the owned values ------------------------------------------------------
 
 /// The declared types of the bindings, the functions' results and the classes' fields, as the
@@ -1133,10 +1062,9 @@ impl Typing {
     }
 
     /// The hint `t` gives as an annotation would (`resolve`'s rules): of a binding or a result, or
-    /// (`field`) of a property or an ordinary class's field, where `f64` / `i32` are numbers'
-    /// hints too. `structs` are the struct classes, `hinted` the other classes with hinted fields,
-    /// `typed` the typed classes that are no struct classes.
-    pub fn hint(&self, t: &Ty, structs: &HashMap<BytePos, Vec<(String, Option<NumType>)>>, hinted: &HashSet<BytePos>, typed: &HashSet<BytePos>, field: bool) -> Option<Hint> {
+    /// (`field`) of a property or a class's field, where `f64` / `i32` are numbers' hints too.
+    /// `hinted` are the classes with hinted fields, `typed` the typed classes.
+    pub fn hint(&self, t: &Ty, hinted: &HashSet<BytePos>, typed: &HashSet<BytePos>, field: bool) -> Option<Hint> {
         self.with(|r| {
             let num = |m: usize, t: &Raw| {
                 if r.is(m, t, &self.names.f64, self.f64_marker.as_ref(), 0) {
@@ -1147,7 +1075,7 @@ impl Typing {
                     None
                 }
             };
-            let keys = HintKeys { structs, hinted, typed, num: &num };
+            let keys = HintKeys { hinted, typed, num: &num };
             if field { r.field_hint(t.0, &t.1, &keys, 0) } else { r.hint(t.0, &t.1, &keys, 0) }
         })
     }

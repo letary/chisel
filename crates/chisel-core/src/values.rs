@@ -2851,14 +2851,14 @@ pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<So
         anyhow::bail!("{}", errors.join("\n"));
     }
     gen.finish(graph, &model);
-    // The engine's table: a struct class that owns values is its flat fields; an owned field is
-    // no field the engine predicts (its accessor answers).
+    // The engine's table: a value type that owns values is its flat fields, each a typed field
+    // (`Types::field_types`: the owner defines each with an initialiser); an owned field is no
+    // field the engine predicts (its accessor answers).
     for t in model.vtypes.values() {
         if t.fields.iter().any(|(_, k)| matches!(k, VKind::Owned(_))) {
-            let flat: Vec<(String, Option<NumType>)> = t.leaves.iter().map(|l| (l.suffix.clone(), Some(l.num))).collect();
-            graph.types.structs.insert(t.pos, flat.clone());
+            graph.types.field_types.insert(t.pos, t.leaves.iter().map(|l| (l.suffix.clone(), l.num)).collect());
             // The inliner's typed class too (`Types::typed`): its fields are the flat ones.
-            graph.types.typed.insert(t.pos, flat);
+            graph.types.typed.insert(t.pos, t.leaves.iter().map(|l| (l.suffix.clone(), Some(l.num))).collect());
         }
     }
     // The inliner's: the flat fields are numbers (a struct's fields are, by its declarations), of

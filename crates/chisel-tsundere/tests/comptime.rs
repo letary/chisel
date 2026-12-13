@@ -16,7 +16,7 @@ use chisel_core::{Format, Hooks, Input, Output};
 const COMPTIME: &str = "const emitSymbol: unique symbol = Symbol(\"comptime.emit\");\nexport const comptime = Object.assign(<F,>(f: F): F => f, { emit: emitSymbol } as { readonly emit: typeof emitSymbol });\n";
 const TYPED: &str = "export type f64 = number;\nexport type i32 = number;\nexport function f64(x: number): number { return +x; }\nexport function i32(x: number): number { return x | 0; }\nexport interface Struct {}\n";
 const VEC: &str = "import type { f64, Struct } from \"./typed\";\n\
-export class Vec2 implements Struct {\n  x: f64;\n  y: f64;\n  constructor(x = 0, y = 0) { this.x = x; this.y = y; }\n\
+export class Vec2 implements Struct {\n  x: f64 = 0;\n  y: f64 = 0;\n  constructor(x = 0, y = 0) { this.x = x; this.y = y; }\n\
   add(o: Vec2): Vec2 { return new Vec2(this.x + o.x, this.y + o.y); }\n  len(): number { return Math.hypot(this.x, this.y); }\n}\n\
 export const polar = comptime((r: number, a: number): Vec2 => new Vec2(r * Math.cos(a), r * Math.sin(a)));\n";
 /// A builder of the particle curves' kind: mutable, validating, its payload behind `[comptime.emit]`.

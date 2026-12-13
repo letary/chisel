@@ -213,7 +213,7 @@ fn function<'a>(text: &'a str, f: &str) -> Vec<&'a str> {
 /// operation after them generic.
 #[test]
 fn a_struct_written_out_as_locals_is_typed_arithmetic() {
-    let main = "class Vec3 implements Struct {\n  x: f64; y: f64; z: f64\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n  cross(o: Vec3): Vec3 { return new Vec3(this.y * o.z - this.z * o.y, this.z * o.x - this.x * o.z, this.x * o.y - this.y * o.x) }\n  scale(k: f64): Vec3 { return new Vec3(this.x * k, this.y * k, this.z * k) }\n  dot(o: Vec3): f64 { return this.x * o.x + this.y * o.y + this.z * o.z }\n}\nfunction shade(k: f64, n: any): f64 {\n  const forward = new Vec3(0, 0, 1), up = new Vec3(0, 1, 0)\n  const right = forward.cross(up).scale(k)\n  const loose = new Vec3(n.a, n.b, 1)\n  return right.dot(new Vec3(1, 2, 3)) + right.x + loose.dot(right)\n}\nconsole.log(shade(0.5, { a: 1, b: 2 }))\n";
+    let main = "class Vec3 implements Struct {\n  x: f64 = 0; y: f64 = 0; z: f64 = 0\n  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }\n  cross(o: Vec3): Vec3 { return new Vec3(this.y * o.z - this.z * o.y, this.z * o.x - this.x * o.z, this.x * o.y - this.y * o.x) }\n  scale(k: f64): Vec3 { return new Vec3(this.x * k, this.y * k, this.z * k) }\n  dot(o: Vec3): f64 { return this.x * o.x + this.y * o.y + this.z * o.z }\n}\nfunction shade(k: f64, n: any): f64 {\n  const forward = new Vec3(0, 0, 1), up = new Vec3(0, 1, 0)\n  const right = forward.cross(up).scale(k)\n  const loose = new Vec3(n.a, n.b, 1)\n  return right.dot(new Vec3(1, 2, 3)) + right.x + loose.dot(right)\n}\nconsole.log(shade(0.5, { a: 1, b: 2 }))\n";
     let files = [("/main.ts", main), ("/prelude.ts", PRELUDE)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let input = Input { files, entry: "/main.ts".into(), inject: vec!["/prelude.ts".into()], fuse: true, ..Default::default() };
     let mut text = String::new();
@@ -273,9 +273,7 @@ fn written(t: &chisel_core::types::Types) -> chisel_core::types::Types {
     let mut w = t.clone();
     for at in t.inferred.keys() {
         w.hints.remove(at);
-        w.predicted.remove(at);
         w.hint_results.remove(at);
-        w.predicted_results.remove(at);
     }
     for (pos, name) in t.inferred_fields.keys() {
         if let Some(f) = w.fields.get_mut(pos) {

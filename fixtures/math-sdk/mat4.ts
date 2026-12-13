@@ -13,7 +13,7 @@
 
 import { Vec3, type Vec3Like } from "./vec"
 import { Quat, quatFromColMajor, eulerFromColMajor, type QuatLike, type EulerOrder } from "./quat"
-import type { f64, Struct } from "./typed"
+import type { f64 } from "./typed"
 
 export type Mat4Like = Mat4 | number[] | Float32Array | readonly number[]
 
@@ -27,9 +27,9 @@ const qz = (q: QuatLike): number => (q as { z?: number }).z ?? (q as ArrayLike<n
 const qw = (q: QuatLike): number => (q as { w?: number }).w ?? (q as ArrayLike<number>)[3]
 const IDENTITY: f64[] = [ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 ]
 
-/** A struct class (math/typed.ts): one shape for life on the tsundere engine, its one field a reference
- *  to a dense array of doubles. */
-export class Mat4 implements Struct {
+/** A typed class (math/typed.ts): its one field a dense array of doubles, which chisel inlines the
+ *  methods over. No value type: a `Mat4` field holds a reference. */
+export class Mat4 {
   /** The raw column-major elements (length 16). Public on purpose — read/write directly when you want
    *  the metal: `mat.m[12] += vx * dt`. The fluent methods never mutate it (they return a new Mat4). */
   m: f64[]

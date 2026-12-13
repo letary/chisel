@@ -11,7 +11,7 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
   keep every method. chisel discovers classes/members structurally from the AST and drops the long
   tail of unused methods (and everything only they pulled in).
 - **Inlining and scalar replacement for typed classes** — a method of a class whose fields are
-  declared `f64` / `i32` is replaced by its body at a call on a known instance, where the whole
+  declared `f64` / `i32` (or `f64[]`, or with another such class) is replaced by its body at a call on a known instance, where the whole
   program proves the method the class's own, and an object of such a class that does not escape is
   replaced by its fields as locals, so `a.add(b).scale(s).dot(c)` is
   arithmetic on numbers and allocates nothing. No method is known by name: the rule reads the classes'
@@ -20,8 +20,8 @@ things general bundlers (esbuild, Rollup, Rolldown) structurally can't:
 - **Compile-time evaluation** — the calls an SDK or an app marks `comptime` are evaluated at build
   by the engine (with crates/chisel-tsundere) and become their values: a curve builder's chain its
   payload, a color its floats, a table its numbers, and what only they needed leaves the bundle.
-- **Owned values** — a class field declared with a struct class's type (`pos: Vec3`, in any class)
-  is a value its object owns: laid out as the owner's own numbers, read as a copy, written through
+- **Owned values** — a class field declared with the type of a class that says `implements Struct`
+  (`pos: Vec3`, in any class) is a value its object owns: laid out as the owner's own numbers, read as a copy, written through
   the owner, the same program on every engine.
 - **Getters written out** — `this.body` in a class's own code is the expression its getter
   returns, where nothing but that getter can answer the read.
@@ -54,9 +54,13 @@ is array access, not dispatch.
 
 ### Typed classes: inlining and scalar replacement (opt-in: `"fuse": true`)
 
-A class is a **typed class** when it declares instance fields `f64` / `i32` (`structs.rs`,
-`Types::typed`); one that implements the SDK's `Struct` marker (the vocabulary's `types.struct`)
-is one too, whatever its fields' initialisers. A typed class is a contract, trusted both ways:
+A class is a **typed class** when it declares an instance field (not optional) `f64` / `i32`,
+`f64[]` / `i32[]` or with another typed class (`Ray`'s `origin: Vec3`) (`structs.rs`,
+`Types::typed`). Whether it implements the SDK's `Struct` marker (the vocabulary's `types.struct`)
+does not matter here: the marker says only that a field declared with the class is a value its
+owner holds (below, "Owned values"). Its `f64` / `i32` fields have initialisers (`x: f64 = 0`, the
+engine's rule, checked at build); a constructor that assigns a field on every path (`Vec3`'s
+branches) makes the initialiser no store. A typed class is a contract, trusted both ways:
 
 - **A declaration that names it holds one.** A binding, a parameter, a field, an array's elements
   or a result declared `Vec3` holds a `Vec3` (or an instance of a class below it). So does what
@@ -155,11 +159,13 @@ them was generic (a ray tracer's main function: 108 generic arithmetic instructi
 
 ### Owned values (`values.rs`; on by default, `"values": false` turns it off)
 
-**The rule.** A field of any class whose declared type is a struct class (`class Ship { pos: Vec3;
+**The rule.** A field of any class whose declared type is a value type (`class Ship { pos: Vec3;
 vel: Vec3 }`, `class Ray implements Struct { origin: Vec3; dir: Vec3 }`) holds a value its object
-owns, not a reference. A struct class is a *value type* when each of its fields is a number
-(`f64` / `i32`) or an owned value of another value type and it has no private member; `Mat4`, whose
-field is an `f64[]`, is none, so a `Mat4` field stays a reference. A field with no annotation is owned
+owns, not a reference. A class is a *value type* when it says `implements Struct` (the author's
+word: the vocabulary's `types.struct`), each of its fields is a number (`f64` / `i32`) or an owned
+value of another value type, and it has no private member; `Mat4`, whose field is an `f64[]`, is
+none, so a `Mat4` field stays a reference. A class with the same fields that does not say so is a
+typed class, and a field declared with it a reference. A field with no annotation is owned
 when its initialiser is `new V(…)` of a value type.
 
 ```ts
@@ -185,8 +191,8 @@ runs) and the struct inliner (which dissolves the copies it makes):
   place among the others; a nested value flattens recursively (`seg.ray.origin.x` is
   `seg.ray$origin$x`, a `Ray` in a `Segment` six numbers). The names survive the minifier (it does
   not rename properties) and the tree-shaking (a class's fields are its core). For the engine
-  (crates/chisel-tsundere) a struct class that owns values is its flat fields, each `f64` / `i32`, in
-  the table it is handed: a `Ray` is one closed object of six doubles. An ordinary owner's flat
+  (crates/chisel-tsundere) a value type that owns values is its flat fields, each a typed field
+  (`field_types`) in the table it is handed: a `Ray` is one object of six doubles. An ordinary owner's flat
   fields are numbers to the inliner (`Declared::number_fields`); the engine's table has no kind for
   them, and the owned field is no field hint any more.
 - *Accessors.* The class gets `get pos()` (a copy: `new Vec3(this.pos$x, …)`) and `set pos(v)`, which
@@ -230,7 +236,7 @@ runs) and the struct inliner (which dissolves the copies it makes):
   one component through `_writeComp(prop, axis, v)` and, optionally, `_readComp(prop, axis)`
   (`compWrite.hook`, `compWrite.read`). chisel gives it an accessor per component the bundle names
   (`velocity$y`, calling the hooks; a dynamic call does not keep one), so both paths above reach it
-  the same way; the components are the getter's declared struct class's, else `compWrite.axes`.
+  the same way; the components are the getter's declared value type's, else `compWrite.axes`.
 
 **What is observable, against the class as written** (the rule itself aside):
 
@@ -310,7 +316,7 @@ const sinTable = comptime(() => buildSinTable(256))()                 // immedia
   (`curve(0.3).fade(0.15)`) is one evaluation when its links' arguments are constant too, and runs
   at run time whole when one is not: a part of a chain is never folded.
 - **Values**: numbers (NaN, -0, the infinities exactly), strings, booleans, `null`, `undefined`,
-  arrays, plain objects, typed arrays and ArrayBuffers, an instance of a struct class that
+  arrays, plain objects, typed arrays and ArrayBuffers, an instance of a typed class that
   `new C(f0, f1, …)` builds again from its fields (`inline::rebuildable`), and an instance of any
   class with a method keyed by `comptime.emit`, which returns the plain data written in its place
   (the particle builders give their `{ _data }`). Anything else (a function, a symbol, a cycle, an
@@ -656,7 +662,7 @@ From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Ho
   `/index.ts`; a bare specifier is an error. From Rust the same is a function,
   `Hooks::resolve: Fn(importer, specifier) -> Resolved` (`File(key)`, `Default` for chisel's rules,
   `Error(message)`, which fails the build at the import), asked once for each specifier a module
-  writes, a type-only import's too (the struct classes' types follow those). The specifiers stay
+  writes, a type-only import's too (the typed classes' types follow those). The specifiers stay
   as written, so every place chisel reports is the module's own line and column. A module the
   host provides (a runner's built-in `"tsun"`) is a file the client puts in the map, whose source
   reads what the host gives it, and the resolver names its key: the bundle is one script with no
@@ -725,7 +731,7 @@ From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Ho
   `shared`), `comptime` (the marker function and its emit symbol's name), `aspects` (schema 4: the
   attachable classes, above). Role maps
   (`fusion.date.methods`) name the SDK method each lowering mirrors — the lowering itself stays in
-  chisel. The math types have none: they are struct classes, whose methods chisel reads from their
+  chisel. The math types have none: they are typed classes, whose methods chisel reads from their
   source. `schema` is the manifest's contract version: a **newer** schema than this chisel
   implements is a hard error (upgrade chisel), and so is one older than the oldest it reads (3:
   schemas 1 and 2 named the Vec3 and curve fusions and the component-write helpers, which are
@@ -776,7 +782,7 @@ From Rust: `chisel_core::bundle(Input { files, entry, ..Default::default() }, Ho
   call, folded (and its value's length) or kept and why, and the evaluations' count and time.
 - `CHISEL_INLINE_LOG` (environment, `1` for stderr, else a file to append to): what the inliner did
   to the code that ships — the call sites inlined by method, the calls kept and why, the objects
-  dissolved and the ones that stayed with why, and where the `new` of struct classes left stand.
+  dissolved and the ones that stayed with why, and where the `new` of typed classes left stand.
 - `CHISEL_INLINE_SITES` (environment, a file to append to): each call the inliner kept (and each
   site past 40 nodes it inlined, with what it expands to and the objects it removes) and each object
   that stayed, with its code — dead code included.
@@ -826,7 +832,7 @@ parse (SWC, owned AST) → module graph (resolve + TS-strip) → Phase A: unify 
   properties whose writes fail, so `Object.getOwnPropertyDescriptor(ns, "x")` shows a `get` and
   `Object.isFrozen(ns)` is true (in both a write throws in strict code, and is ignored in a sloppy
   script); two `export *` sources of one name are no ambiguity, the first one wins; a type written
-  through a namespace (`ns.Vec3` as a type) is not followed for the struct classes and hints.
+  through a namespace (`ns.Vec3` as a type) is not followed for the typed classes and hints.
 - **Top-level `await`** in the entry module: the bundle is one script, so the entry's code (what
   ships of it) is the body of an async function the bundle calls, `(async () => { … })();`, after
   every other module's code: what ES does with a module nothing imports, which runs last and to its

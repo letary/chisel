@@ -209,17 +209,17 @@ fn errors_of_the_build() {
 
 #[test]
 fn the_engine_s_table_gets_the_flat_fields() {
-    // A struct class that owns values is its flat fields for the engine; an owned field is no
-    // hint any more (its accessor answers).
+    // A value type that owns values is its flat fields for the engine, each a typed field; an
+    // owned field is no hint any more (its accessor answers).
     let main = program("class Seg { ray = new Ray([0, 0, 0], [1, 0, 0]); n = 1 }\nconst s = new Seg()\nshow(s.ray.origin.x)\n");
     let mut seen = None;
-    let out = chisel_core::bundle(input(&main, true, false, true), chisel_core::Hooks { tree: Some(&mut |t: chisel_core::Tree| seen = Some((t.types.structs.clone(), t.types.fields.clone()))), ..Default::default() });
+    let out = chisel_core::bundle(input(&main, true, false, true), chisel_core::Hooks { tree: Some(&mut |t: chisel_core::Tree| seen = Some((t.types.field_types.clone(), t.types.fields.clone()))), ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
-    let (structs, fields) = seen.unwrap();
-    let ray = structs.values().find(|f| f.iter().any(|(n, _)| n == "origin$x")).expect("Ray's flat fields");
+    let (field_types, fields) = seen.unwrap();
+    let ray = field_types.values().find(|f| f.iter().any(|(n, _)| n == "origin$x")).expect("Ray's flat fields");
     let names: Vec<&str> = ray.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["origin$x", "origin$y", "origin$z", "dir$x", "dir$y", "dir$z"]);
-    assert!(ray.iter().all(|(_, t)| t.is_some()));
+    assert!(ray.iter().all(|(_, t)| *t == chisel_core::types::NumType::F64));
     assert!(fields.values().all(|f| f.iter().all(|(n, _)| n != "ray" && n != "origin")), "{fields:?}");
 }
 

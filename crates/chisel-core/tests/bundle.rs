@@ -253,12 +253,12 @@ fn m3_numeric_index_does_not_keep_all_methods() {
 
 // ---- M4: struct classes inlined (the math chain fusion's successor, `inline.rs`) -----------------
 
-/// A Vec3 of the SDK's kind: a struct class (the free name `Struct`, as an SDK without an inject
-/// entry for the marker writes it), its fields declared, its methods plain.
+/// A Vec3 of the SDK's kind: a typed class (its fields `f64` by the free name, as an SDK without
+/// an inject entry for the number types writes it), its methods plain.
 const STRUCT_VEC: &str = "export class Vec3 implements Struct {
-  x: number
-  y: number
-  z: number
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
   constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z }
   add(v: any): Vec3 { return new Vec3(this.x+v[0], this.y+v[1], this.z+v[2]) }
   plus(v: any): Vec3 { return new Vec3(this.x+v.x, this.y+v.y, this.z+v.z) }

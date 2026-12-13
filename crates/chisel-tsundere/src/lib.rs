@@ -9,11 +9,11 @@
 //! protocol).
 //!
 //! The declared number types (`f64` / `i32`, `chisel_core::types`) and the typed classes with
-//! their predictions (`chisel_core::structs`) go with the tree: a class with fields declared
-//! `f64` / `i32` as its `field_types` and the class hints (`Hint::Class`, `Hint::ClassArray`), one
-//! that still says `implements Struct` as the engine's deprecated struct entries (`structs`, the
-//! predictions, `Hint::Struct`, `Hint::StructArray`), which it reads as the same thing; the locals
-//! chisel wrote out of a typed class's `f64` fields as `field_locals`; the function each member
+//! their predictions (`chisel_core::structs`) go with the tree: a typed class's number fields as
+//! its `field_types` and the class hints (`Hint::Class`, `Hint::ClassArray`), whether or not it
+//! says `implements Struct` (which makes its fields values their owner holds, `values.rs`: the
+//! engine is told the owners' flat fields, nothing of the marker); the locals chisel wrote out of
+//! a typed class's `f64` fields as `field_locals`; the function each member
 //! site most likely reaches (`chisel_core::infer`'s targets) as `targets`, which the engine may
 //! inline behind a guard ([`targets_report`], [`inlined`]). The engine compiles typed code where
 //! the minified tree still bears a type out and drops the type where it does not, never an error
@@ -97,11 +97,9 @@ fn typed(t: TypedArray) -> engine::TypedArray {
 
 fn hint(h: &Hint) -> engine::Hint {
     match h {
-        Hint::Struct(p) => engine::Hint::Struct(*p),
         Hint::Class(p) => engine::Hint::Class(*p),
         Hint::Object(fields) => engine::Hint::Object(fields.iter().map(|(n, h)| (n.clone(), hint(h))).collect()),
         Hint::Dense(n) => engine::Hint::DenseArray(num(*n)),
-        Hint::Elements(p) => engine::Hint::StructArray(*p),
         Hint::ClassArray(p) => engine::Hint::ClassArray(*p),
         Hint::Typed(t) => engine::Hint::TypedArray(typed(*t)),
         Hint::Array => engine::Hint::Array,
@@ -115,14 +113,10 @@ fn hint(h: &Hint) -> engine::Hint {
 /// hands the engine beside the tree: for a caller that calls `tsundere_vm::bundler` itself.
 pub fn table(t: &types::Types) -> engine::TypeTable {
     let each = |m: &HashMap<_, NumType>| m.iter().map(|(at, t)| (*at, num(*t))).collect();
-    let structs = t.structs.iter().map(|(at, fields)| (*at, fields.iter().map(|(n, k)| (n.clone(), k.map(num))).collect())).collect();
     engine::TypeTable {
         bindings: each(&t.bindings),
         results: each(&t.results),
         gates: each(&t.gates),
-        structs,
-        predictions: t.predicted.clone(),
-        result_predictions: t.predicted_results.clone(),
         hints: t.hints.iter().map(|(at, h)| (*at, hint(h))).collect(),
         result_hints: t.hint_results.iter().map(|(at, h)| (*at, hint(h))).collect(),
         field_hints: t.fields.iter().map(|(at, f)| (*at, f.iter().map(|(n, h)| (n.clone(), hint(h))).collect())).collect(),
@@ -277,33 +271,16 @@ pub fn report(tree: &Tree, used: &engine::TableReport) -> String {
         let loc = tree.cm.lookup_char_pos(*at);
         out += &format!("  not in the tree: {}:{}:{}\n", loc.file.name, loc.line, loc.col_display + 1);
     }
-    if !tree.types.structs.is_empty() {
-        let (classes, predictions, made) = chisel_core::structs::present(tree.module, tree.types);
+    if !tree.types.typed.is_empty() {
         out += &format!(
-            "structs: {} declared, {} in the tree, {} compiled as structs; predictions: {} declared ({} bindings, {} results), {} in the tree, {} taken; guarded field reads {} ({} of them a helper's call or a `??`), writes {}; field reads the bundler made {}, {} of them guarded, {} alone in untyped code (property reads)\n",
-            tree.types.structs.len(),
-            classes,
-            used.structs,
-            tree.types.predicted.len() + tree.types.predicted_results.len(),
-            tree.types.predicted.len(),
-            tree.types.predicted_results.len(),
-            predictions,
-            used.predictions,
+            "typed classes: {} ({} hand over their `field_types`); guarded field reads {} ({} of them a helper's call or a `??`), writes {}; field reads the bundler made: {} guarded, {} alone in untyped code (property reads)\n",
+            tree.types.typed.len(),
+            tree.types.typed.keys().filter(|c| tree.types.field_types.contains_key(c)).count(),
             used.field_reads,
             used.folded_reads,
             used.field_writes,
-            made,
             used.synthetic_reads,
             used.synthetic_property_reads,
-        );
-    }
-    if !tree.types.typed.is_empty() {
-        out += &format!(
-            "typed classes: {} ({} of them say `implements Struct`, {} hand over their `field_types`)
-",
-            tree.types.typed.len(),
-            tree.types.typed.keys().filter(|c| tree.types.structs.contains_key(c)).count(),
-            tree.types.typed.keys().filter(|c| tree.types.field_types.contains_key(c)).count(),
         );
     }
     let hints = tree.types.hints.len() + tree.types.hint_results.len() + tree.types.fields.len() + tree.types.field_types.len();
@@ -580,14 +557,14 @@ mod tests {
         assert!(!used.dropped.is_empty());
     }
 
-    /// The SDK's side of struct classes: the marker and `f64` in a module of their own, a struct
-    /// class that imports them, its field helper, and the inject entry that makes them global.
+    /// The SDK's side of a typed class: the marker and `f64` in a module of their own, a class with
+    /// `f64` fields that imports them, its field helper, and the inject entry that makes them global.
     const STRUCT_TYPED: &str = "export type f64 = number;\nexport type i32 = number;\nexport function f64(x: number): number { return +x; }\nexport function i32(x: number): number { return x | 0; }\nexport interface Struct {}\n";
     const STRUCT_VEC: &str = "import type { f64, Struct } from \"./typed\";\n\
 export type Vec3Like = Vec3 | readonly [number, number, number] | number[];\n\
 export const cx = (v: { x?: number } | ArrayLike<number>): number => (v as { x?: number }).x ?? (v as ArrayLike<number>)[0];\n\
 export const cy = (v: { y?: number } | ArrayLike<number>): number => (v as { y?: number }).y ?? (v as ArrayLike<number>)[1];\n\
-export class Vec3 implements Struct {\n  x: f64;\n  y: f64;\n  z: f64;\n\
+export class Vec3 implements Struct {\n  x: f64 = 0;\n  y: f64 = 0;\n  z: f64 = 0;\n\
   constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }\n\
   add(v: Vec3Like): Vec3 { return new Vec3(this.x + cx(v), this.y + cy(v), this.z); }\n\
   dot(v: Vec3Like): number { return this.x * cx(v) + this.y * cy(v); }\n}\n";
@@ -603,31 +580,32 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
         vec![("/main.ts", STRUCT_MAIN), ("/spin.ts", STRUCT_SPIN), ("/sdk/inject.ts", STRUCT_INJECT), ("/sdk/typed.ts", STRUCT_TYPED), ("/sdk/vec.ts", STRUCT_VEC)]
     }
 
-    /// A struct class reaches the engine: found through the marker the module imports, its fields
-    /// `f64` through the alias it imports, the predictions resolved across the modules (a global
-    /// alias, an imported one, a method's result); the engine compiles it as a struct, with guarded
-    /// reads (the helper's calls among them). The text is the minifier's, as without the table.
+    /// A typed class reaches the engine as any class with typed fields, whether or not it says
+    /// `implements Struct`: its fields `f64` through the alias it imports (`field_types`), the
+    /// class hints resolved across the modules (a global alias, an imported one, a method's
+    /// result); the engine compiles guarded reads (the helper's calls among them). The text is the
+    /// minifier's, as without the table.
     #[test]
-    fn struct_classes_reach_the_engine() {
+    fn typed_classes_reach_the_engine() {
         let files = struct_files();
         let mut seen = None;
         let out = chisel_core::bundle(input(&files, true), Hooks { comptime: None, resolve: None, load: None, check: Some(&super::check), tree: Some(&mut |tree: Tree| {
             let (_, used) = engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap();
-            let fields: Vec<Vec<(String, Option<chisel_core::types::NumType>)>> = tree.types.structs.values().cloned().collect();
+            let fields: Vec<Vec<(String, chisel_core::types::NumType)>> = tree.types.field_types.values().cloned().collect();
             let t = tree.types;
-            let bindings = t.predicted.keys().filter(|at| !t.inferred.contains_key(*at)).count();
-            let results = t.predicted_results.keys().filter(|at| !t.inferred.contains_key(*at)).count();
-            let inferred = t.predicted.keys().filter(|at| t.inferred.contains_key(*at)).count();
+            let vec3 = |h: &chisel_core::types::Hint| matches!(h, chisel_core::types::Hint::Class(_));
+            let bindings = t.hints.iter().filter(|(at, h)| vec3(h) && !t.inferred.contains_key(*at)).count();
+            let results = t.hint_results.iter().filter(|(at, h)| vec3(h) && !t.inferred.contains_key(*at)).count();
+            let inferred = t.hints.iter().filter(|(at, h)| vec3(h) && t.inferred.contains_key(*at)).count();
             seen = Some((used, fields, bindings, results, inferred));
         }) });
         assert!(out.error.is_none(), "{:?}", out.error);
         let (used, fields, bindings, results, inferred) = seen.unwrap();
-        let f64 = Some(chisel_core::types::NumType::F64);
+        let f64 = chisel_core::types::NumType::F64;
         assert_eq!(fields, vec![vec![("x".to_string(), f64), ("y".to_string(), f64), ("z".to_string(), f64)]]);
         // Declared: `v` of add, dot, sum (two), spin; the results of add and spin. Inferred
         // (`chisel_core::infer`): the app's `v`, which `add`'s result is.
         assert_eq!((bindings, results, inferred), (5, 2, 1));
-        assert_eq!(used.structs, 1, "{:?}", used.dropped);
         assert!(used.dropped.is_empty(), "{:?}", used.dropped);
         assert!(used.field_reads >= 6 && used.folded_reads >= 4, "{used:?}");
         let (plain, _) = build(&files, |_| ());
@@ -635,7 +613,7 @@ console.log(sum(v, [1, 2, 3]), v.dot(v), spin(v).x);\n";
         assert!(!out.code.contains("Struct") && !out.code.contains("f64"), "{}", out.code);
     }
 
-    /// Inlining composes with the struct classes: an object that stays one (it escapes) is held by
+    /// Inlining composes with the typed classes: an object that stays one (it escapes) is held by
     /// a local whose prediction is its class (its name's place survives the minifier, which splits
     /// a declaration from its value), so the field reads the inlined methods make on it are
     /// guarded reads; the objects that do not escape are their fields, plain locals.
@@ -665,14 +643,14 @@ console.log(f(1, out), f(2, out), out.length);
         assert!(used.dropped.is_empty(), "{:?}", used.dropped);
         // `a.x`, `a.y`, `a.z` of `add`, `a.x`, `a.y` of `dot`: `a` escaped, its reads are guarded
         // (the ones the inlined code keeps the method's places for, and those it made).
-        assert!(used.field_reads + used.synthetic_reads >= 5 && used.predictions >= 1, "{used:?}
+        assert!(used.field_reads + used.synthetic_reads >= 5 && used.hints >= 1, "{used:?}
 {}", out.code);
     }
 
     /// The struct class's rules are gone with the engine's struct kind: a class that says
     /// `implements Struct` is an ordinary class with typed fields, which may have a field of another
-    /// type and lose one to `delete`, and builds. A typed field with no initialiser in a class that
-    /// does not say so fails the build at its place in the module (`x: f64 = 0`).
+    /// type and lose one to `delete`, and builds. A typed field with no initialiser fails the build
+    /// at its place in the module (`x: f64 = 0`), whether or not its class says `implements Struct`.
     #[test]
     fn a_struct_class_is_an_ordinary_class_and_a_typed_field_has_an_initialiser() {
         let named = "export class Named implements Struct {
@@ -703,10 +681,14 @@ console.log(new Bare().x);
 ");
         files.pop();
         files.push(("/bad.ts", bad));
-        let (out, _) = checked(&files);
-        let e = out.error.expect("the check fails the build");
-        assert!(e.lines().any(|l| l.starts_with("/bad.ts:2:3: the field `x` is declared f64: a typed field has an initialiser")), "{e}");
-        assert_eq!(e.lines().count(), 1, "{e}");
+        for bad in [bad.to_string(), bad.replace("class Bare {", "class Bare implements Struct {")] {
+            files.pop();
+            files.push(("/bad.ts", Box::leak(bad.into_boxed_str())));
+            let (out, _) = checked(&files);
+            let e = out.error.expect("the check fails the build");
+            assert!(e.lines().any(|l| l.starts_with("/bad.ts:2:3: the field `x` is declared f64: a typed field has an initialiser")), "{e}");
+            assert_eq!(e.lines().count(), 1, "{e}");
+        }
     }
 
     /// A matrix class of the SDK's kind: its field `f64[]`, its typed code behind the gates it
@@ -761,7 +743,7 @@ console.log(sum(zeros, 3), sum(m.m, 4), JSON.stringify(m.m), Array.from(img).joi
         assert_eq!(out.code, plain);
     }
 
-    /// What the engine infers reaches it with nothing of chisel's: a struct class's methods declare
+    /// What the engine infers reaches it with nothing of chisel's: a typed class's methods declare
     /// their parameters and results (`f64`), which the check takes (a method's typed parameters
     /// are gates at its entry), and the locals in them and in the app declare nothing; the engine
     /// types them from the declarations (`inferred`, the converting reads of the fields and the
@@ -769,7 +751,7 @@ console.log(sum(zeros, 3), sum(m.m, 4), JSON.stringify(m.m), Array.from(img).joi
     #[test]
     fn declarations_alone_type_the_code_inside() {
         let vec = "import type { f64, Struct } from \"./typed\";\n\
-export class V implements Struct {\n  x: f64;\n  y: f64;\n\
+export class V implements Struct {\n  x: f64 = 0;\n  y: f64 = 0;\n\
   constructor(x = 0, y = 0) { this.x = x; this.y = y; }\n\
   scaled(k: f64): V { const x = this.x * k, y = this.y * k; return new V(x, y); }\n\
   dot(o: V): f64 { return this.x * o.x + this.y * o.y; }\n}\n";

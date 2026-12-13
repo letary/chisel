@@ -139,13 +139,14 @@ console.log(spread([new P(1, 1), new P(2, 0.5)], new P(0.5, 2)), new Holder().sh
     assert!(b.used.hints >= 3 && b.used.field_reads >= 4, "{:?}", b.used);
 }
 
-/// The same class saying `implements Struct` with its fields assigned in its constructor (as the
-/// SDK's `Vec3` is): still the engine's deprecated struct entries, and inlined as before.
+/// The same class saying `implements Struct`, its fields initialised and assigned in its
+/// constructor (as the SDK's `Vec3` is): a typed class like any other, inlined, its fields its
+/// `field_types`; the engine is told nothing of the marker.
 #[test]
 fn a_struct_class_is_a_typed_class() {
     let main = "class P implements Struct {
-  x: f64
-  y: f64
+  x: f64 = 0
+  y: f64 = 0
   constructor(x: number, y: number) { this.x = x; this.y = y }
   dot(o: P): f64 { return this.x * o.x + this.y * o.y }
 }
@@ -154,9 +155,7 @@ console.log(f(new P(3, 4), 2))
 ";
     let b = same(main, "14\n");
     assert!(!b.code.contains(".dot("), "{}", b.code);
-    assert_eq!((b.types.typed.len(), b.types.structs.len()), (1, 1));
-    assert!(b.types.field_types.is_empty());
-    assert_eq!(b.used.structs, 1, "{:?}", b.used);
+    assert_eq!((b.types.typed.len(), b.types.structs.len(), b.types.field_types.len()), (1, 1, 1));
     assert!(b.used.dropped.is_empty(), "{:?}", b.used.dropped);
 }
 
@@ -258,10 +257,9 @@ fn the_strict_rule_keeps_the_call_for_an_untyped_reference() {
     let _ = std::fs::remove_file(js);
 }
 
-/// What a typed class gets is what the same class gets saying `implements Struct` (the engine's
-/// deprecated struct entries): the same text, and the same bytecode file, byte for byte (a class
-/// listed in `structs` is compiled as one with its typed fields, `field_types` and the class hints
-/// are the same predictions).
+/// What a typed class gets is what the same class gets saying `implements Struct` (a marker for
+/// the owned values alone, no field here holds one): the same text, and the same bytecode file,
+/// byte for byte.
 #[test]
 fn a_typed_class_compiles_as_the_struct_class_it_was() {
     let class = |marker: &str| {

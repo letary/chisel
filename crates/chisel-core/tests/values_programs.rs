@@ -16,7 +16,7 @@ pub const SHOW: &str = "const show = (...a: unknown[]) => console.log(a.map((x) 
 /// fields in order (`Ray`), one whose does not (`Plane`, a copy made without its constructor).
 #[allow(dead_code)]
 pub const SHAPES: &str = "class Ray implements Struct {\n  origin: Vec3\n  dir: Vec3\n  constructor(origin: Vec3Like, dir: Vec3Like) { this.origin = new Vec3(origin); this.dir = new Vec3(dir) }\n  at(t: number): Vec3 { return this.origin.scaleAndAdd(this.dir, t) }\n  shift(d: number) { this.origin.x += d }\n}\n\
-class Plane implements Struct {\n  normal: Vec3\n  d: f64\n  constructor(normal: Vec3Like, point: Vec3Like) { this.normal = new Vec3(normal).normalize(); this.d = this.normal.dot(point) }\n  hit(r: Ray): number { return (this.d - this.normal.dot(r.origin)) / this.normal.dot(r.dir) }\n}\n";
+class Plane implements Struct {\n  normal: Vec3\n  d: f64 = 0\n  constructor(normal: Vec3Like, point: Vec3Like) { this.normal = new Vec3(normal).normalize(); this.d = this.normal.dot(point) }\n  hit(r: Ray): number { return (this.d - this.normal.dot(r.origin)) / this.normal.dot(r.dir) }\n}\n";
 
 #[allow(dead_code)]
 pub const PROGRAMS: &[(&str, &str, Want)] = &[

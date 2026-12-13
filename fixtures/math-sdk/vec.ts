@@ -11,8 +11,9 @@
 // input go through the `cx/cy/cz` helpers below, which work uniformly on a wrapper (`.x`) or an
 // array-like (`[0]`), so callers can always pass `[0, 1, 0]` where a vector is expected.
 //
-// Both are struct classes (math/typed.ts): `f64` fields, one shape for life on the tsundere engine,
-// whose field reads in the methods below (and `cx(v)` on a vector) are unchecked numbers there.
+// Both are value types (math/typed.ts): `f64` fields, whose reads in the methods below (and `cx(v)`
+// on a vector) are unchecked numbers on the tsundere engine, and a field declared with one holds
+// a value its object owns.
 
 import type { f64, Struct } from "./typed"
 
@@ -33,8 +34,8 @@ const approx = (a: number, b: number, eps: number): boolean => Math.abs(a - b) <
 // ---------------------------------------------------------------------------------------------------
 
 export class Vec2 implements Struct {
-  x: f64
-  y: f64
+  x: f64 = 0
+  y: f64 = 0
 
   constructor(x: number | Vec2Like = 0, y = 0) {
     if (typeof x === "number") { this.x = x; this.y = y }
@@ -116,9 +117,9 @@ export class Vec2 implements Struct {
 // ---------------------------------------------------------------------------------------------------
 
 export class Vec3 implements Struct {
-  x: f64
-  y: f64
-  z: f64
+  x: f64 = 0
+  y: f64 = 0
+  z: f64 = 0
 
   constructor(x: number | Vec3Like = 0, y = 0, z = 0) {
     if (typeof x === "number") { this.x = x; this.y = y; this.z = z }
