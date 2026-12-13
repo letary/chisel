@@ -1,6 +1,8 @@
 # The request and the answer
 
-The `chisel` binary reads one JSON request on stdin and writes one JSON answer on stdout:
+The `chisel` binary reads one JSON request on stdin and writes one JSON answer on stdout. From
+Node, `compile(request)` of the npm package sends it and gives the answer
+([the README](../README.md#use)); from the command line:
 
 ```sh
 echo '{"files":{"/main.ts":"..."},"entry":"/main.ts","inject":["/inject.ts"],"minify":true}' | chisel
@@ -37,7 +39,7 @@ and 2 for a bad invocation or a request it cannot read.
 | `names` | none | Name tables and key gates. [Below](#names). |
 | `number_hints` | `false` | `number` declarations as hints for the engine. [Below](#number_hints). |
 | `scan` | `false` | No bundle: each module's imports. [Below](#scan). |
-| `bytecode` | none | The bundle's bytecode file too. [Below](#bytecode). |
+| `bytecode` | `false` | The bundle's bytecode file too. [Below](#bytecode). |
 
 ### Modules in `files`
 
@@ -188,17 +190,16 @@ field; the scan does not fail.
 ### `bytecode`
 
 ```json
-{ "files": { … }, "entry": "/main.ts", "bytecode": "app.js" }
+{ "files": { … }, "entry": "/main.ts", "bytecode": true }
 ```
 ```json
 { "code": "...", "diagnostics": [], "bytecode": "<the file, base64>" }
 ```
 
 The binary built with the back end, `crates/chisel-tsundere` (the one npm ships), also compiles the
-bundle to a [tsundere](https://github.com/letary/tsundere) bytecode file. The value is the name the
-file records as its source. Code the back end cannot compile is a diagnostic (`bytecode: <why>`)
-and no file; the bundle is good either way. A binary without the back end ignores the field, and
-the client tells by the answer. The file itself: [crates/chisel-tsundere](../crates/chisel-tsundere/README.md).
+bundle to a [tsundere](https://github.com/letary/tsundere) bytecode file. Code the back end cannot
+compile is a diagnostic (`bytecode: <why>`) and no file; the bundle is good either way. A binary
+without the back end ignores the field, and the client tells by the answer. The file itself: [crates/chisel-tsundere](../crates/chisel-tsundere/README.md).
 
 ## The answer
 

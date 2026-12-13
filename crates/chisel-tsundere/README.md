@@ -26,14 +26,13 @@ let out = chisel_core::bundle(input, Hooks {
 again; a host loads the file with `tsun_eval`, which verifies it.
 
 ```
-stdin : { "files": { … }, "entry": "/main.ts", …, "bytecode": "app.js" }
+stdin : { "files": { … }, "entry": "/main.ts", …, "bytecode": true }
 stdout: { "code": "<the bundle>", "diagnostics": [], "bytecode": "<the file, base64>" }
 ```
 
-`"bytecode"` asks for the file (its value names the bundle). A `chisel` built without the back
-end ignores the field and answers with the bundle alone. Code the engine cannot compile gives
-the bundle, no file, and a diagnostic that starts with `bytecode:` (`/src/player.ts:4:3: …`, the
-place in the module).
+`"bytecode": true` asks for the file. A `chisel` built without the back end ignores the field and
+answers with the bundle alone. Code the engine cannot compile gives the bundle, no file, and a
+diagnostic that starts with `bytecode:` (`/src/player.ts:4:3: …`, the place in the module).
 
 ## What is chisel's and what is the engine's
 

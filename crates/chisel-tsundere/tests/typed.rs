@@ -235,7 +235,7 @@ fn the_strict_rule_keeps_the_call_for_an_untyped_reference() {
         "inject": ["/prelude.ts"],
         "minify": true,
         "fuse": true,
-        "bytecode": "app.js",
+        "bytecode": true,
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
         .env("CHISEL_INLINE_STRICT", "1")

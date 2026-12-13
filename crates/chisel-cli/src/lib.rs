@@ -9,10 +9,9 @@
 //!   stdin : { "files": { … }, "scan": true }
 //!   stdout: { "code": "", "scan": { "/main.ts": { "imports": ["/util.ts"], "hasExports": false } } }
 //! Bytecode (with a bundle — the bundle compiled to a tsundere bytecode file as well):
-//!   stdin : { "files": { … }, "entry": "/main.ts", …, "bytecode": "app.js" }
+//!   stdin : { "files": { … }, "entry": "/main.ts", …, "bytecode": true }
 //!   stdout: { "code": "...", "diagnostics": [], "bytecode": "<the file, base64>" }
-//!   The value names the bundle (a string, as an older chisel took it for the file's source); the
-//!   back end compiles the bundle's tree, the one `code` is printed from (`chisel_core::Tree`),
+//!   The back end compiles the bundle's tree, the one `code` is printed from (`chisel_core::Tree`),
 //!   and the file's positions are the modules' (an error's stack reads
 //!   `at Player.update (/src/player.ts:42:7)`). Only a chisel built with the back end answers with
 //!   the file (crates/chisel-tsundere); another ignores the field, as a chisel that predates it
@@ -104,11 +103,11 @@ pub fn run(back_end: Option<BackEnd>) -> ! {
         Ok(v) => v,
         Err(e) => bad(format!("invalid input json: {e}")),
     };
-    // Whether the caller asks for the file (the value names the bundle).
+    // Whether the caller asks for the file.
     let asked = match request.get_mut("bytecode").map(serde_json::Value::take) {
         None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::String(_)) => true,
-        Some(_) => bad("invalid input json: `bytecode` is the name of the bundle".into()),
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => bad("invalid input json: `bytecode` is true or false".into()),
     };
     // The imports the caller resolved itself.
     let resolved: Option<Resolutions> = match request.get_mut("resolved").map(serde_json::Value::take) {

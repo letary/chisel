@@ -62,29 +62,26 @@ npm installs the prebuilt binary for your platform: macOS, Linux or Windows, x64
 
 ## Use
 
-chisel is a command-line binary: it reads a JSON request on stdin and writes the bundle as JSON on
-stdout. From Node:
-
 ```js
-const { spawnSync } = require("node:child_process")
-const { binaryPath } = require("@letary/chisel")
+import { compile } from "@letary/chisel"
 
-const request = {
+const { code, error } = await compile({
   files: {
     "/main.ts": `import { greet } from "./greet"\ngreet("world")`,
     "/greet.ts": `export function greet(name: string) { console.log("hello, " + name) }`,
   },
   entry: "/main.ts",
   minify: true,
-}
-
-const out = spawnSync(binaryPath(), [], { input: JSON.stringify(request), encoding: "utf8" })
-const { code, error } = JSON.parse(out.stdout)
+})
 // code: 'console.log("hello, world");'
 ```
 
-`code` is the bundle, and `error` is set when the build fails. Every option of the request and every
-field of the answer: [docs/contract.md](docs/contract.md).
+`code` is the bundle, and `error` is set when the build fails. `compile` rejects only when chisel
+gives no answer: no binary, a request it cannot read, a crash. The package's types list every field
+of the request and of the answer; what each does: [docs/contract.md](docs/contract.md).
+
+chisel itself is a binary that reads the request as JSON on stdin and writes the answer on stdout:
+`npx chisel < request.json` runs it from the command line.
 
 ## Build from source
 

@@ -39,6 +39,12 @@ Every file is a module of one test program, `all.rs`: `cargo test inline::` runs
 | `places.rs` | Every message of a build names its place. |
 | `scan.rs` | Scan mode. |
 
+## chisel-cli (`crates/chisel-cli/tests`)
+
+| file | what it covers |
+|---|---|
+| `npm.rs` | The npm package: the fields its types declare are the ones the binary reads and writes, and `compile()` runs the binary. |
+
 ## chisel-tsundere (`crates/chisel-tsundere/tests`)
 
 | file | what it covers |

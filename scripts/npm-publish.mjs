@@ -5,8 +5,9 @@
 //   node scripts/npm-publish.mjs main <version>
 //
 // `platform` builds a one-binary `@letary/chisel-<platform>` package (with os/cpu filters) and
-// publishes it. `main` publishes `@letary/chisel` (the resolver) with optionalDependencies on every
-// platform package at the same version. `npm publish` reads NODE_AUTH_TOKEN from the environment.
+// publishes it. `main` publishes `@letary/chisel` (the resolver, `compile`, the types and `bin`) with
+// optionalDependencies on every platform package at the same version. `npm publish` reads
+// NODE_AUTH_TOKEN from the environment.
 
 import { mkdtempSync, copyFileSync, writeFileSync, readFileSync, chmodSync } from "node:fs"
 import { join, dirname } from "node:path"
@@ -73,7 +74,7 @@ if (mode === "platform") {
   const [ version ] = rest
   const src = join(__dirname, "..", "npm", "chisel")
   const dir = mkdtempSync(join(tmpdir(), "chisel-npm-"))
-  for (const f of [ "index.js", "README.md" ]) copyFileSync(join(src, f), join(dir, f))
+  for (const f of [ "index.js", "index.d.ts", "bin.js", "README.md" ]) copyFileSync(join(src, f), join(dir, f))
   const pkg = JSON.parse(readFileSync(join(src, "package.json"), "utf8"))
   pkg.version = version
   pkg.optionalDependencies = Object.fromEntries(
