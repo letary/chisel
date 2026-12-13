@@ -17,8 +17,8 @@
 //! Phase B — **member-aware reachability.** Each class splits into a *core* unit (constructor +
 //! instance fields + static fields + superclass), one unit per *static method*, and one per
 //! *instance method*. Statics are pulled by `Class.name`; instance methods are pulled by *name
-//! presence* — a `.name(...)` access anywhere in reachable code (a computed `obj[x]` access keeps
-//! all instance methods, conservatively). Two more things count as naming a member: a destructuring
+//! presence* — a `.name(...)` access anywhere in reachable code (a computed call `obj[x](...)` keeps
+//! all instance methods, conservatively; a computed read cannot dispatch one). Two more things count as naming a member: a destructuring
 //! key (`const { velocity } = body` reads the getter) and an object-literal key that matches an
 //! instance *setter* somewhere (`Object.assign(inst, { friction })` / `node.aspect(Physics,
 //! { friction })` write through it — without this the accessor pair vanished and the write became
@@ -314,7 +314,7 @@ enum Edge {
     Escape(Key),          // bare class ref (value / extends / instanceof / computed) — pulls core + all statics
     Static(Key, Atom),    // `C.name` — a static member
     Instance(Atom),       // `obj.name` on a non-class object — marks the instance-method name live
-    AllInstance,          // `obj[expr]` — dynamic access keeps all instance methods
+    AllInstance,          // `obj[expr](...)` — a dynamic call keeps all instance methods
     ObjMember(Key, Atom), // `X.name` on an object facade — that property
     ObjEscape(Key),       // any other use of a facade (bare value, computed / unknown member, `new`) — whole
     Str(Atom),            // a string that names a member of a name table

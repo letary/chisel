@@ -32,7 +32,7 @@ fn the_modules_of_a_bundle_in_its_order() {
     assert!(out.error.is_none(), "{:?}", out.error);
     assert!(!out.code.contains("never") && !out.code.contains("VERSION"), "{}", out.code);
     // (A module imported for its side effects alone, which no module reads, may come after its
-    // importer: README, "Module order".)
+    // importer: docs/how-it-works.md, "Module order".)
     assert_eq!(paths(&out), ["/sdk.ts", "/data.json", "/util.ts", "/main.ts", "/unused.ts"]);
     assert_eq!(out.modules[1], BundledModule { path: "/data.json".into(), json: true });
     assert!(out.modules.iter().filter(|m| m.json).count() == 1);

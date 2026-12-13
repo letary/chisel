@@ -97,7 +97,7 @@ console.log(Object.keys(hub.keys).length, all.label)\n",
 /// A cycle through namespaces: each module's namespace object exists before either module runs
 /// (ES: from the linking), so a module may hold the other's before it has run, and read it later.
 /// (Which of the two runs first is chisel's module order, which a cycle may make other than ES's:
-/// the README's "Module order".)
+/// docs/how-it-works.md, "Module order".)
 #[test]
 fn circular_imports_through_namespaces() {
     same_as_node(&[

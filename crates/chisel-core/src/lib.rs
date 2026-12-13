@@ -81,8 +81,9 @@ pub struct Input {
     #[serde(default = "on")]
     pub values: bool,
     /// Asset path → URL map. `import x from './hero.png'` and `asset('./hero.png')` are resolved to
-    /// the mapped URL (a compile-time string), mirroring the production loader. Unmapped paths fall
-    /// back to the path itself (fine for local testing; the backend supplies real URLs).
+    /// the mapped URL (a compile-time string), mirroring the production loader. An unmapped path is
+    /// the path itself for the macro, and an error (`asset not found`) for an import of a path
+    /// `files` does not have.
     #[serde(default)]
     pub assets: HashMap<String, String>,
     /// Compile-time global substitutions (esbuild `define:` semantics). A free identifier matching a

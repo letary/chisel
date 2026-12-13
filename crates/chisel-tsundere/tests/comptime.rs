@@ -131,7 +131,7 @@ console.log(f(), RED);\n"
 }
 
 /// A value a `comptime` call folds to is a literal where a host member the table marks `args` is
-/// called (chisel's README, "Constant arguments"): one of its constants. Not folded (no
+/// called (chisel's docs/host-imports.md, "Constant arguments"): one of its constants. Not folded (no
 /// evaluation), the argument is a call, no constant.
 #[test]
 fn a_folded_value_is_a_constant_argument_of_a_marked_host_member() {

@@ -48,7 +48,7 @@
 //!             "diagnostics": ["/main.ts:2:1: host: unknown member: \"fromPlugin\" of `_creator` (the bridge \"gl\") is not in the host's table: it is read on the global at run time, not imported"],
 //!             "warnings": [{ "path": "/main.ts", "line": 2, "col": 1, "message": "host: unknown member: …", "kind": "host-unknown-member" }] }
 //! A member marked `"args": true` has its calls' constant arguments reported (`host.rs`'s `args`,
-//! the README's "Constant arguments"): the distinct lists, in order, of the calls whose every
+//! docs/host-imports.md, "Constant arguments"): the distinct lists, in order, of the calls whose every
 //! argument is a literal (a string, a template with no substitution, a number or its negation, a
 //! boolean, `null`) in what ships, and `dynamic` when the list may not be all (a call of anything
 //! else or a spread, a use that is no call, the bridge's global taken as a value):

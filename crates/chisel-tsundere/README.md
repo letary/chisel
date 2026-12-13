@@ -90,8 +90,8 @@ as the script's top level, which is what the tree is, so one file serves either 
 
 ## Host imports
 
-A bundle with host imports (`import { setPosition } from "host:gl"`, chisel's README, "Host
-imports") has their declarations at the tree's top, and `Tree::host` says what each import is (its
+A bundle with host imports (`import { setPosition } from "host:gl"`, chisel's
+[host imports](../../docs/host-imports.md)) has their declarations at the tree's top, and `Tree::host` says what each import is (its
 bridge and member, its level and the bridge's minimum, whether it may be missing, its signature).
 The engine compiles the declarations as they are to its import table, which the file carries (the
 engine's docs/host-imports.md): `bytecode_with` hands it what the request's table says of each
@@ -260,7 +260,7 @@ its `target` (its callee's real name and place) or why it has none (`untargeted`
 
 ## Compile-time evaluation
 
-The calls an app or the SDK marks `comptime` (chisel's README, "Compile-time evaluation") are
+The calls an app or the SDK marks `comptime` (chisel's [compile-time evaluation](../../docs/comptime.md)) are
 evaluated here, on every bundle, asked for the file or not: chisel builds the program
 (`chisel_core::comptime::Sandbox`) and hands it to `comptime::evaluate` (`Hooks::comptime`), which
 compiles it once from its tree (a stack names the modules' files and lines), runs it in a fresh

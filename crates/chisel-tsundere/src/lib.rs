@@ -31,8 +31,8 @@
 //! the engine compiles such a wrapper's body as the script's top level (its `wrapper.rs`), which
 //! is what the tree is. One file serves both formats.
 //!
-//! A bundle's host imports (`import { setPosition } from "host:gl"`, chisel's README, "Host
-//! imports") stay in the tree as chisel hoisted them, and the engine compiles them to its import
+//! A bundle's host imports (`import { setPosition } from "host:gl"`, chisel's
+//! docs/host-imports.md) stay in the tree as chisel hoisted them, and the engine compiles them to its import
 //! table, which the file carries and a host links at load: [`host_imports`] says what the request's
 //! table says of each one the bundle keeps (its signature where the table gives one, whether a
 //! host may lack it, each bridge's minimum level), in the engine's terms.

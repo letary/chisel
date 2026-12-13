@@ -1,4 +1,4 @@
-//! A bundle's host imports in the bytecode file (chisel's README, "Host imports"; the engine's
+//! A bundle's host imports in the bytecode file (chisel's docs/host-imports.md; the engine's
 //! docs/host-imports.md): the tree keeps their declarations, the request's table says what each
 //! one is, and the file carries the engine's import table, which a host links at load. The table
 //! lists what the bundle keeps, each import optional unless every host the build targets has it,
