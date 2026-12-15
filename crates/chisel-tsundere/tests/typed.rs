@@ -159,6 +159,51 @@ console.log(f(new P(3, 4), 2))
     assert!(b.used.dropped.is_empty(), "{:?}", b.used.dropped);
 }
 
+/// An ordinary class that owns a value (`class Ship { pos: V }`, as an app writes it: the marker is
+/// `V`'s alone) hands the engine its flat fields as typed fields, beside the number fields it
+/// declares; a subclass its own; a field that stays a reference (`far`) none.
+#[test]
+fn an_ordinary_owners_flat_fields_are_typed() {
+    let main = "class V implements Struct {
+  x: f64 = 0
+  y: f64 = 0
+  constructor(x: number = 0, y: number = 0) { this.x = x; this.y = y }
+  add(o: V): V { return new V(this.x + o.x, this.y + o.y) }
+}
+class Ship {
+  pos: V
+  vel = new V(1, 2)
+  far: V | null = null
+  name = \"s\"
+  mass: f64 = 2
+  constructor(pos: V) { this.pos = pos }
+}
+class Tug extends Ship { pull: V = new V(0.5, 0.25) }
+function step(ships: Ship[]) { for (let i = 0; i < ships.length; i++) { const s = ships[i]; s.pos = s.pos.add(s.vel) } }
+const tug = new Tug(new V(10, 20))
+const ships: Ship[] = [new Ship(new V(3, 4)), tug]
+step(ships)
+step(ships)
+tug.pos = tug.pos.add(tug.pull)
+console.log(ships.map((s) => s.pos.x + \",\" + s.pos.y + \",\" + s.mass).join(\" \"))
+";
+    let b = same(main, "5,8,2 12.5,24.25,2\n");
+    let mut fields: Vec<Vec<&str>> = b
+        .types
+        .field_types
+        .values()
+        .map(|fs| {
+            assert!(fs.iter().all(|(_, t)| *t == chisel_core::types::NumType::F64));
+            let mut names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort();
+            names
+        })
+        .collect();
+    fields.sort();
+    assert_eq!(fields, [vec!["mass", "pos$x", "pos$y", "vel$x", "vel$y"], vec!["pull$x", "pull$y"], vec!["x", "y"]]);
+    assert!(b.used.dropped.is_empty(), "{:?}", b.used.dropped);
+}
+
 const P: &str = "class P {
   x: f64 = 0
   constructor(x: number) { this.x = x }

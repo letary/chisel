@@ -52,11 +52,11 @@ others. A nested value flattens recursively: `seg.ray.origin.x` is `seg.ray$orig
 a `Segment` is six numbers. The names survive the minifier (it does not rename properties) and the
 tree-shaking (a class's fields are its core).
 
-For the engine ([crates/chisel-tsundere](../crates/chisel-tsundere/README.md)) a value type that owns
-values is its flat fields, each a typed field (`field_types`) in the table it is handed: a `Ray` is
-one object of six doubles. An ordinary owner's flat fields are numbers to the inliner
-(`Declared::number_fields`); the engine's table has no kind for them, and the owned field is no
-field hint any more.
+For the engine ([crates/chisel-tsundere](../crates/chisel-tsundere/README.md)) an owner's flat fields
+are typed fields (`field_types`) in the table it is handed, beside the number fields the class
+declares: a `Ray` is one object of six doubles, and a `Ship` with a `pos: Vec3` (an ordinary class,
+which says nothing itself) holds three. The owned field is no field hint any more. An ordinary
+owner's flat fields are numbers to the inliner too (`Declared::number_fields`).
 
 ### Accessors
 

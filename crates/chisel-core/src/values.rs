@@ -3249,6 +3249,18 @@ pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<So
             graph.types.typed.insert(t.pos, t.leaves.iter().map(|l| (l.suffix.clone(), Some(l.num))).collect());
         }
     }
+    // So is the flat field of any other owner (`class Ship { pos: Vec3 }`): a typed field of the
+    // class that declares the owned one, beside the number fields it has.
+    for (pos, list) in &model.owned {
+        if model.vtypes.contains_key(pos) {
+            continue;
+        }
+        for (f, o) in list {
+            let Own::Gen(v) = o else { continue };
+            let types = graph.types.field_types.entry(*pos).or_default();
+            types.extend(model.vtypes[v].leaves.iter().map(|l| (flat(f, &l.suffix), l.num)));
+        }
+    }
     // The inliner's: the flat fields are numbers (a struct's fields are, by its declarations), of
     // every class that has them, its own or a base's.
     for pos in model.classes.keys() {
