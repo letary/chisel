@@ -34,16 +34,36 @@ The SDK ticks a phase class by class. For each aspect class that declares an upd
 leaves the class's loop beside it:
 
 ```js
-static _tickUpdate = [this.prototype.update, function (items, n, dt, paused) { … }]
+static _tickUpdate = [this.prototype.update, function (items, n, dt) { … }]
 ```
 
 It is the SDK's generic loop with the method's body in place of the call (`this` written as the
 loop's instance, a `return` as the next turn). The SDK uses it while the class's method is the one
 named beside it, so an override, or a prototype changed at run time, ticks through the generic loop.
 
-A body that cannot move (`super`, `arguments`, a `var`, a declaration of a function or a class, more
-than 600 nodes, more than one parameter) is called from the loop, which still meets one class. A
-class the SDK attaches one of (a system) gets no loop.
+A body that cannot move (`arguments`, a `var`, a declaration of a function or a class, more than
+600 nodes, more than one parameter, a `super` that is not the call below) is called from the loop,
+which still meets one class. A class the SDK attaches one of (a system) gets no loop.
+
+**`super.update(dt)`**, as a statement of the method, is the parent's method written in its place
+(the nearest class above that declares it), when that one can move too and names no private
+member; its own `super` call the same, up to four classes:
+
+```js
+up0: { let dt$up0 = dt; /* the parent's body: `this` the loop's instance, a `return` a `break up0` */ }
+```
+
+The loop then says how many classes up it reaches, `[method, loop, 1]`, and the SDK uses it only
+while each of those methods is the one its class's own loop was made from (a prototype patched or
+re-parented at run time: the generic loop, which calls what is there).
+
+**A class that inherits its update method** and has typed fields gets a loop of its own, the same
+code: its instances have another layout than the parent's, and an engine proves a field's guard
+for one layout at a site. Not when the method names a private member (the class cannot hold that
+code).
+
+Both are for an SDK whose vocabulary is schema 6 or newer (it names no `skip`): an older one does
+not read the third element.
 
 ## Measured
 

@@ -186,6 +186,83 @@ show(1)
 }
 
 #[test]
+fn native_whole_value_writes_are_the_owner_s_hook() {
+    // A whole value written as a literal to a native owner's listed prop, as a statement: the
+    // owner's whole-value hook with the numbers where its class is known, the test of the method it
+    // gets for those components where it is seen by name. The other spellings are as written.
+    let main = program(PROGRAMS.iter().find(|p| p.0 == "native owners: whole values written as literals").unwrap().1);
+    let c = code(&main, true, false, false);
+    let has = |s: &str| c.contains(s);
+    assert!(has("b._writeVec(\"position\", 1, 2, 3)"), "an array:\n{c}");
+    assert!(has("b._writeVec(\"position\", x, y, 6)"), "an object literal, in the components' order (each value quiet):\n{c}");
+    assert!(has("b._writeVec(\"position\", 7, 8, x * 2 + 1)"), "`new` of a value type, numbers by their form:\n{c}");
+    // (`get` declares no result: its owner is seen by name, held in a temp.)
+    assert!(has("__chisel_v = get(\"a\"), \"position$xyz\" in __chisel_v ? __chisel_v.position$xyz(val(\"b\", 1), val(\"c\", 2), val(\"d\", 3)) : __chisel_v.position = ["), "the owner, then the components in the source's order:\n{c}");
+    assert!(has("__chisel_v1 = get(\"e\"), \"position$xyz\" in __chisel_v1 ? __chisel_v1.position$xyz(val(\"f\", 1), val(\"g\", 2), val(\"h\", 3)) : __chisel_v1.position = {"), "an object literal in order, any values:\n{c}");
+    assert!(has("get(\"i\").position = {"), "an object literal out of order with a value that is not quiet: as written:\n{c}");
+    assert!(has("const used = b.position = [\n") || has("const used = b.position = [9, 9, 9]"), "the value used: as written:\n{c}");
+    assert!(has("b._writeVec(\"position\", 1, 1, 1), b.writes"), "a comma operand whose value is discarded:\n{c}");
+    assert!(has("i++, b._writeVec(\"position\", i, i, i)") && has("b._writeVec(\"position\", i, 0, 0)"), "a `for` head's update, its body:\n{c}");
+    assert!(has("b.position = [\n    ...arr\n]") || has("b.position = [...arr]"), "a spread: as written:\n{c}");
+    assert!(has("b.position = [\n    1,\n    ,\n    3\n]") || has("b.position = [1, , 3]"), "a hole: as written:\n{c}");
+    assert!(has("b.position = [\n    1,\n    2\n]") || has("b.position = [1, 2]"), "two components for three: as written:\n{c}");
+    assert!(has("\"position$xyz\" in o ? o.position$xyz(10, 20, 30) : o.position = [") && has("\"position$xyz\" in o ? o.position$xyz(1, 2, 3) : o.position = {"), "by name: the method's test:\n{c}");
+    assert!(has("\"position$xy\" in o ? o.position$xy(5, 6) : o.position = ["), "by name, two components: the other owner's method:\n{c}");
+    assert!(has("f._writeVec(\"position\", 1, 2)") && has("f._writeVec(\"position\", 3, 4)"), "a 2D owner:\n{c}");
+    assert!(has("position$xyz(a0, a1, a2) {") && has("this._writeVec(\"position\", a0, a1, a2)") && has("position$xy(a0, a1) {"), "the owners' methods:\n{c}");
+    assert!(has("\"position$xyz\" in nul ? nul.position$xyz(1, 2, 3) : nul.position = ["), "{c}");
+    // Minified, the property names stay.
+    let m = code(&main, true, true, true);
+    assert!(m.contains("._writeVec(\"position\",1,2,3)") && m.contains("position$xyz("), "{m}");
+
+    // A compound operator, a prop no owner lists, a getter that declares no value type (its
+    // components are the vocabulary's four axes): as written.
+    let other = program("class Body {\n  static _comps = [\"position\", \"raw\"]\n  _p: any = [0, 0, 0]\n  other: any = null\n  get position(): Vec3 { return new Vec3() }\n  set position(v: any) { this._p = v }\n  get raw(): number[] { return this._p }\n  set raw(v: any) { this._p = v }\n  _writeComp(_p: string, a: string, v: number) {}\n  _writeVec(_p: string, x: number, y: number, z: number) { this._p = [x, y, z] }\n}\nconst b = new Body()\nb.position ||= [1, 2, 3]\nb.other = [1, 2, 3]\nb.raw = [1, 2, 3]\nb.raw = [1, 2, 3, 4]\nshow(b._p.length)\n");
+    let c = code(&other, true, false, false);
+    assert!(c.contains("b.position ||= ["), "{c}");
+    assert!(c.contains("b.other = ["), "{c}");
+    assert!(c.contains("b.raw = [") && c.contains("b._writeVec(\"raw\", 1, 2, 3, 4)"), "three components for four axes: as written; four: the hook:\n{c}");
+
+    // An owner without the hook, and a manifest without `compWrite.whole` (schema 4): as written.
+    let bare = main.replace("  _writeVec(_p: string, x: number, y: number, z: number) { this._p = [+x, +y, +z]; this.writes++ }\n", "");
+    let c = code(&bare, true, false, false);
+    assert!(!c.contains("b._writeVec(\"position\", 1, 2, 3)") && !c.contains("position$xyz") && c.contains("\"position$xy\" in o"), "{c}");
+    let mut old = input(&main, true, false, false);
+    let v = old.vocab.as_mut().unwrap();
+    v["schema"] = serde_json::json!(4);
+    v["compWrite"].as_object_mut().unwrap().remove("whole");
+    let out = bundle(old);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(!out.code.contains("_writeVec(\"position\", 1, 2, 3)") && !out.code.contains("$xyz"), "{}", out.code);
+}
+
+#[test]
+fn a_generic_base_s_type_parameter_is_the_subclass_s_argument() {
+    // `node: P` declared by a generic base: the argument the subclass's `extends` clause gives
+    // (`Asp<"mover", Body>`), the parameter's default where it gives none, through a generic
+    // subclass that passes its own parameter on (`Sys<K, S = Body> extends Asp<K, S>`): a known
+    // owner. An argument that is no one class (a union) stays by name.
+    let main = program(PROGRAMS.iter().find(|p| p.0 == "native owners through a generic base's type parameter").unwrap().1);
+    let c = code(&main, true, false, false);
+    let body = |name: &str| {
+        let at = c.find(&format!("class {name} ")).unwrap();
+        c[at..at + c[at..].find("\n}").unwrap()].to_string()
+    };
+    let mover = body("Mover");
+    assert!(mover.contains("this.node._writeVec(\"position\", this.x, 0, 1)") && mover.contains("this.node.position$y = 5") && mover.contains("return this.node.position$y"), "the argument:\n{mover}");
+    let def = body("Def");
+    assert!(def.contains("this.node._writeVec(\"position\", 1, 2, 3)") && def.contains("this.node.position$z += 1"), "the default:\n{def}");
+    assert!(body("Two").contains("this.node._writeVec(\"position\", 7, 8, 9)"), "two levels, the default of the middle class:\n{}", body("Two"));
+    assert!(body("Two2").contains("this.node._writeVec(\"position\", 1, 1, 1)"), "two levels, the argument:\n{}", body("Two2"));
+    let loose = body("Loose");
+    assert!(loose.contains("\"position$xyz\" in") && !loose.contains("this.node._writeVec"), "a union: by name:\n{loose}");
+    // An argument the bundle has no class of: by name too.
+    let any = code(&main.replace("class Loose extends Asp<\"loose\", Body | Other>", "class Loose extends Asp<\"loose\", any>"), true, false, false);
+    let at = any.find("class Loose ").unwrap();
+    assert!(any[at..].contains("\"position$xyz\" in"), "{any}");
+}
+
+#[test]
 fn without_the_pass_the_classes_are_as_written() {
     let main = program("class Ship { pos = new Vec3(1, 2, 3) }\nconst s = new Ship()\ns.pos.x = 5\nshow(s.pos.x)\n");
     let c = code(&main, false, false, false);

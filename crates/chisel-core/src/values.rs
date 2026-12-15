@@ -54,6 +54,21 @@
 //!   properties in `static _comps` (the vocabulary's `compWrite.list`, read then stripped) and
 //!   answers a component through its hooks (`_writeComp(prop, axis, v)`, `_readComp(prop, axis)`):
 //!   it gets accessors `position$x` … that call them, so both paths above reach it the same way.
+//!   An owner that declares the whole-value method of a property itself (`position$xyz(x, y, z)`:
+//!   the property, `$`, its components run together) has that called with the numbers, where the
+//!   hook would be called with the property's name first: a body of one property, short enough
+//!   for an engine to write into its caller. Either call stands at the place of the property the
+//!   source wrote, and its function is named the site's target (`Types::targets`).
+//!
+//!   An owner with a whole-value hook too (`_writeVec(prop, x, y, z)`, `compWrite.whole`) has a
+//!   whole value written as a literal, as a statement, passed to it as its numbers:
+//!   `o.position = [a, b, c]` (or `{ x: a, y: b, z: c }`, or `new V(a, b, c)` of a value type whose
+//!   arguments are all numbers by their form or declared types) is `o._writeVec("position", a, b,
+//!   c)` where the owner is known, `"position$xyz" in o ? o.position$xyz(a, b, c) : o.position =
+//!   [a, b, c]` by name (the owner's method of that name calls the hook). The components are
+//!   evaluated in the source's order (an object literal's in another order only where each is
+//!   quiet); a write whose value is used, any other operator, a spread, a hole or another count of
+//!   components is as written.
 //!
 //! The only change of behaviour against the source is the rule itself: a read of an owned field is
 //! a copy. `CHISEL_VALUES_REPORT=<file>` lists every site where that changes what the code does
@@ -186,6 +201,12 @@ fn flat(prefix: &str, suffix: &str) -> String {
     format!("{prefix}${suffix}")
 }
 
+/// The components' names run together: the suffix of a native owner's whole-value method
+/// (`position$xyz`).
+fn joined(comps: &[Atom]) -> String {
+    comps.iter().map(|c| c.as_str()).collect()
+}
+
 // ---- what the modules say ------------------------------------------------------------------------
 
 /// A class of the bundle (a declaration or an expression, at any depth), by where its node starts.
@@ -218,6 +239,8 @@ struct ClassAst {
     has_tojson: bool,
     hook: bool,
     read_hook: bool,
+    /// It declares the whole-value hook (`compWrite.whole`).
+    whole_hook: bool,
     /// `static _comps = ["…"]` (the native owners' list), when well formed.
     comps: Option<Vec<Atom>>,
     /// The instance methods that write their `this` (`set`, `copy`) and the `this.<chain>.m()`
@@ -291,6 +314,9 @@ impl Scan<'_> {
                             }
                             if n.sym == self.vocab.read.as_str() && !self.vocab.read.is_empty() {
                                 a.read_hook = true;
+                            }
+                            if n.sym == self.vocab.whole.as_str() && !self.vocab.whole.is_empty() {
+                                a.whole_hook = true;
                             }
                             let mut w = ThisUse::default();
                             if let Some(b) = &mm.function.body {
@@ -598,6 +624,8 @@ struct NameInfo {
     first: HashSet<String>,
     /// Owned by chisel's flat fields somewhere (else only by native owners).
     generated: bool,
+    /// The components of each native owner of the name that has the whole-value hook.
+    wholes: HashSet<Vec<Atom>>,
 }
 
 struct Model {
@@ -716,6 +744,49 @@ impl Model {
         for _ in 0..32 {
             let Some(cc) = at else { return false };
             if self.classes.get(&cc).is_some_and(|x| x.members.contains(&a)) {
+                return true;
+            }
+            at = self.base(cc);
+        }
+        false
+    }
+
+    /// The method `name` the class resolves to (its own or a base's): where its function starts.
+    /// For an owner's whole-value method of one property that the class declares itself
+    /// (`position$xyz(x, y, z)`): then that is the write, and none is made that passes the
+    /// property's name on to the hook.
+    fn method_fn(&self, c: BytePos, name: &str) -> Option<BytePos> {
+        let name = Atom::from(name);
+        let mut at = Some(c);
+        for _ in 0..32 {
+            let cc = at?;
+            if let Some(f) = self.classes.get(&cc).and_then(|a| a.methods.get(&name)) {
+                return Some(*f);
+            }
+            at = self.base(cc);
+        }
+        None
+    }
+
+    /// The whole-value hook the class resolves to (its own or a base's): where its function starts.
+    fn whole_fn(&self, c: BytePos, name: &str) -> Option<BytePos> {
+        let mut at = Some(c);
+        for _ in 0..32 {
+            let cc = at?;
+            if let Some(f) = self.classes.get(&cc).filter(|a| a.whole_hook).and_then(|a| a.methods.get(&Atom::from(name))) {
+                return Some(*f);
+            }
+            at = self.base(cc);
+        }
+        None
+    }
+
+    /// Whether the class or a base declares the whole-value hook.
+    fn whole_hook(&self, c: BytePos) -> bool {
+        let mut at = Some(c);
+        for _ in 0..32 {
+            let Some(cc) = at else { return false };
+            if self.classes.get(&cc).is_some_and(|a| a.whole_hook) {
                 return true;
             }
             at = self.base(cc);
@@ -1061,6 +1132,9 @@ fn build_model(graph: &mut ModuleGraph, vocab: &CompWrite, ships: &dyn Fn(&Key) 
                     if let Some(c) = comps.first() {
                         info.first.insert(flat(n, c));
                     }
+                    if model.whole_hook(*pos) {
+                        info.wholes.insert(comps.clone());
+                    }
                 }
             }
         }
@@ -1253,6 +1327,10 @@ impl Know<'_> {
         if let Some(c) = self.b.inferred.get(&k) {
             return c.clone();
         }
+        // A local another pass made and declared (an aspect loop's element).
+        if let Some(c) = self.m.declared.instances.get(&k) {
+            return Cls::Known(*c);
+        }
         if let Some(at) = self.b.decl.get(&k) {
             if let Some(c) = self.m.declared.bindings.get(at) {
                 return Cls::Known(*c);
@@ -1296,10 +1374,13 @@ impl Know<'_> {
     /// The type the field `f` of instances of `c` is declared with (searching the bases).
     fn field_type(&self, c: BytePos, f: &str) -> Option<Ty> {
         let mut at = Some(c);
+        let mut chain = Vec::new();
         for _ in 0..32 {
             let cc = at?;
+            chain.push(cc);
             if let Some(t) = self.ty.field(cc, f) {
-                return Some(t);
+                // A type parameter of a generic base: the argument the subclasses give it.
+                return Some(self.ty.instantiate(&chain, t));
             }
             at = self.m.base(cc);
         }
@@ -1590,6 +1671,28 @@ fn makes_function(e: &Expr) -> bool {
     f.0
 }
 
+/// The expressions of a whole value written as a literal, in the source's order: an array's
+/// elements, an object literal's values, `new V(…)`'s arguments ([`Rw::whole_shape`]).
+fn rhs_parts(e: &Expr) -> Vec<Expr> {
+    match unparen(e) {
+        Expr::Array(a) => a.elems.iter().flatten().map(|el| (*el.expr).clone()).collect(),
+        Expr::Object(o) => o
+            .props
+            .iter()
+            .filter_map(|p| match p {
+                PropOrSpread::Prop(p) => match &**p {
+                    Prop::KeyValue(kv) => Some((*kv.value).clone()),
+                    Prop::Shorthand(i) => Some(Expr::Ident(i.clone())),
+                    _ => None,
+                },
+                PropOrSpread::Spread(_) => None,
+            })
+            .collect(),
+        Expr::New(n) => n.args.iter().flatten().map(|a| (*a.expr).clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// An expression that runs no code of the program's and writes nothing (a literal, a binding, a
 /// member read, arithmetic): the arguments that may run after a copy is taken.
 fn quiet(e: &Expr) -> bool {
@@ -1633,6 +1736,11 @@ struct Gen<'g> {
     field_temp: HashMap<usize, Ident>,
     /// The placeholders the snippets name the value types' classes and functions by.
     refs: HashMap<String, Ident>,
+    /// The calls of a native owner's whole-value hook this pass wrote, each at the place of the
+    /// property the source wrote (`o.position = …`: where `position` starts), with the hook's
+    /// function: the targets of those sites for a back end (`Types::targets`), which the pass
+    /// that names targets could not see (it reads the tree before this one writes the call).
+    whole_targets: Vec<(BytePos, BytePos)>,
     /// The flat keys the helpers are given as strings (a native owner's accessor read by one stays).
     keys: HashSet<Atom>,
 }
@@ -1684,6 +1792,7 @@ impl<'g> Gen<'g> {
             lets: HashMap::new(),
             field_temp: HashMap::new(),
             refs: HashMap::new(),
+            whole_targets: Vec::new(),
             keys: HashSet::new(),
         };
         let mut vts: Vec<&VType> = model.vtypes.values().collect();
@@ -2172,6 +2281,244 @@ impl Rw<'_, '_, '_> {
         false
     }
 
+    /// A whole value written to a native owner's prop as a literal, the value of the write not used
+    /// (the caller's: [`Rw::discarded`]): `o.p = [a, b, c]` → `o._writeVec("p", a, b, c)` where the
+    /// owner's class is known and has the hook, `"p$xyz" in o ? o.p$xyz(a, b, c) : o.p = [a, b, c]`
+    /// where it is seen by name (`p$xyz`: the method each owner of `p` with the hook and those
+    /// components gets). Anything else is left to the other rules (false).
+    fn on_whole(&mut self, e: &mut Expr) -> bool {
+        if self.vocab.whole.is_empty() {
+            return false;
+        }
+        let Expr::Assign(a) = &*e else { return false };
+        if a.op != AssignOp::Assign {
+            return false;
+        }
+        let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &a.left else { return false };
+        let Some(hit) = self.k.path(m) else { return false };
+        if hit.past != 0 || hit.leaf || hit.steps.len() != 1 || hit.owner_depth != 1 {
+            return false;
+        }
+        let prop = hit.steps[0].clone();
+        let owner_e = below_m(m, 1);
+        // Where the source names the property: the place of the call written for it.
+        let named = match &m.prop {
+            MemberProp::Ident(i) => i.span,
+            _ => DUMMY_SP,
+        };
+        let mut hook = None;
+        // The property's own whole-value method, where the owner's class declares one.
+        let mut own: Option<(String, BytePos)> = None;
+        // The owner's components and where each comes from in the literal.
+        let (comps, idx) = if hit.known {
+            if !hit.native {
+                return false;
+            }
+            let Cls::Known(c) = self.k.class_of(owner_e) else { return false };
+            let Some(Own::Native { comps, .. }) = self.m.own(c, &prop) else { return false };
+            if !self.m.whole_hook(c) {
+                return false;
+            }
+            let Some(idx) = self.whole_shape(&a.right, comps) else { return false };
+            hook = self.m.whole_fn(c, &self.vocab.whole);
+            let k = flat(&prop, &joined(comps));
+            own = self.m.method_fn(c, &k).map(|f| (k, f));
+            (comps.clone(), idx)
+        } else {
+            // By name: the one set of components among the owners with the hook that the literal
+            // gives (two that it could give would be two tests), and no component of an owner of
+            // the name spelled like the method (`p$xy` an accessor elsewhere).
+            if makes_function(&a.right) {
+                return false;
+            }
+            let info = &self.m.names[&prop];
+            let mut found = None;
+            for comps in &info.wholes {
+                if let Some(idx) = self.whole_shape(&a.right, comps) {
+                    if found.is_some() {
+                        return false;
+                    }
+                    found = Some((comps.clone(), idx));
+                }
+            }
+            let Some(found) = found else { return false };
+            if info.leaves.contains(&vec![Atom::from(joined(&found.0).as_str())]) {
+                return false;
+            }
+            found
+        };
+        let inert = self.k.inert(owner_e);
+        let span = a.span;
+        let Expr::Assign(a) = e else { unreachable!() };
+        let AssignTarget::Simple(SimpleAssignTarget::Member(m)) = &mut a.left else { unreachable!() };
+        let mut owner = take_below_m(m, 1);
+        self.visit_mut_expr(&mut owner);
+        a.right.visit_mut_with(self);
+        let rhs = *a.right.take();
+        let parts = rhs_parts(&rhs);
+        let vals: Vec<Expr> = idx.iter().map(|j| parts[*j].clone()).collect();
+        if let (true, Some((k, f))) = (hit.known, &own) {
+            // The class's own method of this property: the numbers and nothing else (no name
+            // passed, no choice made at run time), at the property's place, its target named.
+            let callee = Expr::Member(MemberExpr { span: DUMMY_SP, obj: paren(owner), prop: MemberProp::Ident(IdentName::new(Atom::from(k.as_str()), named)) });
+            if !named.lo.is_dummy() {
+                self.gen.whole_targets.push((named.lo, *f));
+            }
+            *e = call(callee, vals, span);
+            self.known("native whole-value write");
+            return true;
+        }
+        if hit.known {
+            let mut args = vec![str_lit(&prop)];
+            args.extend(vals);
+            // The hook's name stands where the property's did: a site with a place, so the hook's
+            // function can be named its target (a back end may write a short hook into the caller).
+            let callee = Expr::Member(MemberExpr { span: DUMMY_SP, obj: paren(owner), prop: MemberProp::Ident(IdentName::new(Atom::from(self.vocab.whole.as_str()), named)) });
+            if let Some(f) = hook.filter(|_| !named.lo.is_dummy()) {
+                self.gen.whole_targets.push((named.lo, f));
+            }
+            *e = call(callee, args, span);
+            self.known("native whole-value write");
+            return true;
+        }
+        let k = flat(&prop, &joined(&comps));
+        self.gen.keys.insert(Atom::from(k.as_str()));
+        let mut seq_parts = Vec::new();
+        let o = self.hold(owner, inert, &mut seq_parts);
+        let test = bin(str_lit(&k), BinaryOp::In, o.clone());
+        let cons = call(member(o.clone(), &k, DUMMY_SP), vals, span);
+        let alt = set_member(o, &prop, rhs);
+        seq_parts.push(Expr::Cond(CondExpr { span: DUMMY_SP, test: paren(test), cons: Box::new(cons), alt: paren(alt) }));
+        *e = seq(seq_parts);
+        self.unknown("whole-value write");
+        true
+    }
+
+    /// Where each of `comps` comes from in a whole value written as a literal: the index of its
+    /// expression among the literal's own in the source's order ([`rhs_parts`]). A 3- (2-, …)
+    /// element array with no spread and no hole; an object literal with exactly the components as
+    /// plain properties; `new V(…)` of a value type `V` the constructor of which stores its numbers
+    /// (`Make::Rebuild`), its leaves the components, each argument a number ([`Rw::numeric`]: other
+    /// values take another path through its constructor). Components passed in another order than
+    /// the source's must be quiet.
+    fn whole_shape(&self, rhs: &Expr, comps: &[Atom]) -> Option<Vec<usize>> {
+        let n = comps.len();
+        let idx: Vec<usize> = match unparen(rhs) {
+            Expr::Array(arr) => {
+                if arr.elems.len() != n || !arr.elems.iter().all(|e| matches!(e, Some(ExprOrSpread { spread: None, .. }))) {
+                    return None;
+                }
+                (0..n).collect()
+            }
+            Expr::Object(o) => {
+                if o.props.len() != n {
+                    return None;
+                }
+                let mut idx = vec![usize::MAX; n];
+                for (j, p) in o.props.iter().enumerate() {
+                    let PropOrSpread::Prop(p) = p else { return None };
+                    let name = match &**p {
+                        Prop::Shorthand(i) => i.sym.clone(),
+                        Prop::KeyValue(kv) => match &kv.key {
+                            PropName::Ident(i) => i.sym.clone(),
+                            PropName::Str(s) => Atom::from(s.value.as_str()?),
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    let i = comps.iter().position(|c| *c == name)?;
+                    if idx[i] != usize::MAX {
+                        return None;
+                    }
+                    idx[i] = j;
+                }
+                idx
+            }
+            Expr::New(nw) => {
+                let Expr::Ident(c) = unparen(&nw.callee) else { return None };
+                let t = self.m.vtypes.get(self.m.class_by_key.get(&key(c))?)?;
+                let Make::Rebuild(order) = &t.make else { return None };
+                let args = nw.args.as_deref().unwrap_or(&[]);
+                if args.len() != n || order.len() != n || !args.iter().all(|a| a.spread.is_none() && self.numeric(&a.expr)) {
+                    return None;
+                }
+                let mut idx = vec![usize::MAX; n];
+                for (j, leaf) in order.iter().enumerate() {
+                    let i = comps.iter().position(|c| c.as_str() == t.leaves[*leaf].suffix)?;
+                    idx[i] = j;
+                }
+                if idx.contains(&usize::MAX) {
+                    return None;
+                }
+                idx
+            }
+            _ => return None,
+        };
+        if !idx.windows(2).all(|w| w[0] < w[1]) && !rhs_parts(rhs).iter().all(quiet) {
+            return None;
+        }
+        Some(idx)
+    }
+
+    /// Whether `e` gives a number (or throws), by its form or its declared type: a number literal,
+    /// arithmetic whose operands make it a number, a binding, a field or a getter declared a number,
+    /// a call of a `Math` function (the global).
+    fn numeric(&self, e: &Expr) -> bool {
+        let number = |t: Option<Ty>| {
+            t.is_some_and(|t| {
+                let v = self.k.ty.view(&t);
+                v.num && !v.any && !v.str && !v.nil && !v.other && !v.map && v.classes.is_empty() && v.objects.is_empty() && v.arrays.is_empty() && v.typed.is_empty()
+            })
+        };
+        match unparen(e) {
+            Expr::Lit(Lit::Num(_)) => true,
+            Expr::Unary(u) => match u.op {
+                UnaryOp::Plus => true,
+                UnaryOp::Minus | UnaryOp::Tilde => self.numeric(&u.arg),
+                _ => false,
+            },
+            Expr::Bin(b) => match b.op {
+                BinaryOp::Add => self.numeric(&b.left) && self.numeric(&b.right),
+                BinaryOp::ZeroFillRShift => true,
+                BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::Exp | BinaryOp::BitOr | BinaryOp::BitAnd | BinaryOp::BitXor | BinaryOp::LShift | BinaryOp::RShift => {
+                    self.numeric(&b.left) || self.numeric(&b.right)
+                }
+                _ => false,
+            },
+            Expr::Cond(c) => self.numeric(&c.cons) && self.numeric(&c.alt),
+            Expr::Ident(i) => number(self.k.b.decl.get(&key(i)).and_then(|at| self.k.ty.binding(*at))),
+            Expr::Member(m) => {
+                let MemberProp::Ident(name) = &m.prop else { return false };
+                let Cls::Known(c) = self.k.class_of(&m.obj) else { return false };
+                number(self.k.field_type(c, &name.sym).or_else(|| self.m.method_pos(c, &name.sym, true).and_then(|g| self.k.ty.result(g))))
+            }
+            Expr::Call(c) => {
+                let Callee::Expr(callee) = &c.callee else { return false };
+                let Expr::Member(m) = unparen(callee) else { return false };
+                matches!(unparen(&m.obj), Expr::Ident(g) if g.sym == "Math" && g.ctxt == self.gen.frees[self.module]) && matches!(m.prop, MemberProp::Ident(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// An expression whose value is discarded (an expression statement, a comma operand but the
+    /// last, a `for` head's initialiser or update): a whole-value write there may be a call.
+    fn discarded(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Paren(p) => self.discarded(&mut p.expr),
+            Expr::Seq(s) => {
+                for x in s.exprs.iter_mut() {
+                    self.discarded(x);
+                }
+            }
+            _ => {
+                if !self.on_whole(e) {
+                    self.visit_mut_expr(e);
+                }
+            }
+        }
+    }
+
     /// The test of an owner seen by name: `"pos$x" in o` (a native owner's accessor, chisel's own
     /// field).
     fn has_key(&mut self, o: &Expr, hit: &PathHit) -> Expr {
@@ -2525,6 +2872,13 @@ impl Rw<'_, '_, '_> {
                     let get = if read { format!("return this.{}({:?}, {:?});", self.vocab.read, p.as_str(), cpt.as_str()) } else { format!("return this.{p}.{cpt};") };
                     accessors += &format!("get {p}${cpt}() {{ {get} }} set {p}${cpt}(v) {{ this.{}({:?}, {:?}, v); }} ", self.vocab.hook, p.as_str(), cpt.as_str());
                 }
+                // The whole value by name (`p$xyz(a0, a1, a2)`), where a site names it.
+                let whole = flat(p, &joined(comps));
+                // (Not where the class declares that method itself: it is the write already.)
+                if self.m.whole_hook(pos) && self.gen.keys.contains(&Atom::from(whole.as_str())) && self.m.method_fn(pos, &whole).is_none() {
+                    let params = (0..comps.len()).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", ");
+                    accessors += &format!("{whole}({params}) {{ this.{}({:?}, {params}); }} ", self.vocab.whole, p.as_str());
+                }
                 self.stats.native += 1;
             }
         }
@@ -2624,8 +2978,36 @@ impl VisitMut for Rw<'_, '_, '_> {
         s.visit_mut_children_with(self);
     }
 
+    fn visit_mut_expr_stmt(&mut self, s: &mut ExprStmt) {
+        self.discarded(&mut s.expr);
+    }
+
+    fn visit_mut_for_stmt(&mut self, f: &mut ForStmt) {
+        match &mut f.init {
+            Some(VarDeclOrExpr::Expr(e)) => self.discarded(e),
+            other => other.visit_mut_with(self),
+        }
+        f.test.visit_mut_with(self);
+        if let Some(u) = &mut f.update {
+            self.discarded(u);
+        }
+        f.body.visit_mut_with(self);
+    }
+
     fn visit_mut_expr(&mut self, e: &mut Expr) {
         let done = match e {
+            // The operands but the last: their values are discarded.
+            Expr::Seq(s) => {
+                let last = s.exprs.len().saturating_sub(1);
+                for (i, x) in s.exprs.iter_mut().enumerate() {
+                    if i < last {
+                        self.discarded(x);
+                    } else {
+                        self.visit_mut_expr(x);
+                    }
+                }
+                true
+            }
             Expr::Assign(_) => self.on_assign(e),
             Expr::Update(_) => self.on_update(e),
             Expr::Call(_) => self.on_call(e),
@@ -2850,6 +3232,12 @@ pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<So
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("\n"));
     }
+    // Each whole-value call this pass wrote reaches its owner's hook: a target by the owner's
+    // class, which a subclass that declares the hook again would miss the guard of.
+    for (site, func) in std::mem::take(&mut gen.whole_targets) {
+        graph.types.targets.insert(site, crate::types::Target { func, kind: crate::types::TargetKind::Method, source: crate::types::TargetSource::Class, overridden: false });
+        graph.types.member_sites.insert(site, (true, None));
+    }
     gen.finish(graph, &model);
     // The engine's table: a value type that owns values is its flat fields, each a typed field
     // (`Types::field_types`: the owner defines each with an initialiser); an owned field is no
@@ -2893,8 +3281,8 @@ pub fn run(graph: &mut ModuleGraph, entry: usize, vocab: &CompWrite, cm: &Lrc<So
                 // site, by member presence) or hands one to the helpers.
                 Own::Native { comps, .. } => {
                     out.live.strings.insert(f.clone());
-                    for c in comps {
-                        let k = Atom::from(flat(f, c).as_str());
+                    for k in comps.iter().map(|c| flat(f, c)).chain([flat(f, &joined(comps))]) {
+                        let k = Atom::from(k.as_str());
                         out.live.strings.insert(k.clone());
                         out.live.exempt.insert(k);
                     }

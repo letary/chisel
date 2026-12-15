@@ -40,8 +40,10 @@ use serde::Deserialize;
 /// The manifest schema this chisel implements. Schema 2 added `types` (the struct marker among
 /// them); schema 3 added `comptime` (`comptime.rs`), `types.shared` and `compWrite.read` (the
 /// owned values, `values.rs`), and dropped `fusion.vec3`, `fusion.curve` and `compWrite.write` /
-/// `op`; schema 4 added `aspects` (`aspects.rs`).
-pub const SCHEMA: u64 = 4;
+/// `op`; schema 4 added `aspects` (`aspects.rs`); schema 5 added `compWrite.whole` (a native owner's
+/// whole-value writes, `values.rs`); schema 6 made `aspects.skip` optional (an SDK that skips a paused
+/// class's batch itself names none, and its loops take no `paused`).
+pub const SCHEMA: u64 = 6;
 
 /// The oldest manifest schema this chisel reads: its fields are all this chisel's.
 pub const MIN_SCHEMA: u64 = 3;
@@ -239,6 +241,11 @@ pub struct CompWrite {
     /// The owner's instance hook that reads one (`_readComp(prop, axis)`), if it has one: without
     /// it a component is read through the property's getter.
     pub read: String,
+    /// (Schema 5) The owner's instance hook that writes a whole routed prop from its components, in
+    /// their order (`_writeVec(prop, x, y, z)`), if it has one: `o.velocity = [a, b, c]` (or
+    /// `{ x: a, … }`, `new Vec3(a, b, c)`) as a statement is then a call of it, no value made.
+    /// Without it, or empty, a whole value is written through the setter as the source says.
+    pub whole: String,
     /// The owner's static list of routed props (`static _comps = ["velocity"]`), stripped once read.
     pub list: String,
     /// The components of a routed prop whose getter declares no struct class as its result.
@@ -248,7 +255,7 @@ pub struct CompWrite {
 impl Default for CompWrite {
     /// No owner: no hook and no list name. The axes are the lowering's, inert without them.
     fn default() -> Self {
-        CompWrite { hook: String::new(), read: String::new(), list: String::new(), axes: strings(&["x", "y", "z", "w"]) }
+        CompWrite { hook: String::new(), read: String::new(), whole: String::new(), list: String::new(), axes: strings(&["x", "y", "z", "w"]) }
     }
 }
 
@@ -328,7 +335,9 @@ pub struct Aspects {
     /// Each update method and the static field its class's loop is left in: `update` →
     /// `_tickUpdate`.
     pub ticks: std::collections::BTreeMap<String, String>,
-    /// The instance field that keeps an aspect ticking in a paused frame: `updateWhilePaused`.
+    /// The instance field that keeps an aspect ticking in a paused frame, of an SDK that asks each
+    /// instance (schemas 4 and 5: `updateWhilePaused`). Empty: the SDK skips a paused class's batch
+    /// itself, and a loop has no `paused` parameter.
     pub skip: String,
 }
 

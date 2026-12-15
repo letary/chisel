@@ -423,6 +423,8 @@ enum Ret {
 #[derive(Clone, Debug)]
 struct Param {
     id: Key,
+    /// Where its name starts: the place its declared number type is kept by (`Types::bindings`).
+    at: BytePos,
     default: Option<Box<Expr>>,
 }
 
@@ -527,6 +529,13 @@ pub struct Registry {
     /// result (a typed function: its call is direct, its body typed code). Written out at a call
     /// they would lose that, so they are inlined only where a struct is concerned.
     typed_fns: HashSet<Key>,
+    /// The parameters declared `f64` / `i32`, by where their names start, and the SDK's gates by
+    /// their kind. A method or a function called as a value converts such a parameter at its
+    /// entry (the engine's gate there); written out at a call, the body takes the argument through
+    /// the gate's call instead ([`Inliner::gated`]), so it computes what the call computed and the
+    /// engine still reads a typed value where the parameter was.
+    num_params: HashMap<BytePos, NumType>,
+    gate_fns: HashMap<NumType, Ident>,
     declared: Declared,
     unresolved: HashSet<SyntaxContext>,
     /// The fields declared `f64[]` (or `i32[]`), by class.
@@ -572,9 +581,9 @@ fn item_decl(item: &ModuleItem) -> Option<&Decl> {
 
 fn param_of(p: &Pat) -> Option<Param> {
     match p {
-        Pat::Ident(b) => Some(Param { id: key(&b.id), default: None }),
+        Pat::Ident(b) => Some(Param { id: key(&b.id), at: b.id.span.lo, default: None }),
         Pat::Assign(a) => match &*a.left {
-            Pat::Ident(b) => Some(Param { id: key(&b.id), default: Some(a.right.clone()) }),
+            Pat::Ident(b) => Some(Param { id: key(&b.id), at: b.id.span.lo, default: Some(a.right.clone()) }),
             _ => None,
         },
         _ => None,
@@ -1067,6 +1076,8 @@ impl Registry {
             fns: HashMap::new(),
             fn_bodies: HashMap::new(),
             typed_fns: HashSet::new(),
+            num_params: graph.types.bindings.clone(),
+            gate_fns: HashMap::new(),
             declared: graph.declared.clone(),
             unresolved: graph.modules.iter().map(|m| m.unresolved_ctxt).collect(),
             dense_fields: graph
@@ -1166,6 +1177,9 @@ impl Registry {
                         let body = function_body(&f.function, &graph.declared, &r.any_class, true);
                         let t = &graph.types;
                         let at = f.function.span.lo;
+                        if let Some(ty) = t.gates.get(&at) {
+                            r.gate_fns.insert(*ty, f.ident.clone());
+                        }
                         if t.gates.contains_key(&at) || t.results.contains_key(&at) || f.function.params.iter().any(|p| matches!(&p.pat, Pat::Ident(b) if t.bindings.contains_key(&b.id.span.lo))) {
                             r.typed_fns.insert(key(&f.ident));
                         }
@@ -4650,8 +4664,11 @@ impl<'r> Inliner<'r, '_> {
             let name = p.id.0.to_string();
             let assigned = body.assigned.contains(&p.id);
             given.push(match (vals.next(), &p.default) {
-                (Some(v), None) if in_place == Some(pi) => Arg::Value(v),
-                (Some(v), None) => Arg::Value(self.param_val(v, assigned, hoist, &mut parts, &name)),
+                (Some(v), None) if in_place == Some(pi) => Arg::Value(self.gated(v, p)),
+                (Some(v), None) => {
+                    let v = self.gated(v, p);
+                    Arg::Value(self.param_val(v, assigned, hoist, &mut parts, &name))
+                }
                 (Some(v), Some(_)) => match self.know().undef(&v) {
                     Some(false) => Arg::Value(self.param_val(v, assigned, hoist, &mut parts, &name)),
                     Some(true) => {
@@ -4989,6 +5006,27 @@ impl<'r> Inliner<'r, '_> {
             return None;
         }
         self.know().test(t)
+    }
+
+    /// The argument `v` of a parameter declared `f64` / `i32`, as the call's entry converted it:
+    /// through the SDK's gate (`f64(v)`, `i32(v)`). A value that is that number already is left
+    /// as it is: a number literal (an int32 one for `i32`), and for `f64` arithmetic that gives a
+    /// number whatever its operands (`- * / %`, unary `-` / `+`).
+    fn gated(&self, v: Expr, p: &Param) -> Expr {
+        let Some(ty) = self.reg.num_params.get(&p.at).copied() else { return v };
+        let Some(gate) = self.reg.gate_fns.get(&ty) else { return v };
+        let number = match unparen(&v) {
+            Expr::Lit(Lit::Num(n)) => ty == NumType::F64 || (n.value.fract() == 0.0 && n.value.abs() < 2147483648.0),
+            Expr::Bin(b) => ty == NumType::F64 && matches!(b.op, BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod),
+            Expr::Unary(u) => ty == NumType::F64 && matches!(u.op, UnaryOp::Minus | UnaryOp::Plus),
+            // A call of the gate itself.
+            Expr::Call(c) => matches!(&c.callee, Callee::Expr(f) if matches!(unparen(f), Expr::Ident(id) if key(id) == key(gate))),
+            _ => false,
+        };
+        if number {
+            return v;
+        }
+        Expr::Call(CallExpr { span: v.span(), ctxt: SyntaxContext::empty(), callee: Callee::Expr(Box::new(Expr::Ident(gate.clone()))), args: vec![ExprOrSpread { spread: None, expr: Box::new(v) }], type_args: None })
     }
 
     fn param_val(&mut self, v: Expr, assigned: bool, hoist: bool, parts: &mut Vec<Expr>, name: &str) -> Expr {

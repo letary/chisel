@@ -1,5 +1,5 @@
 {
-  "schema": 4,
+  "schema": 6,
   "ui": {
     "factories": [
       "UIColumn",
@@ -163,6 +163,7 @@
   "compWrite": {
     "hook": "_writeComp",
     "read": "_readComp",
+    "whole": "_writeVec",
     "list": "_comps",
     "axes": [
       "x",
@@ -199,7 +200,6 @@
       "update": "_tickUpdate",
       "updateBefore": "_tickBefore",
       "updateFixed": "_tickFixed"
-    },
-    "skip": "updateWhilePaused"
+    }
   }
 }

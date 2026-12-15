@@ -181,7 +181,7 @@ fn an_ordinary_class_s_typed_fields_are_its_field_types() {
     let checked = std::cell::RefCell::new(Vec::new());
     let check = |c: &chisel_core::types::Checks| {
         checked.borrow_mut().extend(c.modules.iter().map(|m| m.path.to_string()));
-        Vec::new()
+        chisel_core::types::Report::default()
     };
     let mut seen = None;
     let out = chisel_core::bundle(input(main, false), Hooks { check: Some(&check), tree: Some(&mut |tree: Tree| seen = Some(tree.types.clone())), ..Default::default() });

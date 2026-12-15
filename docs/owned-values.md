@@ -132,6 +132,26 @@ through `_writeComp(prop, axis, v)` and, optionally, `_readComp(prop, axis)` (`c
 the hooks; a dynamic call does not keep one), so both paths above reach it the same way. The
 components are those of the getter's declared value type, else `compWrite.axes`.
 
+An owner may also write a whole value from its numbers, `_writeVec(prop, x, y, z)` (`compWrite.whole`,
+schema 5). A whole value written as a literal, as a statement, is then a call of it, no value made:
+`o.velocity = [a, b, c]`, `{ x: a, y: b, z: c }` (any order; out of order only where each value is
+quiet), or `new V(a, b, c)` of a value type whose arguments are numbers by their form or declared
+types. The owner known, it is `o._writeVec("velocity", a, b, c)`; by name, `"velocity$xyz" in o ?
+o.velocity$xyz(a, b, c) : o.velocity = [a, b, c]` (the method chisel gives each owner of that name
+with the hook and those components). A write whose value is used, another operator, a spread, a hole
+or another count of components is as written.
+
+An owner that declares the whole-value method of a property itself (`position$xyz(x, y, z)`: the
+property, `$`, its components run together) has that called with the numbers, and no method of that
+name is made for it: a body of one property, which an engine can write into its caller where the
+hook, with a property's name to choose by, is too long. Either call stands at the place of the
+property the source wrote, and its function is named the site's target for a back end.
+
+An owner is known through a field a generic base declares with a type parameter, too: `node: P` of
+`class Aspect<K, P = Node>` is a `Node` on `this` in `class Mover extends Aspect<"mover", Node>` (or
+`extends Aspect<"mover">`, the default), through each level whose `extends` passes a parameter on.
+An argument that is no one class (a union, `any`) is not an owner's class.
+
 So `hero.controller.velocity.y = 7`, which as written would write the throwaway copy a getter
 returns, is the same mechanism as the fields chisel lays out. The linker counts a string a site
 gives the hooks as its member's presence, keeps a native owner's component accessors out of what a

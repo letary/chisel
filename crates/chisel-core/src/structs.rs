@@ -109,6 +109,10 @@ struct ClassInfo {
     shared: Vec<(String, Raw, Raw)>,
     /// Where the name of its constructor's first parameter starts (`constructor(x: number | Vec3Like)`).
     ctor_first: Option<BytePos>,
+    /// Its type parameters, each with its default (`class Aspect<K, P = Node>`).
+    params: Vec<(String, Option<Raw>)>,
+    /// The type arguments its `extends` clause gives its base (`extends Aspect<"mover", Node>`).
+    super_args: Vec<Raw>,
 }
 
 /// What one module says of types (see the module comment), collected before they are stripped.
@@ -333,7 +337,9 @@ impl Annotations<'_> {
             },
             _ => None,
         });
-        self.t.classes.push(ClassInfo { pos: c.span.lo, implements, fields, optional, unannotated, shared, ctor_first });
+        let params = c.type_params.iter().flat_map(|d| &d.params).map(|p| (p.name.sym.to_string(), p.default.as_deref().map(|t| raw(t, self.unresolved)))).collect();
+        let super_args = c.super_type_params.iter().flat_map(|a| &a.params).map(|t| raw(t, self.unresolved)).collect();
+        self.t.classes.push(ClassInfo { pos: c.span.lo, implements, fields, optional, unannotated, shared, ctor_first, params, super_args });
     }
 }
 
@@ -770,6 +776,11 @@ pub struct Declared {
     /// itself (`constructor(x: number | Vec3Like = 0, …)`): `new C(v)` takes an instance or what is
     /// like one.
     pub like_ctor: HashSet<BytePos>,
+    /// Locals a pass made, by their identity (no place: a made binding has none, and a place a
+    /// table keys on would be another declaration's), → the class their value is an instance of
+    /// (`aspects.rs`: a loop's element). Read by the owned values (`values.rs`) alone; never handed
+    /// to a back end.
+    pub instances: HashMap<(swc_core::atoms::Atom, SyntaxContext), BytePos>,
 }
 
 impl Resolver<'_> {
@@ -1100,6 +1111,34 @@ impl Typing {
             return Some(Ty(m, inner.clone()));
         }
         c.fields.iter().find(|(n, _)| n == name).map(|(_, t)| Ty(m, t.clone()))
+    }
+
+    /// A member's declared type `t`, declared by the last class of `chain`, as it is on an instance
+    /// of the first (`chain[i]` extends `chain[i + 1]`): a type parameter of the declaring class is
+    /// the argument the subclass's `extends` clause gives it, the parameter's default where the
+    /// clause gives none, through each level where the argument is in turn a parameter of the
+    /// subclass (`System<K, S = Scene> extends Aspect<K, S>`). A parameter no class of the chain
+    /// gives (the first class's own) is what it was: a type that may be anything.
+    pub fn instantiate(&self, chain: &[BytePos], t: Ty) -> Ty {
+        let info = |c: &BytePos| self.fields.get(c).map(|(m, i)| (*m, &self.infos[*m].classes[*i]));
+        let mut at = t.clone();
+        for k in (0..chain.len()).rev() {
+            let Raw::Ref(name, false) = &at.1 else { return at };
+            let Some((m, class)) = info(&chain[k]) else { return t };
+            // A name of the declaring class's module that is one of its parameters.
+            let Some(pi) = class.params.iter().position(|(n, _)| n == name).filter(|_| at.0 == m) else { return at };
+            if k == 0 {
+                return t;
+            }
+            let Some((cm, child)) = info(&chain[k - 1]) else { return t };
+            at = match (child.super_args.get(pi), &class.params[pi].1) {
+                (Some(arg), _) => Ty(cm, arg.clone()),
+                // The default, unless it names another parameter of its class.
+                (None, Some(d)) if !matches!(d, Raw::Ref(n, false) if class.params.iter().any(|(p, _)| p == n)) => return Ty(m, d.clone()),
+                _ => return t,
+            };
+        }
+        at
     }
 
     /// What `t` may be (see [`Members`]).

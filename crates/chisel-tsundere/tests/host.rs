@@ -242,7 +242,8 @@ fn a_host_that_does_not_fit_hears_every_problem_and_nothing_runs() {
 const TYPED_SDK: &str = "export type f64 = number;\nexport type i32 = number;\nexport function f64(x: number): number { return +x; }\nexport function i32(x: number): number { return x | 0; }\n";
 
 /// The check of the modules as written takes the table: a typed host function's result is typed
-/// there as in the file, and a function the table gives no signature is a dynamic value.
+/// there as in the file, and a function the table gives no signature is a dynamic value, which
+/// a typed place converts.
 #[test]
 fn the_check_takes_the_table() {
     let main = "import { scale, count } from \"host:gl\";\nconst k: f64 = scale(2, 1.1);\nlet n: f64 = 0;\nif (count) n = f64(count(1));\n(globalThis as any).r = k + n;\n";
@@ -252,13 +253,12 @@ fn the_check_takes_the_table() {
         chisel_core::bundle(input, Hooks { check: Some(&chisel_tsundere::check), ..Default::default() }).error
     };
     assert_eq!(check(main, table()), None);
-    // `count` declares nothing: its result is dynamic, which the check refuses for an `f64`.
-    let e = check(&main.replace("f64(count(1))", "count(1)"), table()).expect("the check fails the build");
-    assert!(e.starts_with("/main.ts:4:") && e.lines().count() == 1, "{e}");
+    // `count` declares nothing: its result is dynamic, and the `f64` it flows into converts it
+    // with no gate written (`types::imply`): no error.
+    assert_eq!(check(&main.replace("f64(count(1))", "count(1)"), table()), None);
     // And so is `scale`'s, in a table that gives it no signature.
     let mut untyped = table();
     let scale = untyped.bridges.get_mut("gl").unwrap().members.get_mut("scale").unwrap();
     (scale.params, scale.result) = (None, None);
-    let e = check(main, untyped).expect("the check fails the build");
-    assert!(e.starts_with("/main.ts:2:") && e.lines().count() == 1, "{e}");
+    assert_eq!(check(main, untyped), None);
 }

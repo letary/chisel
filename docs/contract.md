@@ -104,7 +104,7 @@ Without a manifest none of those passes keys on any name: a program's own `date`
 | `ui` | The UI factories, their raw builders, the builder methods that keep a chain a node. |
 | `signals` | The signal factories and `.value`. |
 | `fusion` | `date`: its names and the methods the fusion lowers ([fuse.md](fuse.md)). |
-| `compWrite` | The native owners: `hook`, `read`, `list`, `axes` ([owned-values.md](owned-values.md)). |
+| `compWrite` | The native owners: `hook`, `read`, `list`, `axes`; `whole` from schema 5 ([owned-values.md](owned-values.md)). |
 | `assets` | The asset macro. |
 | `types` | `f64` / `i32` and their gates ([how-it-works.md](how-it-works.md)), the value-type marker `Struct`, `Shared`. |
 | `comptime` | The marker function and its emit symbol's name ([comptime.md](comptime.md)). |

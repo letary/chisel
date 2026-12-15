@@ -412,17 +412,23 @@ pub fn targets_report(tree: &Tree, file: &[u8]) -> String {
 
 /// The errors of the declared types in the modules chisel checks before linking, by the engine's
 /// rules (`tsundere_vm::bundler::check_with`), each `<file>:<line>:<column>: <what>` in its module:
-/// what `chisel_core::Hooks::check` calls. A module's host imports are what the request's table
+/// what `chisel_core::Hooks::check` calls, with the conversions the types imply (`types::Implied`). A module's host imports are what the request's table
 /// says of them ([`host_table`]): a typed function's result is typed there as in the file.
-pub fn check(checks: &Checks) -> Vec<String> {
+pub fn check(checks: &Checks) -> types::Report {
     let types = table(checks.types);
     let host = checks.host.map(host_table).unwrap_or_default();
-    let mut errors = Vec::new();
+    let mut report = types::Report::default();
     for m in &checks.modules {
         let imports = m.imports.iter().map(|(name, s)| (name.clone(), signature(s))).collect();
-        errors.extend(engine::check_with(m.module, checks.cm, &types, &imports, &host));
+        let found = engine::check_with(m.module, checks.cm, &types, &imports, &host);
+        report.errors.extend(found.errors);
+        // The gates the module's types imply where it wrote none: chisel writes them in.
+        report.implied.extend(found.implied.into_iter().map(|i| {
+            let ty = if i.ty == engine::NumType::I32 { NumType::I32 } else { NumType::F64 };
+            (m.id, types::Implied { lo: i.lo, hi: i.hi, ty, compound: i.compound })
+        }));
     }
-    errors
+    report
 }
 
 #[cfg(test)]
@@ -548,9 +554,9 @@ mod tests {
         let (out, _) = checked(&files);
         let e = out.error.expect("the check fails the build");
         let lines: Vec<&str> = e.lines().collect();
-        assert_eq!(lines.len(), 2, "{e}");
-        assert!(lines.iter().any(|l| l.starts_with("/half.ts:2:10: the result is f64, but this value is dynamic")), "{e}");
-        assert!(lines.iter().any(|l| l.starts_with("/main.ts:3:11: `twice` has typed parameters or a typed result")), "{e}");
+        // `return x / 2` of an unknown `x` is no error: the result converts it (`types::imply`).
+        assert_eq!(lines.len(), 1, "{e}");
+        assert!(lines[0].starts_with("/main.ts:3:11: `twice` has typed parameters or a typed result"), "{e}");
         // Without the check (a chisel without the back end) the build goes on, and the engine
         // drops what does not hold.
         let (_, used) = build(&files, |tree| engine::bytecode_tree(tree.module, tree.cm, tree.names, &super::table(tree.types), &engine::Options::default()).unwrap().1);

@@ -28,6 +28,12 @@
 //!   does, as parsed and stripped, before linking, with the signatures of their typed imports; a
 //!   back end with the engine checks them by its rules, and an error fails the build at its place
 //!   in the module (`Hooks::check`).
+//! - **The gates nobody wrote** ([`imply`]): a typed place converts what flows into it, so a
+//!   module may say `const x: f64 = o.x` with no `f64(...)`. The check names each such value
+//!   ([`Implied`]) and chisel writes the gate's call around it in the module, before linking:
+//!   `const x = f64(o.x)`; `n += e` on an `i32` whose result is no int32 becomes `n = i32(n + e)`.
+//!   From there on the program is the one with its gates written, for the text of every engine
+//!   and for the tree alike.
 //! - **Typed classes** are `structs.rs`'s: a class with instance fields declared `f64` / `i32`,
 //!   `f64[]` / `i32[]` or with another typed class (`Types::typed`), collected beside these,
 //!   resolved across the modules, and carried in the same table: its number fields as
@@ -38,9 +44,9 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_core::common::sync::Lrc;
-use swc_core::common::{BytePos, SourceMap, SyntaxContext};
+use swc_core::common::{BytePos, SourceMap, Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
-use swc_core::ecma::visit::{Visit, VisitWith};
+use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use crate::graph::{resolve_export, ModuleGraph};
 use crate::vocab;
@@ -574,9 +580,84 @@ pub fn present(module: &Module, types: &Types) -> HashSet<BytePos> {
     p.1
 }
 
+/// A conversion a declared type implies where the module wrote none (the engine's check finds
+/// them): the value's expression from `lo` to `hi`, or for `compound` the whole `x op= e`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Implied {
+    pub lo: BytePos,
+    pub hi: BytePos,
+    pub ty: NumType,
+    pub compound: bool,
+}
+
+/// What a check found (`Hooks::check`): the errors (`path:line:col: message`), which fail the
+/// build, and the gates to write, by the module's id ([`Checked::id`]).
+#[derive(Default)]
+pub struct Report {
+    pub errors: Vec<String>,
+    pub implied: Vec<(usize, Implied)>,
+}
+
+/// Writes the gates a module's types imply into it ([`Implied`]): `f64(e)` / `i32(e)` around each
+/// value, `x = i32(x op e)` for a compound assignment. The gate is the SDK's global one, a free
+/// name (`unresolved`) the linker binds as it binds one the module wrote. A conversion whose gate
+/// the SDK does not have (`gates`: the kinds the inject entries export a gate of) is left
+/// unwritten: the engine then drops the types such a flow reaches, as it drops any the tree does
+/// not bear out.
+pub fn imply(module: &mut Module, unresolved: SyntaxContext, names: &vocab::Types, gates: &HashSet<NumType>, implied: &[Implied]) {
+    struct Gates<'a> {
+        unresolved: SyntaxContext,
+        names: &'a vocab::Types,
+        /// Each one is written once: two nodes may share a span.
+        left: Vec<Implied>,
+    }
+    impl Gates<'_> {
+        fn take(&mut self, span: Span, compound: bool) -> Option<NumType> {
+            let i = self.left.iter().position(|i| i.lo == span.lo && i.hi == span.hi && i.compound == compound)?;
+            Some(self.left.swap_remove(i).ty)
+        }
+
+        fn gate(&self, ty: NumType, value: Box<Expr>, span: Span) -> Expr {
+            let name = if ty == NumType::F64 { &self.names.f64 } else { &self.names.i32 };
+            let callee = Ident::new(name.as_str().into(), DUMMY_SP, self.unresolved);
+            Expr::Call(CallExpr { span, ctxt: SyntaxContext::empty(), callee: Callee::Expr(Box::new(Expr::Ident(callee))), args: vec![ExprOrSpread { spread: None, expr: value }], type_args: None })
+        }
+    }
+    impl VisitMut for Gates<'_> {
+        fn visit_mut_expr(&mut self, e: &mut Expr) {
+            let span = e.span();
+            // The value first: what is inside it may need a gate of its own.
+            let ty = self.take(span, false);
+            let compound = match e {
+                Expr::Assign(a) if a.op != AssignOp::Assign => self.take(span, true),
+                _ => None,
+            };
+            e.visit_mut_children_with(self);
+            if let (Some(ty), Expr::Assign(a)) = (compound, &mut *e) {
+                if let (Some(op), AssignTarget::Simple(SimpleAssignTarget::Ident(x))) = (a.op.to_update(), &a.left) {
+                    let left = Box::new(Expr::Ident(x.id.clone()));
+                    let right = std::mem::replace(&mut a.right, Box::new(Expr::Invalid(Invalid { span: DUMMY_SP })));
+                    a.right = Box::new(self.gate(ty, Box::new(Expr::Bin(BinExpr { span, op, left, right })), span));
+                    a.op = AssignOp::Assign;
+                }
+            }
+            if let Some(ty) = ty {
+                let value = std::mem::replace(e, Expr::Invalid(Invalid { span: DUMMY_SP }));
+                *e = self.gate(ty, Box::new(value), span);
+            }
+        }
+    }
+    let left: Vec<Implied> = implied.iter().filter(|i| gates.contains(&i.ty)).copied().collect();
+    if !left.is_empty() {
+        module.visit_mut_with(&mut Gates { unresolved, names, left });
+    }
+}
+
 /// One module the check gets ([`checks`]): as parsed, with the signatures of the typed functions
 /// it imports, by their local names.
 pub struct Checked<'a> {
+    /// The module's id in the graph.
+    pub id: usize,
     pub path: &'a str,
     pub module: &'a Module,
     pub imports: HashMap<String, Signature>,
@@ -611,7 +692,7 @@ pub fn checks<'a>(graph: &'a ModuleGraph, cm: &'a Lrc<SourceMap>, types: &'a Typ
             }
         }
         if typed.contains(&m.id) || !imports.is_empty() {
-            modules.push(Checked { path: &m.path, module: &m.module, imports });
+            modules.push(Checked { id: m.id, path: &m.path, module: &m.module, imports });
         }
     }
     Checks { cm, types, modules, host: graph.host.as_ref().map(|l| &l.table) }

@@ -262,20 +262,30 @@ fn a_large_callee_gets_no_guard() {
     s = s / (k + 1) + this.a * this.b
     s = s - k * k + this.a
     s = s * 3 - this.b * k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
-    s = s + k - k
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
+    s = s + (k - k) * (this.a + this.b + k)
     return s + this.a - this.b * 2
   }
   small(k: number): number { return k + this.a }

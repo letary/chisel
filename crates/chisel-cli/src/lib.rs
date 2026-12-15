@@ -62,7 +62,7 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use chisel_core::comptime::{Data, Failure, Sandbox};
-use chisel_core::types::Checks;
+use chisel_core::types::{Checks, Report};
 use chisel_core::{bundle, Hooks, Input, Output, Resolved, Tree};
 
 /// A request's `resolved` table: importer → specifier as written → the key in `files` of the
@@ -74,8 +74,9 @@ pub type Resolutions = HashMap<String, HashMap<String, String>>;
 pub struct BackEnd {
     /// A bundle's tree to the bytes of a bytecode file, or the compile error.
     pub bytecode: fn(tree: Tree) -> Result<Vec<u8>, String>,
-    /// The errors of the modules' declared number types, by the engine's rules.
-    pub check: fn(checks: &Checks) -> Vec<String>,
+    /// The errors of the modules' declared number types, by the engine's rules, and the gates
+    /// they imply.
+    pub check: fn(checks: &Checks) -> Report,
     /// The evaluator of `comptime` (`chisel_core::comptime::Evaluate`): the calls an app marks are
     /// evaluated at build, on every bundle, asked for the file or not.
     pub evaluate: fn(sandbox: &Sandbox) -> Result<Vec<Result<Data, Failure>>, String>,
@@ -140,7 +141,7 @@ pub fn build(input: Input, back_end: Option<BackEnd>, bytecode: bool, resolved: 
     let check = back_end.map(|b| b.check);
     let evaluate = back_end.map(|b| b.evaluate);
     let mut compile = back_end.filter(|_| bytecode).map(|b| move |tree: Tree| *slot = Some((b.bytecode)(tree)));
-    let check = check.as_ref().map(|f| f as &dyn Fn(&Checks) -> Vec<String>);
+    let check = check.as_ref().map(|f| f as &dyn Fn(&Checks) -> Report);
     let comptime = evaluate.as_ref().map(|f| f as &dyn Fn(&Sandbox) -> Result<Vec<Result<Data, Failure>>, String>);
     let table = resolved.map(|t| move |importer: &str, spec: &str| t.get(importer).and_then(|m| m.get(spec)).map_or(Resolved::Default, |key| Resolved::File(key.clone())));
     let resolve = table.as_ref().map(|f| f as &dyn Fn(&str, &str) -> Resolved);

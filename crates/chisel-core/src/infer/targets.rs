@@ -39,9 +39,10 @@ use super::{prop_name, Inference, This, T};
 use crate::types::{Target, TargetKind, TargetSource};
 
 /// A body past this many expressions and statements is not named: the engine inlines a body
-/// compiled to at most 16 instructions, and does not compile one past 8 nodes for each of them
-/// (128) to see. Twice that is obviously large, whatever the engine's cap is set to.
-const LARGE: usize = 256;
+/// compiled to at most 80 instructions (its `inline::MAX_BODY`; it was 40), and a body of that
+/// size is some 4 to 6 nodes an instruction. Twice that is obviously large, whatever the engine's
+/// cap is set to.
+const LARGE: usize = 1024;
 
 /// The names a builtin's prototype has, which a receiver nobody typed most likely reaches: never
 /// named by a unique name.

@@ -18,12 +18,16 @@ fn vocab(on: bool) -> Option<serde_json::Value> {
     let aspects = serde_json::json!({
         "base": "Aspect", "single": "System", "name": "aspect", "get": "get", "has": "has",
         "hosts": ["node", "scene"], "store": "_aspects",
-        "ticks": { "update": "_tickUpdate" }, "skip": "updateWhilePaused",
+        "ticks": { "update": "_tickUpdate" },
     });
-    Some(if on { serde_json::json!({ "schema": 4, "aspects": aspects }) } else { serde_json::json!({ "schema": 4 }) })
+    Some(if on { serde_json::json!({ "schema": 6, "aspects": aspects }) } else { serde_json::json!({ "schema": 4 }) })
 }
 
 fn build(main: &str, on: bool, minify: bool) -> String {
+    build_with(main, vocab(on), minify)
+}
+
+fn build_with(main: &str, vocab: Option<serde_json::Value>, minify: bool) -> String {
     let files: HashMap<String, String> =
         [("/main.ts", main), ("/sdk/inject.ts", INJECT), ("/sdk/aspects.ts", ASPECTS)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let out = bundle(Input {
@@ -42,7 +46,7 @@ fn build(main: &str, on: bool, minify: bool) -> String {
         keep: vec!["update".into()],
         reactive_ui: false,
         flatten_ui: false,
-        vocab: vocab(on),
+        vocab,
         names: None,
         comptime: Default::default(),
         host: None,
@@ -182,11 +186,11 @@ class Timer extends Aspect {{
   update() {{ this.t++; if (this.t === 2) this.node.removeAspect(Timer) }}
 }}
 class Rare extends Mover {{ static aspect = "rare"; update(dt: number) {{ super.update(dt * 2); log.push("rare") }} }}
-class Quiet extends Mover {{ static aspect = "quiet" }}
+class Quiet extends Mover {{ static aspect = "quiet"; static updateWhilePaused = true }}
 class Clock extends System {{ static aspect = "clock"; n = 0; update() {{ this.n++ }} }}
 const scene = new Scene().system(Clock)
 const a = new Host().aspect(Body).aspect(Mover).aspect(Timer)
-const b = new Host().aspect(Body).aspect(Mover, {{ v: -1 }}).aspect(Timer, {{ updateWhilePaused: true }})
+const b = new Host().aspect(Body).aspect(Mover, {{ v: -1 }}).aspect(Timer)
 const c = new Host().aspect(Body).aspect(Mover, {{ v: 7 }}).aspect(Rare).aspect(Quiet, {{ v: 3 }})
 const loops: string[] = []
 loops.push(tick(0.5))
@@ -211,10 +215,73 @@ for (const l of loops) console.log('#' + ' ' + l)
     }
     // The loop is beside the method it was made from; a `return` is the next turn.
     assert!(code.contains("static _tickUpdate = ["), "{code}");
-    assert!(code.contains("this.prototype.update,") && code.contains("function(items, n, dt, paused)"), "{code}");
+    assert!(code.contains("this.prototype.update,") && code.contains("function(items, n, dt)"), "{code}");
     assert!(code.contains("continue tick"), "{code}");
     // `super` cannot move: the override is called from its class's loop. A system has no loop.
     assert!(code.contains("a.update(dt)") || code.contains(".update(dt);"), "{code}");
     let made = code.matches("static _tickUpdate").count();
     assert_eq!(made, 3, "Mover, Timer and Rare (not Quiet, which declares no update; not Clock, a system):\n{code}");
+}
+
+/// The loop's element is an instance of its class (or of a subclass that inherits the method, the
+/// only others the SDK runs the loop for): what the passes after this one know of `this` in the
+/// method they know of the element in the loop. Here the owned values: a native owner's whole value
+/// written through a field of the aspect is the owner's hook in the loop as in the method, not the
+/// test by name.
+#[test]
+fn a_loop_s_element_is_known_as_its_class_s_instance() {
+    let main = format!(
+        r#"{WORLD}
+class Ship {{
+  static _comps = ["pos"]
+  _p = [0, 0, 0]
+  get pos(): any {{ return {{ x: this._p[0], y: this._p[1], z: this._p[2] }} }}
+  set pos(v: any) {{ this._writeVec("pos", v[0], v[1], v[2]) }}
+  _writeComp(_p: string, a: string, v: number) {{ this._p[a === "x" ? 0 : a === "y" ? 1 : 2] = v }}
+  _writeVec(_p: string, x: number, y: number, z: number) {{ this._p = [x, y, z] }}
+}}
+class Pilot extends Aspect {{
+  static aspect = "pilot"
+  ship: Ship = new Ship()
+  n = 0
+  update() {{ this.n++; this.ship.pos = [this.n, 2, 3]; this.ship.pos.y = 7 }}
+}}
+const h = new Host().aspect(Pilot)
+tick(1)
+tick(1)
+console.log(h.pilot.ship._p.join())
+"#
+    );
+    let mut v = vocab(true).unwrap();
+    v["schema"] = serde_json::json!(5);
+    v["compWrite"] = serde_json::json!({ "hook": "_writeComp", "read": "", "whole": "_writeVec", "list": "_comps", "axes": ["x", "y", "z"] });
+    let files: HashMap<String, String> =
+        [("/main.ts", main.as_str()), ("/sdk/inject.ts", INJECT), ("/sdk/aspects.ts", ASPECTS)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let out = bundle(Input { files, entry: "/main.ts".into(), inject: vec!["/sdk/inject.ts".into()], fuse: true, values: true, keep: vec!["update".into()], vocab: Some(v), ..Default::default() });
+    assert!(out.error.is_none(), "error: {:?}", out.error);
+    let code = out.code;
+    let at = code.find("static _tickUpdate").expect("the loop");
+    let looped = &code[at..];
+    assert!(looped.contains(".ship._writeVec(\"pos\", ") && looped.contains(".ship.pos$y = 7"), "the loop's element is a Pilot:\n{code}");
+    assert!(!code.contains("\"pos$xyz\" in") && !code.contains("\"pos$y\" in"), "no test by name:\n{code}");
+    if let Some(got) = node(&code) {
+        assert_eq!(computed(&got), "2,7,3", "{code}");
+    }
+}
+
+/// An SDK of schemas 4 and 5 asks each instance whether it ticks in a paused frame: with its field
+/// named (`skip`), the loop takes the frame's `paused` and tests it, as that SDK's own loop does.
+#[test]
+fn a_loop_of_an_sdk_that_names_the_paused_field() {
+    let main = r#"
+class Mover extends Aspect { static aspect = "mover"; x = 0; update(dt: number) { this.x += dt } }
+console.log(Mover)
+"#;
+    let vocab = serde_json::json!({ "schema": 5, "aspects": {
+        "base": "Aspect", "single": "System", "name": "aspect", "get": "get", "has": "has",
+        "hosts": ["node", "scene"], "store": "_aspects",
+        "ticks": { "update": "_tickUpdate" }, "skip": "updateWhilePaused",
+    } });
+    let code = build_with(main, Some(vocab), false);
+    assert!(code.contains("function(items, n, dt, paused)") && code.contains("paused && !a.updateWhilePaused"), "{code}");
 }

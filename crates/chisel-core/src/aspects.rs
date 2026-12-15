@@ -29,19 +29,38 @@
 //!   `n.body !== void 0`, or `true` once the class is tested.
 //!
 //! - **Loops** (`ticks`). The SDK ticks a phase class by class, each class's instances by a loop
-//!   of four parameters: the instances (a removed one is null), how many of them to tick, the
-//!   step, and whether the frame is paused. For each aspect class that declares an update method
-//!   itself, the pass adds the loop as a static field next to the method it was made from:
+//!   of three parameters: the instances (a removed one is null), how many of them to tick and
+//!   the step. For each aspect class that declares an update method itself, the pass adds the loop
+//!   as a static field next to the method it was made from:
 //!
 //!   ```text
-//!   static _tickUpdate = [this.prototype.update, function (items, n, dt, paused) {
+//!   static _tickUpdate = [this.prototype.update, function (items, n, dt) {
 //!       tick: for (let i = 0; i < n; i++) {
 //!           const a = items[i];
-//!           if (a === null || paused && !a.updateWhilePaused) continue;
+//!           if (a === null) continue;
 //!           { /* the body of update, `this` written `a`, a `return` a `continue tick` */ }
 //!       }
 //!   }];
 //!   ```
+//!
+//!   A class that declares no update method of its own and inherits one gets a loop of its own
+//!   too, the same code: a loop then meets one class's instances, one layout (an engine's
+//!   guards of the fields are proved for one). And `super.update(dt)` as a statement of the
+//!   method is the parent's method written in its place, when that can move too:
+//!
+//!   ```text
+//!   up: { const dt2 = dt; /* the parent's body, a `return` a `break up` */ }
+//!   ```
+//!
+//!   which is what the call runs while the parent's method is the one it was written from. The
+//!   loop says how many classes up it reaches, a third element (`[method, loop, 1]`): the SDK
+//!   uses it while each of those methods is still its class's own loop's (`_tickUpdate[0]` of the
+//!   class that declares it). Both are an SDK's of schema 6 on (one that names no `skip`).
+//!
+//!   An SDK whose aspects say on the instance whether they tick in a paused frame names that field
+//!   (`skip`, schemas 4 and 5): its loops take a fourth parameter, whether the frame is paused,
+//!   and test `a === null || paused && !a.<skip>`. From schema 6 the SDK skips a paused class's
+//!   whole batch itself, and the loop reads nothing of the instance but what the method reads.
 //!
 //!   The SDK uses the loop while the class's method is the one named beside it (an override in a
 //!   class this pass did not see, a prototype changed at run time: the generic loop). The body is
@@ -49,7 +68,9 @@
 //!   most one plain parameter, with no `super`, `arguments`, `new.target`, `var`, function or class
 //!   declaration, and at most [`BODY`] nodes; any other is called, `a.update(dt)`, from a loop
 //!   that still meets one class only. A class that extends the vocabulary's `single` base (a
-//!   system: one instance a scene) gets no loop: there is nothing to batch.
+//!   system: one instance a scene) gets no loop: there is nothing to batch. The loop's element is
+//!   declared an instance of its class by its identity (`Declared::instances`), which it is: the
+//!   owned values know of it what they know of `this` in the method.
 //!
 //! Neither rewrite changes what a program computes. Both key on the SDK's vocabulary and are off
 //! without it.
@@ -57,7 +78,7 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_core::atoms::Atom;
-use swc_core::common::{Mark, SyntaxContext, DUMMY_SP};
+use swc_core::common::{BytePos, Mark, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -144,12 +165,18 @@ struct ClassInfo {
     parent: Option<Key>,
     /// Its own `static <name> = …`: the literal, or `None` for any other value.
     named: Option<Option<String>>,
+    /// The update methods it declares itself (the vocabulary's `ticks`), by name.
+    ticks: HashMap<String, Function>,
+    /// The static fields it declares itself.
+    statics: HashSet<String>,
 }
 
 /// Every class declaration (at any depth), and the bindings an `extends` that is no plain name
 /// mentions (a mixin's argument: `extends Mixin(Body)`), which count as extended.
 struct Classes<'a> {
     name: &'a str,
+    /// The update methods' names (the vocabulary's `ticks`).
+    ticks: &'a std::collections::BTreeMap<String, String>,
     classes: HashMap<Key, ClassInfo>,
     mentioned: HashSet<Key>,
     /// The parents of the classes with no binding the table knows (a class expression): extended.
@@ -181,8 +208,27 @@ impl Classes<'_> {
             }),
             _ => None,
         });
+        let mut ticks = HashMap::new();
+        let mut statics = HashSet::new();
+        for m in &class.body {
+            match m {
+                ClassMember::Method(m) if !m.is_static && m.kind == MethodKind::Method && m.function.body.is_some() => {
+                    if let PropName::Ident(k) = &m.key {
+                        if self.ticks.contains_key(k.sym.as_str()) {
+                            ticks.insert(k.sym.to_string(), (*m.function).clone());
+                        }
+                    }
+                }
+                ClassMember::ClassProp(p) if p.is_static => {
+                    if let PropName::Ident(k) = &p.key {
+                        statics.insert(k.sym.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
         match ident {
-            Some(id) => _ = self.classes.insert(key(id), ClassInfo { parent, named }),
+            Some(id) => _ = self.classes.insert(key(id), ClassInfo { parent, named, ticks, statics }),
             None => self.anonymous.extend(parent),
         }
     }
@@ -520,6 +566,181 @@ impl VisitMut for ReturnIs<'_> {
     fn visit_mut_class(&mut self, _: &mut Class) {}
 }
 
+/// A `return` of a method written in place of its call written as leaving the block that holds it
+/// (its value evaluated first).
+struct ReturnBreaks<'a>(&'a Ident);
+
+impl VisitMut for ReturnBreaks<'_> {
+    fn visit_mut_stmt(&mut self, s: &mut Stmt) {
+        s.visit_mut_children_with(self);
+        if let Stmt::Return(r) = s {
+            let out = Stmt::Break(BreakStmt { span: DUMMY_SP, label: Some(self.0.clone()) });
+            *s = match r.arg.take() {
+                Some(value) => Stmt::Block(BlockStmt { span: DUMMY_SP, ctxt: SyntaxContext::empty(), stmts: vec![Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: value }), out] }),
+                None => out,
+            };
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut Function) {}
+    fn visit_mut_arrow_expr(&mut self, _: &mut ArrowExpr) {}
+    fn visit_mut_getter_prop(&mut self, _: &mut GetterProp) {}
+    fn visit_mut_setter_prop(&mut self, _: &mut SetterProp) {}
+    fn visit_mut_class(&mut self, _: &mut Class) {}
+}
+
+/// Whether code names a private member (`this.#x`, `#x in o`): it can be written only inside the
+/// class that declares the name, so a method that does cannot move into another class's loop.
+#[derive(Default)]
+struct Private(bool);
+
+impl Visit for Private {
+    fn visit_private_name(&mut self, _: &PrivateName) {
+        self.0 = true;
+    }
+}
+
+fn names_private(f: &Function) -> bool {
+    let mut p = Private::default();
+    f.body.visit_with(&mut p);
+    p.0
+}
+
+/// A binding's every use written as another binding's (a shorthand property keeps its key).
+struct Renamed<'a> {
+    from: Key,
+    to: &'a Ident,
+}
+
+impl VisitMut for Renamed<'_> {
+    fn visit_mut_ident(&mut self, id: &mut Ident) {
+        if key(id) == self.from {
+            let span = id.span;
+            *id = self.to.clone();
+            id.span = span;
+        }
+    }
+    fn visit_mut_prop(&mut self, p: &mut Prop) {
+        if let Prop::Shorthand(id) = p {
+            if key(id) == self.from {
+                let mut value = self.to.clone();
+                value.span = id.span;
+                *p = Prop::KeyValue(KeyValueProp { key: PropName::Ident(IdentName::new(id.sym.clone(), DUMMY_SP)), value: Box::new(Expr::Ident(value)) });
+            }
+            return;
+        }
+        p.visit_mut_children_with(self);
+    }
+}
+
+/// The nearest class from `from` up (itself first) that declares the update method `method`, when
+/// the pass makes that class a loop of it (an aspect class, no system, with no static field of the
+/// loop's name of its own): the class whose `<field>[0]` is that method as it was written.
+fn provider<'a>(found: &'a Classes, table: &Table, from: &Key, method: &str, field: &str) -> Option<(Key, &'a Function)> {
+    let mut at = from.clone();
+    for _ in 0..64 {
+        let c = found.classes.get(&at)?;
+        if let Some(f) = c.ticks.get(method) {
+            let made = table.names.contains_key(&at) && !table.single.contains(&at) && !c.statics.contains(field);
+            return made.then_some((at, f));
+        }
+        at = c.parent.clone()?;
+    }
+    None
+}
+
+/// `super.<method>(arg?)` as a statement of a method's own code (not an arrow's: its `return`
+/// would be the arrow's) replaced by the method it calls, the one `provider` finds above `home`,
+/// when that one can move (`Movable`, a plain parameter at most, no more arguments than that, no
+/// private name: this is another class's code);
+/// the same in the body written in, up to `SUPERS` classes. How many classes up the result
+/// reaches; a `super` it leaves is the caller's to refuse.
+struct Supers<'a> {
+    found: &'a Classes<'a>,
+    table: &'a Table,
+    home: Key,
+    method: &'a str,
+    field: &'a str,
+    depth: usize,
+    reached: usize,
+}
+
+/// How many classes up a loop's body is written from.
+const SUPERS: usize = 4;
+
+impl Supers<'_> {
+    fn inlined(&mut self, call: &CallExpr) -> Option<Stmt> {
+        let Callee::Expr(callee) = &call.callee else { return None };
+        let Expr::SuperProp(SuperPropExpr { prop: SuperProp::Ident(name), .. }) = unparen(callee) else { return None };
+        if name.sym != *self.method || self.depth >= SUPERS || call.args.len() > 1 || call.args.iter().any(|a| a.spread.is_some()) {
+            return None;
+        }
+        let above = self.found.classes.get(&self.home)?.parent.clone()?;
+        let (owner, f) = provider(self.found, self.table, &above, self.method, self.field)?;
+        if f.is_async || f.is_generator || names_private(f) {
+            return None;
+        }
+        let param = match f.params.as_slice() {
+            [] => None,
+            [Param { pat: Pat::Ident(p), decorators, .. }] if decorators.is_empty() && !p.optional => Some(p.id.clone()),
+            _ => return None,
+        };
+        let mut body = f.body.clone()?;
+        // The parent's own `super` call, from the class that declares it.
+        let mut up = Supers { found: self.found, table: self.table, home: owner, method: self.method, field: self.field, depth: self.depth + 1, reached: 0 };
+        body.visit_mut_with(&mut up);
+        let mut check = Movable::default();
+        body.visit_with(&mut check);
+        if check.refused {
+            return None;
+        }
+        self.reached = self.reached.max(1 + up.reached);
+        // A label is a name of its own kind, which no pass renames: one for each class up, since
+        // the blocks nest that way (two calls of one body are side by side).
+        let out = fresh(&format!("up{}", self.depth));
+        body.visit_mut_with(&mut ReturnBreaks(&out));
+        let arg = call.args.first().map(|a| (*a.expr).clone());
+        let mut stmts = Vec::with_capacity(body.stmts.len() + 1);
+        // The parent's parameter under a name of its own: the argument is the caller's code,
+        // which may read a binding of the same name (its own `dt`). The place stays the
+        // parameter's (a back end's table declares its type there).
+        let param = param.map(|p| {
+            let mut to = fresh(&format!("{}$up{}", p.sym, self.depth));
+            to.span = p.span;
+            body.visit_mut_with(&mut Renamed { from: key(&p), to: &to });
+            to
+        });
+        match (param, arg) {
+            (Some(p), value) => stmts.push(Stmt::Decl(Decl::Var(Box::new(let_decl(VarDeclKind::Let, &p, value.unwrap_or_else(void0)))))),
+            // An argument the method takes no parameter for is still evaluated.
+            (None, Some(value)) => stmts.push(Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(value) })),
+            (None, None) => {}
+        }
+        stmts.extend(body.stmts);
+        Some(Stmt::Labeled(LabeledStmt { span: DUMMY_SP, label: out, body: Box::new(Stmt::Block(BlockStmt { span: DUMMY_SP, ctxt: SyntaxContext::empty(), stmts })) }))
+    }
+}
+
+impl VisitMut for Supers<'_> {
+    fn visit_mut_stmt(&mut self, s: &mut Stmt) {
+        let written = match s {
+            Stmt::Expr(e) => match unparen(&e.expr) {
+                Expr::Call(call) => self.inlined(call),
+                _ => None,
+            },
+            _ => None,
+        };
+        match written {
+            Some(w) => *s = w,
+            None => s.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut Function) {}
+    fn visit_mut_arrow_expr(&mut self, _: &mut ArrowExpr) {}
+    fn visit_mut_getter_prop(&mut self, _: &mut GetterProp) {}
+    fn visit_mut_setter_prop(&mut self, _: &mut SetterProp) {}
+    fn visit_mut_class(&mut self, _: &mut Class) {}
+}
+
 fn let_decl(kind: VarDeclKind, name: &Ident, init: Expr) -> VarDecl {
     VarDecl {
         span: DUMMY_SP,
@@ -534,9 +755,34 @@ fn num(n: f64) -> Expr {
     Expr::Lit(Lit::Num(Number { span: DUMMY_SP, value: n, raw: None }))
 }
 
-/// The loop of `method` (see the module comment), as the static field's value.
-fn loop_of(v: &vocab::Aspects, name: &str, method: &Function, stats: &mut Stats) -> Expr {
-    let (items, n, paused, i, a, tick) = (fresh("items"), fresh("n"), fresh("paused"), fresh("i"), fresh("a"), fresh("tick"));
+/// The loop of `method` (see the module comment), as the static field's value, its element's
+/// binding (which [`run`] declares an instance of the class, `Declared::instances`) and the place
+/// its `items` parameter is given (which [`run`] hints an array of the class's instances by).
+///
+/// `supers`: who writes the parents' methods in for `super` calls (an SDK of schema 6). `at`: the
+/// place of `items` for a class that inherits the method (the method's own place is its class's
+/// loop's).
+fn loop_of(v: &vocab::Aspects, name: &str, method: &Function, supers: Option<Supers>, at: Option<BytePos>, stats: &mut Stats) -> (Expr, Ident, Option<BytePos>) {
+    let (mut items, n, count, paused, i, a, tick) = (fresh("items"), fresh("n"), fresh("count"), fresh("paused"), fresh("i"), fresh("a"), fresh("tick"));
+    let element = a.clone();
+    // A place for `items`, which a made binding has none of: where the method's body opens, a
+    // place of this module that is no binding's and no function's (the keys of a back end's table).
+    let place = at.or(method.body.as_ref().map(|b| b.span.lo)).filter(|at| !at.is_dummy());
+    // The method with its `super` calls written out, where they can be.
+    let mut expanded;
+    let mut reached = 0;
+    let method = match supers {
+        Some(mut s) => {
+            expanded = method.clone();
+            expanded.body.visit_mut_with(&mut s);
+            reached = s.reached;
+            &expanded
+        }
+        None => method,
+    };
+    if let Some(at) = place {
+        items.span = swc_core::common::Span::new(at, at);
+    }
     // The method's own parameter is the loop's step, so its body reads it as written.
     let own = match method.params.as_slice() {
         [] => Some(fresh("dt")),
@@ -546,6 +792,10 @@ fn loop_of(v: &vocab::Aspects, name: &str, method: &Function, stats: &mut Stats)
     let mut check = Movable::default();
     method.body.visit_with(&mut check);
     let moved = own.clone().filter(|_| !check.refused && check.nodes <= BODY && !method.is_async && !method.is_generator);
+    // A body that is called from the loop runs its `super` calls as written.
+    if moved.is_none() {
+        reached = 0;
+    }
     let dt = own.unwrap_or_else(|| fresh("dt"));
     let turn = match (&moved, &method.body) {
         (Some(_), Some(body)) => {
@@ -567,16 +817,21 @@ fn loop_of(v: &vocab::Aspects, name: &str, method: &Function, stats: &mut Stats)
         }),
     };
     stats.loops += 1;
-    // a === null || paused && !a.<skip>
-    let skipped = bin(
-        bin(Expr::Ident(a.clone()), BinaryOp::EqEqEq, Expr::Lit(Lit::Null(Null { span: DUMMY_SP }))),
-        BinaryOp::LogicalOr,
+    // a === null, and with a `skip` field: || paused && !a.<skip>
+    let removed = bin(Expr::Ident(a.clone()), BinaryOp::EqEqEq, Expr::Lit(Lit::Null(Null { span: DUMMY_SP })));
+    let skipped = if v.skip.is_empty() {
+        removed
+    } else {
         bin(
-            Expr::Ident(paused.clone()),
-            BinaryOp::LogicalAnd,
-            Expr::Unary(UnaryExpr { span: DUMMY_SP, op: UnaryOp::Bang, arg: Box::new(member(Expr::Ident(a.clone()), &v.skip)) }),
-        ),
-    );
+            removed,
+            BinaryOp::LogicalOr,
+            bin(
+                Expr::Ident(paused.clone()),
+                BinaryOp::LogicalAnd,
+                Expr::Unary(UnaryExpr { span: DUMMY_SP, op: UnaryOp::Bang, arg: Box::new(member(Expr::Ident(a.clone()), &v.skip)) }),
+            ),
+        )
+    };
     let at = Expr::Member(MemberExpr { span: DUMMY_SP, obj: Box::new(Expr::Ident(items.clone())), prop: MemberProp::Computed(ComputedPropName { span: DUMMY_SP, expr: Box::new(Expr::Ident(i.clone())) }) });
     let body = BlockStmt {
         span: DUMMY_SP,
@@ -590,19 +845,22 @@ fn loop_of(v: &vocab::Aspects, name: &str, method: &Function, stats: &mut Stats)
     let each = Stmt::For(ForStmt {
         span: DUMMY_SP,
         init: Some(VarDeclOrExpr::VarDecl(Box::new(let_decl(VarDeclKind::Let, &i, num(0.0))))),
-        test: Some(Box::new(bin(Expr::Ident(i.clone()), BinaryOp::Lt, Expr::Ident(n.clone())))),
+        test: Some(Box::new(bin(Expr::Ident(i.clone()), BinaryOp::Lt, Expr::Ident(count.clone())))),
         update: Some(Box::new(Expr::Update(UpdateExpr { span: DUMMY_SP, op: UpdateOp::PlusPlus, prefix: false, arg: Box::new(Expr::Ident(i.clone())) }))),
         body: Box::new(Stmt::Block(body)),
     });
     let labeled = Stmt::Labeled(LabeledStmt { span: DUMMY_SP, label: tick, body: Box::new(each) });
+    // const count = n | 0: the count as an int32, which it is, so the loop's counter is one an
+    // engine proves (the parameter alone is any value to it).
+    let counted = Stmt::Decl(Decl::Var(Box::new(let_decl(VarDeclKind::Const, &count, bin(Expr::Ident(n.clone()), BinaryOp::BitOr, num(0.0))))));
     let param = |id: Ident| Param { span: DUMMY_SP, decorators: Vec::new(), pat: Pat::Ident(id.into()) };
     let function = Function {
-        params: vec![param(items), param(n), param(dt), param(paused)],
+        params: if v.skip.is_empty() { vec![param(items), param(n), param(dt)] } else { vec![param(items), param(n), param(dt), param(paused)] },
         this_param: None,
         decorators: Vec::new(),
         span: DUMMY_SP,
         ctxt: SyntaxContext::empty(),
-        body: Some(FunctionBody { span: DUMMY_SP, stmts: vec![labeled] }),
+        body: Some(FunctionBody { span: DUMMY_SP, stmts: vec![counted, labeled] }),
         is_generator: false,
         is_async: false,
         type_params: None,
@@ -610,14 +868,26 @@ fn loop_of(v: &vocab::Aspects, name: &str, method: &Function, stats: &mut Stats)
     };
     // [this.prototype.<name>, function (…) {…}]: `this` is the class in a static field's value.
     let of = member(member(Expr::This(ThisExpr { span: DUMMY_SP }), "prototype"), name);
-    let element = |e: Expr| Some(ExprOrSpread { spread: None, expr: Box::new(e) });
-    Expr::Array(ArrayLit { span: DUMMY_SP, elems: vec![element(of), element(Expr::Fn(FnExpr { ident: None, function: Box::new(function) }))] })
+    let element_of = |e: Expr| Some(ExprOrSpread { spread: None, expr: Box::new(e) });
+    let mut elems = vec![element_of(of), element_of(Expr::Fn(FnExpr { ident: None, function: Box::new(function) }))];
+    if reached > 0 {
+        elems.push(element_of(num(reached as f64)));
+    }
+    (Expr::Array(ArrayLit { span: DUMMY_SP, elems }), element, place)
 }
 
 struct Loops<'a> {
     v: &'a vocab::Aspects,
+    found: &'a Classes<'a>,
+    /// The typed classes, by where each one's node starts: a class that inherits its update
+    /// method gets a loop of its own when it is one (its fields are what the loop's guards are for).
+    typed: &'a HashSet<BytePos>,
     table: &'a Table,
     stats: &'a mut Stats,
+    /// Each loop's element and its class (where the class's node starts): an instance of the class
+    /// or of a subclass that inherits the method (the SDK runs the loop for those alone); and the
+    /// place of the loop's `items`.
+    looped: Vec<(Ident, BytePos, Option<BytePos>)>,
 }
 
 impl VisitMut for Loops<'_> {
@@ -628,8 +898,11 @@ impl VisitMut for Loops<'_> {
             return;
         }
         let declares = |class: &Class, name: &str| class.body.iter().any(|m| matches!(m, ClassMember::ClassProp(p) if p.is_static && matches!(&p.key, PropName::Ident(k) if k.sym == *name)));
+        // An SDK of schema 6 on (it names no `skip`) reads a loop's third element and so may be
+        // given a parent's method written in; it is also the one that needs no loop shared.
+        let schema6 = self.v.skip.is_empty();
         let mut made = Vec::new();
-        for (method, field) in &self.v.ticks {
+        for (nth, (method, field)) in self.v.ticks.iter().enumerate() {
             if declares(&c.class, field) {
                 continue;
             }
@@ -637,8 +910,25 @@ impl VisitMut for Loops<'_> {
                 ClassMember::Method(m) if !m.is_static && m.kind == MethodKind::Method && matches!(&m.key, PropName::Ident(k) if k.sym == *method.as_str()) => Some(&m.function),
                 _ => None,
             });
+            let supers = |home: Key| schema6.then(|| Supers { found: self.found, table: self.table, home, method, field, depth: 0, reached: 0 });
             if let Some(function) = own.filter(|f| f.body.is_some()) {
-                made.push((field.clone(), loop_of(self.v, method, function, self.stats)));
+                let (made_loop, element, items) = loop_of(self.v, method, function, supers(k.clone()), None, self.stats);
+                self.looped.push((element, c.class.span.lo, items));
+                made.push((field.clone(), made_loop));
+            } else if own.is_none() && schema6 && self.typed.contains(&c.class.span.lo) {
+                // The method is a class's above: the same loop, for this class's instances. Its
+                // `items` has a place of this class's: inside the word `extends`, where no
+                // binding and no function starts, one place for each update method.
+                let Some(parent) = self.found.classes.get(&k).and_then(|i| i.parent.clone()) else { continue };
+                let Some((owner, function)) = provider(self.found, self.table, &parent, method, field) else { continue };
+                if names_private(function) {
+                    continue;
+                }
+                let at = c.class.super_class.as_ref().map(|s| s.span().lo).filter(|lo| !lo.is_dummy() && !c.ident.span.hi.is_dummy() && lo.0 > c.ident.span.hi.0 + 1 + nth as u32);
+                let Some(at) = at.map(|_| BytePos(c.ident.span.hi.0 + 1 + nth as u32)) else { continue };
+                let (made_loop, element, items) = loop_of(self.v, method, function, supers(owner), Some(at), self.stats);
+                self.looped.push((element, c.class.span.lo, items));
+                made.push((field.clone(), made_loop));
             }
         }
         for (field, value) in made {
@@ -666,7 +956,7 @@ impl VisitMut for Loops<'_> {
 /// Runs the pass over the linked modules. `base` and `single` are the bindings the vocabulary's
 /// class names resolve to (the linker's: an inject entry's exports).
 pub fn run(graph: &mut ModuleGraph, v: &vocab::Aspects, base: &Key, single: Option<&Key>) -> Stats {
-    let mut found = Classes { name: &v.name, classes: HashMap::new(), mentioned: HashSet::new(), anonymous: Vec::new() };
+    let mut found = Classes { name: &v.name, ticks: &v.ticks, classes: HashMap::new(), mentioned: HashSet::new(), anonymous: Vec::new() };
     for m in &graph.modules {
         m.module.visit_with(&mut found);
     }
@@ -675,12 +965,32 @@ pub fn run(graph: &mut ModuleGraph, v: &vocab::Aspects, base: &Key, single: Opti
     if table.names.is_empty() {
         return stats;
     }
+    let typed: HashSet<BytePos> = graph.types.typed.keys().copied().collect();
+    let mut looped = Vec::new();
     for m in &mut graph.modules {
         if !v.get.is_empty() || !v.has.is_empty() {
             m.module.visit_mut_with(&mut Lookups { v, table: &table, in_aspect: false, stats: &mut stats });
         }
-        if !v.ticks.is_empty() && !v.skip.is_empty() {
-            m.module.visit_mut_with(&mut Loops { v, table: &table, stats: &mut stats });
+        if !v.ticks.is_empty() {
+            let mut loops = Loops { v, found: &found, typed: &typed, table: &table, stats: &mut stats, looped: Vec::new() };
+            m.module.visit_mut_with(&mut loops);
+            looped.extend(loops.looped);
+        }
+    }
+    // Each loop's element is declared its class's instance: what the owned values know of `this` in
+    // the method, they know of the element in the loop (a native owner's writes through
+    // `this.node`). By the binding's identity, not a place: a place is what the back end's table
+    // keys on, and the class's own place there names its `f64` field locals (`inline::field_local`).
+    //
+    // The loop's `items` is hinted an array of the class's instances for a back end, at the place
+    // `loop_of` gave it, when the class is a typed one: its elements' fields are then read as
+    // `this`'s are in the method (behind a guard: a removed one is null, a subclass that inherits
+    // the method has another layout). Without it the body moved into the loop reads every field
+    // as any object's, where the method it came from read them typed.
+    for (a, class, items) in looped {
+        graph.declared.instances.insert((a.sym.clone(), a.ctxt), class);
+        if let Some(at) = items.filter(|_| graph.types.typed.contains_key(&class)) {
+            graph.types.hints.entry(at).or_insert(crate::types::Hint::ClassArray(class));
         }
     }
     stats

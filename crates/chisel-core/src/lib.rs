@@ -329,8 +329,9 @@ pub struct Tree<'a> {
 }
 
 /// A check of the modules' declared types before they are linked ([`Hooks::check`]): the
-/// errors it returns (`path:line:col: message`) fail the build.
-pub type Check<'a> = &'a dyn Fn(&types::Checks) -> Vec<String>;
+/// errors it returns (`path:line:col: message`) fail the build, and the gates the types imply
+/// are written into the modules ([`types::imply`]).
+pub type Check<'a> = &'a dyn Fn(&types::Checks) -> types::Report;
 
 /// A client's resolver ([`Hooks::resolve`]): `(importer, specifier)`, the key of the importing
 /// module in `Input.files` and the specifier as written, to the module it names.
@@ -460,9 +461,19 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         }
         g.typed.extend(s.modules);
         if let Some(check) = check.filter(|_| g.types.declared()) {
-            let errors = check(&types::checks(&g, &cm, &g.types, &g.typed));
-            if !errors.is_empty() {
-                anyhow::bail!("{}", errors.join("\n"));
+            let report = check(&types::checks(&g, &cm, &g.types, &g.typed));
+            if !report.errors.is_empty() {
+                anyhow::bail!("{}", report.errors.join("\n"));
+            }
+            // The gates the types imply, written where the modules left them out.
+            let mut implied: HashMap<usize, Vec<types::Implied>> = HashMap::new();
+            for (id, i) in report.implied {
+                implied.entry(id).or_default().push(i);
+            }
+            let gates: std::collections::HashSet<types::NumType> = g.types.gates.values().copied().collect();
+            for (id, list) in implied {
+                let m = &mut g.modules[id];
+                types::imply(&mut m.module, m.unresolved_ctxt, &vocab.types, &gates, &list);
             }
         }
         // The real names, before the linker renames what clashes and the minifier the rest.

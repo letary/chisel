@@ -102,7 +102,7 @@ fn the_check_gets_the_typed_modules() {
             imports.sort();
             seen.borrow_mut().push(format!("{} [{}]", m.path, imports.join(", ")));
         }
-        vec!["/sum.ts:1:1: an error".to_string()]
+        chisel_core::types::Report { errors: vec!["/sum.ts:1:1: an error".to_string()], implied: Vec::new() }
     };
     let out = chisel_core::bundle(input(&[("/main.ts", main), ("/sum.ts", sum), ("/other.ts", other)], true), Hooks { check: Some(&check), ..Default::default() });
     assert_eq!(out.error.as_deref(), Some("/sum.ts:1:1: an error"));
@@ -110,6 +110,6 @@ fn the_check_gets_the_typed_modules() {
     seen.sort();
     assert_eq!(seen, ["/main.ts [sum:[Some(I32), None]->Some(F64)]", "/sum.ts []"]);
     // No declared type: no check.
-    let out = chisel_core::bundle(input(&[("/main.ts", "console.log(1);\n")], true), Hooks { check: Some(&|_: &chisel_core::types::Checks| vec!["no".to_string()]), ..Default::default() });
+    let out = chisel_core::bundle(input(&[("/main.ts", "console.log(1);\n")], true), Hooks { check: Some(&|_: &chisel_core::types::Checks| chisel_core::types::Report { errors: vec!["no".to_string()], implied: Vec::new() }), ..Default::default() });
     assert!(out.error.is_none());
 }

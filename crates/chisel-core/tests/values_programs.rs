@@ -127,6 +127,96 @@ function viaAny(o: any) { o.velocity.z = 4; return o.velocity.z }\nshow(viaAny(b
         Want::Rule("4 7 20\n0,0,9 21\n4 31\n"),
     ),
     (
+        "native owners: whole values written as literals",
+        "class Body {
+  static _comps = [\"position\"]
+  _p: number[] = [0, 0, 0]
+  writes = 0
+  get position(): Vec3 { return new Vec3(this._p[0], this._p[1], this._p[2]) }
+  set position(v: any) { this._writeVec(\"position\", v.x ?? v[0], v.y ?? v[1], v.z ?? v[2]) }
+  _writeComp(_p: string, a: string, v: number) { this._p[a === \"x\" ? 0 : a === \"y\" ? 1 : 2] = v; this.writes++ }
+  _writeVec(_p: string, x: number, y: number, z: number) { this._p = [+x, +y, +z]; this.writes++ }
+}
+class Flat {
+  static _comps = [\"position\"]
+  _p: number[] = [0, 0]
+  get position(): Vec2 { return new Vec2(this._p[0], this._p[1]) }
+  set position(v: any) { this._writeVec(\"position\", v.x ?? v[0], v.y ?? v[1]) }
+  _writeComp(_p: string, a: string, v: number) { this._p[a === \"x\" ? 0 : 1] = v }
+  _writeVec(_p: string, x: number, y: number) { this._p = [+x, +y] }
+}
+class Ship { position = new Vec3(1, 2, 3) }
+const log: string[] = []
+const val = (tag: string, v: number) => { log.push(tag); return v }
+const b = new Body()
+const get = (tag: string) => { log.push(tag); return b }
+const x = 4, y = 5
+b.position = [1, 2, 3]
+show(b._p.join(), b.writes)
+b.position = { z: 6, x, y }
+show(b._p.join(), b.writes)
+b.position = new Vec3(7, 8, x * 2 + 1)
+show(b._p.join(), b.writes)
+get(\"a\").position = [val(\"b\", 1), val(\"c\", 2), val(\"d\", 3)]
+get(\"e\").position = { x: val(\"f\", 1), y: val(\"g\", 2), z: val(\"h\", 3) }
+get(\"i\").position = { y: val(\"j\", 1), x: val(\"k\", 2), z: 0 }
+show(log.join(\"\"), b._p.join(), b.writes)
+const used = (b.position = [9, 9, 9])
+show(Array.isArray(used), b._p.join(), (b.position = [1, 1, 1], b.writes))
+for (let i = 0; i < 2; i++, b.position = [i, i, i]) b.position = [i, 0, 0]
+show(b._p.join(), b.writes)
+const arr = [3, 2, 1]
+b.position = [...arr]
+show(b._p.join())
+b.position = [1, , 3]
+show(b._p.join())
+b.position = [1, 2]
+show(b._p.join(), b.writes)
+function viaAny(o: any) { o.position = [10, 20, 30]; o.position = { x: 1, y: 2, z: 3 }; return o }
+function viaAny2(o: any) { o.position = [5, 6]; return o }
+const rec: any = { position: null }
+show(viaAny(b)._p.join(), viaAny(rec).position.x, viaAny(new Ship()).position.z, viaAny(new Flat())._p.join(), b.writes)
+show(viaAny2(new Flat())._p.join(), viaAny2(b)._p.join(), JSON.stringify(viaAny2({}).position))
+const f = new Flat()
+f.position = [1, 2]
+f.position = { y: 4, x: 3 }
+show(f._p.join(), b.writes)
+const nul: any = null
+try { nul.position = [1, 2, 3] } catch (e) { show(e instanceof TypeError) }
+",
+        Want::Same,
+    ),
+    (
+        "native owners through a generic base's type parameter",
+        "class Body {
+  static _comps = [\"position\"]
+  _p: number[] = [0, 0, 0]
+  writes = 0
+  get position(): Vec3 { return new Vec3(this._p[0], this._p[1], this._p[2]) }
+  set position(v: any) { this._writeVec(\"position\", v.x ?? v[0], v.y ?? v[1], v.z ?? v[2]) }
+  _writeComp(_p: string, a: string, v: number) { this._p[a === \"x\" ? 0 : a === \"y\" ? 1 : 2] = v; this.writes++ }
+  _writeVec(_p: string, x: number, y: number, z: number) { this._p = [+x, +y, +z]; this.writes++ }
+}
+class Other { position: any = null }
+abstract class Asp<K extends string, P = Body, E = {}> {
+  node: P
+  constructor(n: P) { this.node = n }
+}
+abstract class Sys<K extends string, S = Body> extends Asp<K, S> {}
+class Mover extends Asp<\"mover\", Body> { x = 4; run() { this.node.position = [this.x, 0, 1]; this.node.position.y = 5; return this.node.position.y } }
+class Def extends Asp<\"def\"> { run() { this.node.position = [1, 2, 3]; this.node.position.z += 1; return this.node._p.join() } }
+class Two extends Sys<\"two\"> { run() { this.node.position = [7, 8, 9]; return this.node.position.x } }
+class Two2 extends Sys<\"two2\", Body> { run() { this.node.position = { x: 1, y: 1, z: 1 }; return this.node._p.join() } }
+class Loose extends Asp<\"loose\", Body | Other> { run() { this.node.position = [6, 6, 6]; return JSON.stringify(this.node.position) } }
+const b = new Body()
+const m = new Mover(b)
+show(m.run(), b._p.join(), b.writes)
+show(new Def(b).run(), new Two(b).run(), new Two2(b).run(), b.writes)
+show(new Loose(b).run(), new Loose(new Other()).run(), b.writes)
+",
+        Want::Rule("5 4,5,1 2\n1,2,4 7 1,1,1 6\n{\"x\":6,\"y\":6,\"z\":6} [6,6,6] 7\n"),
+    ),
+    (
         "receivers declared with a type that is no owner",
         "class Ship { pos = new Vec3(1, 2, 3) }
 type Rec = { pos: { x: number, y: number, z: number } }

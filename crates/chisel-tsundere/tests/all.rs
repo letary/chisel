@@ -13,3 +13,7 @@ mod values;
 mod typed;
 #[path = "targets.rs"]
 mod targets;
+#[path = "aspects.rs"]
+mod aspects;
+#[path = "implied.rs"]
+mod implied;
