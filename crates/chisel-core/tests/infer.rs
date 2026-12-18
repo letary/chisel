@@ -194,3 +194,99 @@ fn an_ordinary_class_s_typed_fields_are_its_field_types() {
     assert!(types.declared());
     assert!(checked.borrow().iter().any(|p| p == "/main.ts"), "{:?}", checked.borrow());
 }
+
+/// A generic class is a class: an annotation with type arguments, or through an alias with type
+/// parameters, names it as the plain one does.
+#[test]
+fn type_arguments_do_not_hide_a_class() {
+    let (_, types, at) = bundle(
+        "class Ev<T = any, H = any> { time: f64 = 0; target!: T; h!: H }
+type Surface<T = any> = Ev<T, string>
+type Maybe<T> = Ev<T> | null
+type Itself<T> = T
+class T { x: f64 = 0 }
+function a(p1: Ev<Date>) { return p1.time }
+function b(p2: Surface<Date | null>) { return p2.time }
+function c(p3: Maybe<Date>) { return p3 }
+function d(p4: Itself<Date>) { return p4 }
+console.log(a(new Ev()), b(new Ev()), c(null), d(new Date()), new T().x)
+",
+        false,
+    );
+    let hint = |n: &str| types.hints.get(&at.bindings[n][0]);
+    let ev = Some(&Hint::Class(at.classes["Ev"]));
+    assert_eq!((hint("p1"), hint("p2"), hint("p3")), (ev, ev, ev));
+    // The alias's parameter is no class of the module that has its name.
+    assert_eq!(hint("p4"), None);
+}
+
+const CALLBACKS: &str = "class Move { x: f64 = 0 }
+class Start<T = any, H extends Omit<Handler, \"claim\"> = Handler> { time: f64 = 0; target!: T; track(h: H): void { h.onMove?.(new Move()); h.onEnd?.(new Move()) } }
+class Start2 extends Start { wx: f64 = 0 }
+class Click { time: f64 = 0 }
+interface Handler { onMove?(pos: Move): void; onEnd?: (pos: Move) => void; claim?: boolean }
+type StyleFn<R, T> = (s: T) => R
+type Style<R, T> = StyleFn<R, T> & T
+interface Base<S> { style: Style<this, S> }
+interface Button extends Base<{ w: number }> { onStart(cb: (ev: Start<Button>) => void): this; onBoth(cb: ((ev: Start) => void) | ((ev: Click) => void)): this }
+class ButtonImpl { style(s: any): this { return this } onStart(cb: any): this { cb(new Start()); return this } onBoth(cb: any): this { return this } }
+function Button(...args: any[]): Button
+function Button(args: any[]): Button { return new ButtonImpl() as any }
+interface Events { hit: (ev: Click) => void; start: (ev: Start2) => void }
+class Node {
+  on<K extends keyof Events>(channel: K, cb: Events[K]): void { (cb as any)(new Click()) }
+  each(cb: (n: Move) => void): void { cb(new Move()) }
+}
+class Scene extends Node {
+  listen(channel: \"click\", cb: (ev: Click) => void): void
+  listen(channel: \"start\", cb: (ev: Start2) => void): void
+  listen(channel: string, cb: (ev: any) => void): void { cb(channel === \"click\" ? new Click() : new Start2()) }
+}
+class Impl { get style(): ((s: any) => this) & Record<string, any> { return ((s: any) => this) as any } onTap(cb: (ev: Click) => void): this { cb(new Click()); return this } }
+class Timer { constructor(private cb: (m: Move) => void) { cb(new Move()) } }
+const log = (...a: any[]) => console.log(...a)
+Button(1).style({ w: 1 }).onStart((a1) => {
+  log(a1.time)
+  a1.track({ onMove(a2) { log(a2.x) }, onEnd: (a3) => log(a3.x) })
+})
+Button(2).onBoth((b1) => log(b1))
+const scene = new Scene()
+scene.listen(\"start\", (c1) => log(c1.time))
+scene.listen(\"click\", (c2) => log(c2.time))
+scene.on(\"hit\", (c3) => log(c3.time))
+scene.on(\"start\", (c4) => log(c4.time))
+scene.each(function (c5) { log(c5.x) })
+new Impl().style({ w: 1 }).onTap((d2) => log(d2.time))
+new Timer((d1) => log(d1.x))
+const h: Handler = { onMove(e1) { log(e1.x) } }
+h.onEnd = (e2) => log(e2.x)
+class Game { private scenes = [new Scene()]; button = Button(3); run() { for (const s of this.scenes) s.each((f1) => log(f1.x)); this.button.onStart((f2) => log(f2.time)) } }
+new Game().run()
+const own = (g1: any) => log(g1)
+scene.each(own)
+scene.each((g2: any) => log(g2))
+";
+
+/// A parameter nobody annotated has the type of the signature its function is written for.
+#[test]
+fn a_callback_s_parameter_is_its_signature_s() {
+    let (out, types, at) = bundle(CALLBACKS, false);
+    let hint = |n: &str| types.hints.get(&at.bindings.get(n).unwrap_or_else(|| panic!("no {n} in\n{}", out.code))[0]).cloned();
+    let class = |n: &str| Some(Hint::Class(at.classes[n]));
+    for (name, want) in [
+        // A chain of `this` on an interface that extends a generic one; a handler's methods, whose
+        // type is the default of a type parameter.
+        ("a1", "Start"), ("a2", "Move"), ("a3", "Move"),
+        // The overload the literal names, the member of the events' interface it names.
+        ("c1", "Start2"), ("c2", "Click"), ("c3", "Click"), ("c4", "Start2"), ("c5", "Move"),
+        // A constructor's, an annotated object's, a declared property's.
+        ("d1", "Move"), ("d2", "Click"), ("e1", "Move"), ("e2", "Move"),
+        // A receiver the fixpoint names, a field's initialiser.
+        ("f1", "Move"), ("f2", "Start"),
+    ] {
+        assert_eq!(hint(name), class(want), "{name}");
+        assert_eq!(types.inferred.get(&at.bindings[name][0]), Some(&"context"), "{name}");
+    }
+    // Two signatures say nothing; an annotation (`any`) wins.
+    assert_eq!((hint("b1"), hint("g1"), hint("g2")), (None, None, None));
+}

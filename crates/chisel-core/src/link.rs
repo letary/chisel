@@ -946,6 +946,8 @@ fn prop_name_is_pure(k: &PropName) -> bool {
 pub struct Passes {
     pub fuse: bool,
     pub values: bool,
+    /// A back end reads the table of types.
+    pub hints: bool,
 }
 
 pub fn link(
@@ -1065,6 +1067,17 @@ pub fn link(
     // --- the host imports' presence tests a level decides (`host.rs`): every reference of a member
     // is its binding's identity now, an import's or a re-export's alike. ---
     crate::host::fold(graph);
+
+    // --- the callbacks' parameters, by the signatures they are written for: read while the calls are
+    // as the modules wrote them (the inliner puts a callee's body in a call's place). ---
+    if passes.hints {
+        let modules: Vec<&Module> = graph.modules.iter().map(|m| &m.module).collect();
+        let unresolved: HashSet<SyntaxContext> = graph.modules.iter().map(|m| m.unresolved_ctxt).collect();
+        let found = graph.typing.as_ref().map(|t| crate::infer::contexts(&modules, unresolved, t));
+        if let (Some(t), Some(found)) = (&mut graph.typing, found) {
+            t.contexts = found;
+        }
+    }
 
     // --- getters read on `this` written out (`getters.rs`): with the inliner's passes (`fuse`),
     // first of them, so what a getter's expression holds is code of its class for every pass

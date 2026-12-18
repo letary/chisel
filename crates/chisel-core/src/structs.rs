@@ -43,6 +43,10 @@ use crate::graph::ModuleGraph;
 use crate::types::{Hint, NumType, TypedArray};
 use crate::vocab;
 
+// What a callback is written against (a signature's parameters, an interface's members).
+mod context;
+pub use context::{Called, Context};
+
 /// A type as an annotation writes it, for what it may refer to: a name (free: a global), a union
 /// of types, or anything else.
 #[derive(Clone, Debug)]
@@ -126,6 +130,7 @@ pub struct ModuleTypes {
     bindings: Vec<(BytePos, Raw)>,
     results: Vec<(BytePos, Raw)>,
     optional: HashSet<BytePos>,
+    contexts: context::Contexts,
 }
 
 fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
@@ -138,6 +143,9 @@ fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
         TsType::TsTypeRef(r) => match (&r.type_name, r.type_params.as_deref().map(|p| &p.params[..])) {
             (TsEntityName::Ident(id), Some([e])) if id.ctxt == unresolved && matches!(id.sym.as_str(), "Array" | "ReadonlyArray") => Raw::Array(Box::new(raw(e, unresolved))),
             (TsEntityName::Ident(id), Some([_, _])) if id.ctxt == unresolved && id.sym == "Record" => Raw::Map(false),
+            // A generic class is one class and one layout whatever its arguments are: they say nothing
+            // here, and a field declared with a parameter is anything.
+            (TsEntityName::Ident(id), _) => Raw::Ref(id.sym.to_string(), id.ctxt == unresolved),
             _ => Raw::Other,
         },
         TsType::TsTypeLit(l) if !l.members.is_empty() && l.members.iter().all(|m| matches!(m, TsTypeElement::TsIndexSignature(_))) => Raw::Map(true),
@@ -157,6 +165,20 @@ fn raw(t: &TsType, unresolved: SyntaxContext) -> Raw {
         TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(i)) => Raw::Inter(i.types.iter().map(|t| raw(t, unresolved)).collect()),
         TsType::TsTupleType(_) => Raw::Tuple,
         _ => Raw::Other,
+    }
+}
+
+/// `r` with the type parameters `names` taken for anything.
+fn erase(r: Raw, names: &[String]) -> Raw {
+    let all = |rs: Vec<Raw>| rs.into_iter().map(|r| erase(r, names)).collect();
+    let props = |ps: Vec<(String, Raw)>| ps.into_iter().map(|(n, r)| (n, erase(r, names))).collect();
+    match r {
+        Raw::Ref(n, false) if names.contains(&n) => Raw::Other,
+        Raw::Union(rs) => Raw::Union(all(rs)),
+        Raw::Inter(rs) => Raw::Inter(all(rs)),
+        Raw::Array(r) => Raw::Array(Box::new(erase(*r, names))),
+        Raw::Object(ps, ms) => Raw::Object(props(ps), props(ms)),
+        r => r,
     }
 }
 
@@ -209,8 +231,11 @@ pub fn collect(module: &Module, unresolved: SyntaxContext) -> ModuleTypes {
     let decl = |t: &mut ModuleTypes, d: &swc_core::ecma::ast::Decl, exported: bool| {
         let named = match d {
             swc_core::ecma::ast::Decl::Class(c) => Some((c.ident.sym.to_string(), Decl::Class(c.class.span.lo))),
-            swc_core::ecma::ast::Decl::TsTypeAlias(a) if a.type_params.is_none() => Some((a.id.sym.to_string(), Decl::Alias(raw(&a.type_ann, unresolved)))),
-            swc_core::ecma::ast::Decl::TsTypeAlias(a) => Some((a.id.sym.to_string(), Decl::Other)),
+            // (An alias with type parameters is what it is for any arguments.)
+            swc_core::ecma::ast::Decl::TsTypeAlias(a) => {
+                let params: Vec<String> = a.type_params.iter().flat_map(|d| &d.params).map(|p| p.name.sym.to_string()).collect();
+                Some((a.id.sym.to_string(), Decl::Alias(erase(raw(&a.type_ann, unresolved), &params))))
+            }
             swc_core::ecma::ast::Decl::TsInterface(i) if i.type_params.is_none() && i.extends.is_empty() => {
                 Some((i.id.sym.to_string(), Decl::Interface(props(&i.body.body, unresolved), methods(&i.body.body, unresolved))))
             }
@@ -272,6 +297,7 @@ pub fn collect(module: &Module, unresolved: SyntaxContext) -> ModuleTypes {
     }
     let mut v = Annotations { t: &mut t, unresolved };
     module.visit_with(&mut v);
+    t.contexts = context::collect(module, unresolved);
     t
 }
 
@@ -961,6 +987,10 @@ pub struct Typing {
     bindings: HashMap<BytePos, (usize, usize)>,
     results: HashMap<BytePos, (usize, usize)>,
     fields: HashMap<BytePos, (usize, usize)>,
+    /// The module of each function (`context.rs`).
+    functions: HashMap<BytePos, usize>,
+    /// The parameters a callback's signature types, by where each name starts (`infer::contexts`).
+    pub contexts: HashMap<BytePos, Ty>,
     /// The inject entries' `f64` / `i32` (what a number type is, `hint`).
     f64_marker: Option<Origin>,
     i32_marker: Option<Origin>,
@@ -1022,6 +1052,8 @@ impl Typing {
             bindings: HashMap::new(),
             results: HashMap::new(),
             fields: HashMap::new(),
+            functions: HashMap::new(),
+            contexts: HashMap::new(),
             f64_marker: None,
             i32_marker: None,
             names: names.clone(),
@@ -1036,6 +1068,7 @@ impl Typing {
             for (i, c) in info.classes.iter().enumerate() {
                 t.fields.insert(c.pos, (m, i));
             }
+            t.functions.extend(info.contexts.functions().map(|at| (at, m)));
         }
         let marker = |name: &str| (!name.is_empty()).then(|| t.with(|r| t.inject.iter().find_map(|i| r.export(*i, name, 0)))).flatten();
         (t.f64_marker, t.i32_marker) = (marker(&names.f64), marker(&names.i32));

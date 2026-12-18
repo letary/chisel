@@ -483,7 +483,7 @@ fn bundle_inner(input: &Input, resolver: &resolve::Resolver, check: Option<Check
         };
 
         let mut diagnostics = Vec::new();
-        let merged = link::link(&mut g, entry_id, &inject_ids, link::Passes { fuse: input.fuse, values: input.values }, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
+        let merged = link::link(&mut g, entry_id, &inject_ids, link::Passes { fuse: input.fuse, values: input.values, hints: back_end.is_some() }, &input.keep, &vocab, &input.names.clone().unwrap_or_default(), &cm, &mut diagnostics, (&input.comptime, evaluate))?;
         // After the linker: the inliner adds the class hints of the locals it proves hold a typed
         // class's instance, and the inference what flows into the places nobody annotated
         // (`infer.rs`): for a back end, the one reader of the table.

@@ -7,7 +7,7 @@
 //! [`keys`] lists the member sites of another tree (the minified one the back end gets) by the
 //! places that could key them in the engine's table, to see which places the minifier keeps.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{json, Value};
 use swc_core::atoms::Atom;
@@ -601,39 +601,8 @@ pub fn dump(module: &Module, typing: &Typing, cm: &SourceMap, names: &HashMap<By
     let mut copy = module.clone();
     let (unresolved_mark, top_level_mark) = (Mark::new(), Mark::new());
     copy.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, false));
-    let mut inf = Inference {
-        typing,
-        rules: Rules::from_env(),
-        unresolved: [SyntaxContext::empty().apply_mark(unresolved_mark)].into_iter().collect(),
-        typed: HashSet::new(),
-        binds: Vec::new(),
-        bind_of: HashMap::new(),
-        fns: Vec::new(),
-        fn_by_addr: HashMap::new(),
-        fn_of: HashMap::new(),
-        classes: Vec::new(),
-        class_by_pos: HashMap::new(),
-        class_of: HashMap::new(),
-        assigned: Default::default(),
-        this_writes: Vec::new(),
-        other_writes: Vec::new(),
-        callbacks: HashMap::new(),
-        this: This::None,
-        fun: None,
-        decls: Vec::new(),
-        decl_ids: HashMap::new(),
-        decl_ts: HashMap::new(),
-        summaries: HashMap::new(),
-        props: HashMap::new(),
-        methods: HashMap::new(),
-        chains: Vec::new(),
-        shapes: Vec::new(),
-        shape_ids: HashMap::new(),
-        bind_t: Vec::new(),
-        fn_t: Vec::new(),
-        field_t: HashMap::new(),
-        field_srcs: HashMap::new(),
-    };
+    let mut inf = Inference::new(typing, Rules::from_env(), [SyntaxContext::empty().apply_mark(unresolved_mark)].into_iter().collect());
+    inf.seeded = inf.rules.contexts;
     copy.visit_with(&mut inf);
     inf.link();
     inf.solve();

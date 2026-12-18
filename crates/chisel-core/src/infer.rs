@@ -47,7 +47,8 @@
 //!   (reads and calls through declared types), `builtins` (`Math`, the string, array and number
 //!   methods, `length`), `loops` (a `for…of`'s element, an array method's callback's parameters),
 //!   `fields` (fields nobody annotated), `results` (functions nobody annotated), `objects` (an
-//!   object literal's shape). Each entry the pass adds is noted with what made it
+//!   object literal's shape), `contexts` (a callback's parameters, by the signature it is written
+//!   for: `infer/context.rs`). Each entry the pass adds is noted with what made it
 //!   (`Types::inferred`), which the debug dump shows (`types::dump`).
 //! - **The member sites' targets** (`targets.rs`, `Types::targets`): with the fixpoint solved, the
 //!   function each call `x.m(...)` and read `x.p` most likely reaches, by the receiver's class (or
@@ -67,6 +68,8 @@ use crate::types::{Hint, NumType, TypedArray, Types};
 // A measurement over the inference's results (`CHISEL_SITES_DUMP`): no pass.
 mod sites;
 pub use sites::{dump as sites, keys as site_keys};
+// The parameters of a function written where a signature types them.
+mod context;
 // The function each member site reaches, for the engine's inlining (`Types::targets`).
 mod targets;
 pub use targets::sites as member_sites;
@@ -81,11 +84,12 @@ pub struct Rules {
     pub fields: bool,
     pub results: bool,
     pub objects: bool,
+    pub contexts: bool,
 }
 
 impl Rules {
-    pub const ALL: Rules = Rules { locals: true, members: true, builtins: true, loops: true, fields: true, results: true, objects: true };
-    pub const NONE: Rules = Rules { locals: false, members: false, builtins: false, loops: false, fields: false, results: false, objects: false };
+    pub const ALL: Rules = Rules { locals: true, members: true, builtins: true, loops: true, fields: true, results: true, objects: true, contexts: true };
+    pub const NONE: Rules = Rules { locals: false, members: false, builtins: false, loops: false, fields: false, results: false, objects: false, contexts: false };
 
     /// `CHISEL_TYPES_INFER`: unset or `all`, every rule; `off`, none; else the rules it names,
     /// comma separated (a measurement's switch: `locals,members`).
@@ -96,7 +100,7 @@ impl Rules {
             Ok(v) if v == "off" || v == "none" || v.is_empty() => Rules::NONE,
             Ok(v) => {
                 let on = |n: &str| v.split(',').any(|x| x.trim() == n);
-                Rules { locals: on("locals"), members: on("members"), builtins: on("builtins"), loops: on("loops"), fields: on("fields"), results: on("results"), objects: on("objects") }
+                Rules { locals: on("locals"), members: on("members"), builtins: on("builtins"), loops: on("loops"), fields: on("fields"), results: on("results"), objects: on("objects"), contexts: on("contexts") }
             }
         }
     }
@@ -190,6 +194,8 @@ enum Src {
     Index(X),
     /// The property of `e` (`const { a } = e`).
     Prop(X, Atom),
+    /// What a signature declares (`Inference::decls`): a callback's parameter.
+    Declared(u32),
     Unknown,
 }
 
@@ -199,6 +205,7 @@ enum Made {
     Var,
     ForOf,
     Callback,
+    Context,
     Pattern,
     Param,
 }
@@ -282,6 +289,14 @@ struct Inference<'t> {
     /// The callbacks an array method is called with, by the address of their node: the receiver,
     /// and which parameters are its element (`true`) and its index (`false`).
     callbacks: HashMap<usize, (X, [Option<bool>; 3])>,
+    /// Each function's parameters that are plain names, by the address of its node.
+    fn_params: HashMap<usize, Vec<(usize, u32)>>,
+    /// The functions written where a declared type says their parameters (`context.rs`).
+    sites: Vec<context::Site>,
+    /// Whether the walk collects them (`contexts`), and whether it reads what they gave (`run`: for
+    /// the table, never for what the inliner trusts).
+    reads_contexts: bool,
+    seeded: bool,
     // The walk's state.
     this: This,
     fun: Option<u32>,
@@ -338,39 +353,8 @@ pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bo
     let (unresolved_mark, top_level_mark) = (Mark::new(), Mark::new());
     copy.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, false));
     let t1 = std::time::Instant::now();
-    let mut inf = Inference {
-        typing,
-        rules,
-        unresolved: [SyntaxContext::empty().apply_mark(unresolved_mark)].into_iter().collect(),
-        typed: HashSet::new(),
-        binds: Vec::new(),
-        bind_of: HashMap::new(),
-        fns: Vec::new(),
-        fn_by_addr: HashMap::new(),
-        fn_of: HashMap::new(),
-        classes: Vec::new(),
-        class_by_pos: HashMap::new(),
-        class_of: HashMap::new(),
-        assigned: HashSet::new(),
-        this_writes: Vec::new(),
-        other_writes: Vec::new(),
-        callbacks: HashMap::new(),
-        this: This::None,
-        fun: None,
-        decls: Vec::new(),
-        decl_ids: HashMap::new(),
-        decl_ts: HashMap::new(),
-        summaries: HashMap::new(),
-        props: HashMap::new(),
-        methods: HashMap::new(),
-        chains: Vec::new(),
-        shapes: Vec::new(),
-        shape_ids: HashMap::new(),
-        bind_t: Vec::new(),
-        fn_t: Vec::new(),
-        field_t: HashMap::new(),
-        field_srcs: HashMap::new(),
-    };
+    let mut inf = Inference::new(typing, rules, [SyntaxContext::empty().apply_mark(unresolved_mark)].into_iter().collect());
+    inf.seeded = rules.contexts;
     copy.visit_with(&mut inf);
     let t2 = std::time::Instant::now();
     inf.link();
@@ -412,6 +396,84 @@ pub fn run(module: &Module, types: &mut Types, typing: &Typing, number_hints: bo
             let _ = std::io::Write::write_all(&mut f, text.as_bytes());
         }
     }
+}
+
+impl<'t> Inference<'t> {
+    fn new(typing: &'t Typing, rules: Rules, unresolved: HashSet<SyntaxContext>) -> Inference<'t> {
+        Inference {
+            typing,
+            rules,
+            unresolved,
+            typed: HashSet::new(),
+            binds: Vec::new(),
+            bind_of: HashMap::new(),
+            fns: Vec::new(),
+            fn_by_addr: HashMap::new(),
+            fn_of: HashMap::new(),
+            classes: Vec::new(),
+            class_by_pos: HashMap::new(),
+            class_of: HashMap::new(),
+            assigned: HashSet::new(),
+            this_writes: Vec::new(),
+            other_writes: Vec::new(),
+            callbacks: HashMap::new(),
+            fn_params: HashMap::new(),
+            sites: Vec::new(),
+            reads_contexts: false,
+            seeded: false,
+            this: This::None,
+            fun: None,
+            decls: Vec::new(),
+            decl_ids: HashMap::new(),
+            decl_ts: HashMap::new(),
+            summaries: HashMap::new(),
+            props: HashMap::new(),
+            methods: HashMap::new(),
+            chains: Vec::new(),
+            shapes: Vec::new(),
+            shape_ids: HashMap::new(),
+            bind_t: Vec::new(),
+            fn_t: Vec::new(),
+            field_t: HashMap::new(),
+            field_srcs: HashMap::new(),
+        }
+    }
+}
+
+/// The parameters nobody annotated whose functions are written where a declared type says what they
+/// are called with (`infer/context.rs`), by where each one's name starts. `modules` as `receivers`
+/// has them.
+pub fn contexts(modules: &[&Module], unresolved: HashSet<SyntaxContext>, typing: &Typing) -> HashMap<BytePos, structs::Ty> {
+    let rules = Rules::from_env();
+    if !rules.contexts {
+        return HashMap::new();
+    }
+    let t0 = std::time::Instant::now();
+    let mut inf = Inference::new(typing, rules, unresolved);
+    inf.reads_contexts = true;
+    for m in modules {
+        m.visit_with(&mut inf);
+    }
+    inf.link();
+    let sites = inf.sites.len();
+    inf.contexts(false);
+    let open = inf.sites.len();
+    // The receivers only the fixpoint names.
+    if open > 0 {
+        inf.solve();
+        inf.contexts(true);
+    }
+    let mut out = HashMap::new();
+    for b in &inf.binds {
+        if let (false, Some(d)) = (b.at.is_dummy(), b.srcs.iter().find_map(|s| if let Src::Declared(d) = s { Some(*d) } else { None })) {
+            out.insert(b.at, inf.decls[d as usize].clone());
+        }
+    }
+    if std::env::var("CHISEL_TYPES_LOG").is_ok_and(|v| v == "1") {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("callbacks' signatures: {} parameters typed; {sites} sites, {open} open before the fixpoint, {} after; {ms:.0} ms", out.len(), inf.sites.len());
+    }
+    out
 }
 
 /// What the inference proves an instance of a typed class (or of a class below it; `undefined` or
@@ -456,39 +518,7 @@ pub fn receivers(modules: &[&Module], unresolved: HashSet<SyntaxContext>, typing
     if rules == Rules::NONE || classes.is_empty() {
         return Receivers::default();
     }
-    let mut inf = Inference {
-        typing,
-        rules,
-        unresolved,
-        typed: HashSet::new(),
-        binds: Vec::new(),
-        bind_of: HashMap::new(),
-        fns: Vec::new(),
-        fn_by_addr: HashMap::new(),
-        fn_of: HashMap::new(),
-        classes: Vec::new(),
-        class_by_pos: HashMap::new(),
-        class_of: HashMap::new(),
-        assigned: HashSet::new(),
-        this_writes: Vec::new(),
-        other_writes: Vec::new(),
-        callbacks: HashMap::new(),
-        this: This::None,
-        fun: None,
-        decls: Vec::new(),
-        decl_ids: HashMap::new(),
-        decl_ts: HashMap::new(),
-        summaries: HashMap::new(),
-        props: HashMap::new(),
-        methods: HashMap::new(),
-        chains: Vec::new(),
-        shapes: Vec::new(),
-        shape_ids: HashMap::new(),
-        bind_t: Vec::new(),
-        fn_t: Vec::new(),
-        field_t: HashMap::new(),
-        field_srcs: HashMap::new(),
-    };
+    let mut inf = Inference::new(typing, rules, unresolved);
     for m in modules {
         m.visit_with(&mut inf);
     }
@@ -892,7 +922,7 @@ impl Inference<'_> {
         self.fun = Some(i);
         let cb = self.callbacks.remove(&addr);
         for (k, p) in f.params.iter().enumerate() {
-            self.param(&p.pat, k, &cb);
+            self.param(&p.pat, k, &cb, addr);
             p.decorators.visit_with(self);
         }
         if let Some(body) = &f.body {
@@ -905,15 +935,29 @@ impl Inference<'_> {
 
     /// A function's `k`th parameter: its annotation's type, what a callback is called with, or
     /// anything.
-    fn param(&mut self, p: &Pat, k: usize, cb: &Option<(X, [Option<bool>; 3])>) {
+    fn param(&mut self, p: &Pat, k: usize, cb: &Option<(X, [Option<bool>; 3])>, addr: usize) {
         let src = match cb.as_ref().and_then(|(recv, ps)| Some((recv, ps.get(k).copied().flatten()?))) {
             Some((recv, true)) => Src::Elem(recv.clone()),
             Some((recv, false)) => Src::Index(recv.clone()),
             None => Src::Unknown,
         };
-        let made = if cb.is_some() { Made::Callback } else { Made::Param };
+        // What its signature says, read before the inliner (`contexts`).
+        let typed = match p {
+            Pat::Ident(b) if self.seeded && cb.is_none() => self.typing.contexts.get(&b.id.span.lo).cloned(),
+            _ => None,
+        };
+        let (src, made) = match typed {
+            Some(t) => (Src::Declared(self.intern(t)), Made::Context),
+            None => (src, if cb.is_some() { Made::Callback } else { Made::Param }),
+        };
         match p {
-            Pat::Ident(b) => self.declare(b, made, Some(src)),
+            Pat::Ident(b) => {
+                self.declare(b, made, Some(src));
+                if self.reads_contexts {
+                    let i = self.bind(b.id.to_id());
+                    self.fn_params.entry(addr).or_default().push((k, i));
+                }
+            }
             _ => self.pattern(p, made, Some(Src::Unknown)),
         }
     }
@@ -970,7 +1014,7 @@ impl Inference<'_> {
                     self.fun = Some(i);
                     for p in &ctor.params {
                         match p {
-                            ParamOrTsParamProp::Param(p) => self.param(&p.pat, 0, &None),
+                            ParamOrTsParamProp::Param(p) => self.param(&p.pat, 0, &None, 0),
                             ParamOrTsParamProp::TsParamProp(p) => p.visit_with(self),
                         }
                     }
@@ -1017,6 +1061,9 @@ impl Visit for Inference<'_> {
             None => Src::Of(X::Nil),
         };
         self.pattern(&d.name, Made::Var, Some(src));
+        if let (Pat::Ident(b), Some(e)) = (&d.name, &d.init) {
+            self.stored(|x| context::Site::Binding(b.id.span.lo, x), e);
+        }
         d.init.visit_with(self);
     }
 
@@ -1108,7 +1155,7 @@ impl Visit for Inference<'_> {
         self.fun = Some(i);
         let cb = self.callbacks.remove(&addr);
         for (k, p) in a.params.iter().enumerate() {
-            self.param(p, k, &cb);
+            self.param(p, k, &cb, addr);
         }
         match &*a.body {
             ArrowFunctionBody::Expr(e) => {
@@ -1151,6 +1198,8 @@ impl Visit for Inference<'_> {
             }
             AssignTarget::Simple(SimpleAssignTarget::Member(m)) => {
                 self.member_write(&m.obj, &m.prop, src);
+                let to = self.member_x(&m.obj, &m.prop, 0);
+                self.stored(|x| context::Site::Place(to, x), &a.right);
                 m.obj.visit_with(self);
                 m.prop.visit_with(self);
             }
@@ -1209,7 +1258,21 @@ impl Visit for Inference<'_> {
                 self.callbacks.insert(addr, (recv, ps));
             }
         }
+        if let Callee::Expr(callee) = &c.callee {
+            self.call_site(callee, &c.args, false);
+        }
         c.visit_children_with(self);
+    }
+
+    /// (A call under `?.`.)
+    fn visit_opt_call(&mut self, c: &OptCall) {
+        self.call_site(&c.callee, &c.args, false);
+        c.visit_children_with(self);
+    }
+
+    fn visit_new_expr(&mut self, n: &NewExpr) {
+        self.call_site(&n.callee, n.args.as_deref().unwrap_or_default(), true);
+        n.visit_children_with(self);
     }
 }
 
@@ -1697,6 +1760,7 @@ impl Inference<'_> {
                 let t = self.ty(x);
                 self.named(t, name)
             }
+            Src::Declared(id) => self.decl_t(*id),
             Src::Unknown => T::Unknown,
         }
     }
@@ -2044,6 +2108,7 @@ impl Inference<'_> {
                 Made::Var => "binding",
                 Made::ForOf => "for-of",
                 Made::Callback => "callback",
+                Made::Context => "context",
                 Made::Pattern => "pattern",
                 Made::Param => "parameter",
             };
